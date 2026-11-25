@@ -1,8 +1,10 @@
 _auto_fetch: false
+retired: "2026-11-17 退役（2026-08+ 风格列 v2 反向拼接污染）；2026-11-25 起 fetch 守卫直接报错、不再落文件。历史查 factors/sw_factor_value_v1_frozen.parquet（≤2026-07）；现行用 sw2.*（50 条）。"
 category: factors
 description: 申万宏源金工 16 因子月度截面(10风格+4筹码+行业轮动+GBM量价;月末快照;含退市股无幸存者偏差). source=sw_mcp(邀请码在.env).
   默认全 universe=factors/sw_universe.csv. 服务端120行/响应上限已内部分块;月度更新滞后~T+7;PIT资格待隔月diff验证.
   回测前先读 docs/sw-mcp/RUNBOOK.md
+  🔴 RETIRED 2026-11-17 —— 数据文件 sw_factor_value.csv 已退役改名 RETIRED-20261117.csv(2026-08+风格列为v2反向拼接污染,筹码断档2026-07;接口get_factor_value已下线)。v1旧z基绝版冻结=factors/sw_factor_value_v1_frozen.parquet(≤2026-07);新基=sw_raw_monthend_v2/sw_chip_monthend_v2 parquet。
 fetch:
   func: factor_value
   params: {}

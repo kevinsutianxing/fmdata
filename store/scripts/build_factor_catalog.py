@@ -43,6 +43,8 @@ STORE = Path("~/fmdata/store").expanduser()
 OUT_CSV = STORE / "factors/factor_catalog.csv"
 
 SW_CSV = STORE / "factors/sw_factor_value.csv"
+# 2026-11-17 v1 活 CSV 退役改名;表头发现改读 RETIRED 副本(内容保留,catalog sw v1 段输出不变)
+SW_CSV = SW_CSV if SW_CSV.exists() else STORE / "factors/sw_factor_value.RETIRED-20261117.csv"
 SW2_CHIP_PQ = STORE / "factors/sw_chip_monthend_v2.parquet"
 SW2_RAW_PQ = STORE / "factors/sw_raw_monthend_v2.parquet"
 TS_PAID_CSV = STORE / "ts_factor_list_paid_20261105.csv"
@@ -92,8 +94,13 @@ def trunc(s, n=160):
 
 
 # ── sw v1（z-score，含 2026-08 口径拼接警示）──
+# 2026-11-25：v1 自 2026-11-06 全量 DEPRECATED、11-17 数据文件退役改名，目录不再登记。
+# 导火索：11-23 出现 62 字节残根 sw_factor_value.csv（只剩"估值"一列），让本段只吐出一条
+# `sw.估值`，形成"孤零零一条 v1"的误读。历史数据见 factors/sw_factor_value_v1_frozen.parquet
+# 与 RETIRED-20261117.csv（二者仅作档案，禁用于生产链路）；现行请用 sw2.*（50 条）。
+SW_V1_IN_CATALOG = False
 sw_factors = [c for c in pd.read_csv(SW_CSV, nrows=0).columns if c not in ("date", "ts_code")]
-for f in sw_factors:
+for f in (sw_factors if SW_V1_IN_CATALOG else []):
     warn = "回测前先读 docs/sw-mcp/RUNBOOK.md 的PIT说明"
     if f in SW_CHIP_V1:
         warn += ";筹码4列2026-08..10行由sw2筹码列替代(逐位一致,跨库嫁接仅筹码列安全)"
@@ -386,6 +393,44 @@ if (RCE_DIR / "manifest.json").exists():
                         "ST剔除用当前名单全期(复现简化)"),
         })
 
+# ── pit（CSI300 V7 纯 PIT 治理与事件九因子 2026-11-23 接入：双周 M15+ME 全物化）──
+PIT_V7_DIR = STORE / "factors/pit_v7"
+PIT_V7_DESC = (
+    "pit_safe:gfclaw严格as-of+post_day对齐,本地物化冻结,"
+    "支持月末(ME)与月中(M15)双周截面;回测可直接使用"
+)
+if (PIT_V7_DIR / "manifest.json").exists():
+    pit_man = json.load(open(PIT_V7_DIR / "manifest.json"))
+    _pit_cov = pd.read_csv(PIT_V7_DIR / "coverage.csv", dtype={"trade_date": str, "ym": str}) \
+        if (PIT_V7_DIR / "coverage.csv").exists() else pd.DataFrame()
+    for _ent in pit_man.get("factors", []):
+        _fname = _ent["factor"]
+        _cov_desc = ""
+        if not _pit_cov.empty and (_pit_cov.factor == _fname).any():
+            _cr = pd.to_numeric(_pit_cov.loc[_pit_cov.factor == _fname, "coverage"], errors="coerce").dropna()
+            if len(_cr):
+                _cov_desc = f";CSI1800有效覆盖min{_cr.min():.3f}/mean{_cr.mean():.3f}"
+        rows.append({
+            "factor_id": f"pit.{_fname}", "factor_name": _fname, "source": "pit",
+            "category_cn": f"V7纯PIT因子[{_ent.get('gate', '')}]",
+            "frequency": "biweekly(M15+ME)", "format": "long-parquet",
+            "universe": "CSI1800(300∪500∪1000 PIT)",
+            "history_start": str(_ent.get("materialized_start", "20210115")),
+            "pit_status": PIT_V7_DESC,
+            "query_method": (
+                f"fmdata.factor_store.FactorStore().cross_section_any('pit.{_fname}',ym_or_date)"
+                f"(支持YYYY-MM/YYYY-MM-M15/YYYYMMDD, PIT-safe无围栏) 或 POST /fetch/factor_query "
+                f"{{'params':{{'factor_id':'pit.{_fname}','trade_date':'YYYYMMDD'}}}}"
+            ),
+            "description": trunc(
+                f"V7纯PIT因子[{_ent.get('cn_name', '')}],gfclaw实时物化;"
+                f"窗{_ent.get('materialized_start', '')}..{_ent.get('materialized_end', '')}"
+                f"共{_ent.get('dates_done', 0)}期(ME={_ent.get('me_months', 0)}/M15={_ent.get('m15_months', 0)},"
+                f"{_ent.get('rows', 0)}行){_cov_desc}"
+            ),
+            "warning": "严格按post_day/active_from对齐;仅csi300_rebal_tilt在5月/11月有非零值;不含repurchase快照",
+        })
+
 df = pd.DataFrame(rows, columns=[
     "factor_id", "factor_name", "source", "category_cn", "frequency", "format",
     "universe", "history_start", "pit_status", "query_method", "description", "warning",
@@ -405,4 +450,5 @@ print(f"factor_catalog: {len(df)} factors "
       f"cons={sum(1 for r in rows if r['source']=='cons')}, "
       f"cjpy={sum(1 for r in rows if r['source']=='cjpy')}, "
       f"htsc={sum(1 for r in rows if r['source']=='htsc')}, "
-      f"rce={sum(1 for r in rows if r['source']=='rce')}) -> {OUT_CSV}")
+      f"rce={sum(1 for r in rows if r['source']=='rce')}, "
+      f"pit={sum(1 for r in rows if r['source']=='pit')}) -> {OUT_CSV}")

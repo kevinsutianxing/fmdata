@@ -844,7 +844,11 @@ def _sec_factors(ts: str, c6: str, as_of: str) -> dict[str, Any]:
     out: dict[str, Any] = {}
     try:
         sw = _scan_big("sw_factor_value", lambda ch: _code_mask(ch["ts_code"], c6, ts), cache_id=ts)
-        out["sw_因子(月度)"] = _records(sw, 12, "date")
+        out["sw_因子(月度)"] = (_records(sw, 12, "date") if not sw.empty else {
+            "note": "申万 v1 因子已于 2026-11-17 退役（文件已改名），本段无数据；"
+                    "请改用 sw2.*：POST /fetch/factor_query "
+                    '{"params":{"factor_id":"sw2.BP","trade_date":"YYYYMMDD","ts_code":"<code>"}}',
+        })
     except Exception as exc:  # noqa: BLE001
         out["sw_因子(月度)"] = {"error": str(exc)[:200]}
     try:

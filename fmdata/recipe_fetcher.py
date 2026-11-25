@@ -523,6 +523,9 @@ class RecipeFetcher:
 
     def fetch(self, recipe: dict) -> dict:
         """Execute a recipe and save the result. Returns status dict."""
+        # 2026-11-25: 已退役数据集禁止再抓（防再生成残根文件，如历史上 62 字节的 sw_factor_value.csv）
+        if recipe.get("retired"):
+            return {"status": "error", "message": f"RETIRED: {recipe['retired']}"}
         source = recipe.get("source", "unknown")
         fetch_cfg = recipe.get("fetch", {})
         name = recipe.get("name", "unknown")
