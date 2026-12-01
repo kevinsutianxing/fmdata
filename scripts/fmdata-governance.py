@@ -27,6 +27,7 @@ Phase 4: 报告
 
 import argparse
 import csv
+import fcntl
 import hashlib
 import json
 import os
@@ -37,6 +38,13 @@ import sys
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
+
+sys.path.insert(0, "/home/ubuntu/fmdata/store/scripts")  # 统一交易日历模块（只用标准库）
+try:
+    import trade_calendar
+except ImportError:
+    trade_calendar = None  # 日历模块缺失时退回原逻辑（回滚日历后脚本仍可用）
 
 # 后台/cron 运行时 stdout 是全缓冲(block-buffered), output 长时间不更新看着"卡死"
 # (实则在跑 Phase3 /fetch 慢 recipe)。reconfigure 行缓冲让日志实时 flush, 便于
@@ -61,6 +69,9 @@ HOME = os.path.expanduser("~")
 # 注意：此超时治不了 RISK-1 类失败——sw_main_flow_net 东财 push2 端点经 QG 代理必
 # RemoteDisconnected，7s 秒退返伪 ok（陈旧数据），bump 超时无效，需换源（单独排查）。
 FETCH_HTTP_TIMEOUT = 660
+LOCK_PATH = "/tmp/fmdata-governance.lock"   # 两班治理（03:15 / 19:15）与手工跑互斥（SZ3-006）
+# 两周日志里零星的 502 都是单个配方、下一班自愈；满 3 个说明代理池或 fmdata 本身出事了
+ALERT_FAILED_THRESHOLD = 3
 
 # 2026-11-13: 以下数据集的 /fetch 通路结构性不可用，但均有专属直连 cron 在刷新数据 →
 # 治理跳过、不计失败（此前每夜固定 14 条 502 噪音，数据其实一直是新鲜的）：
@@ -96,6 +107,32 @@ EXTERNALLY_REFRESHED_BY_CRON = {
     # ("script not in allowlist")，每轮假报 1 failed。数据由专属 cron 保证新鲜，
     # Phase 4b 仍按 US_CLOSE_BAND_SOURCES 审计 mtime（不影响断档告警）。
     "cboe_historical",
+    # 2026-11-27: dxy_index(广发数仓美元指数 → fmdata CSV) 由 cron 23:30 直跑
+    # fetch_dxy_index.py 唯一写入；脚本未登记 AGENT_SCRIPT_ALLOWLIST → 治理 /fetch 必 502。
+    # 新鲜度由 09:00 overseas-mtime-watchdog.sh 按 CSV mtime 看。
+    "dxy_index",
+    # 2026-11-27: trading_calendar(三市场统一交易日历) 由 cron 周日 05:40 直跑
+    # fetch_trading_calendar.py 重建；脚本未登记 AGENT_SCRIPT_ALLOWLIST → 治理 /fetch 必 502。
+    # 新鲜度按 CSV mtime 判(weekly 档, Phase 4b 的 9 天门槛覆盖得住)。
+    "trading_calendar",
+}
+
+# 跟着 A 股交易日走的配方（SZ3-039，2026-11-27）：休市日没有新数据，治理 /fetch 只是白调上游、占配额。
+# /recipes 不回市场字段，只能按名字登记；新增 A 股行情类 daily 配方时要补到这里。
+# 跳过条件见 _a_share_no_new_session()；--refresh-all 不受此限。
+A_SHARE_SESSION_RECIPES = {
+    # tushare A 股行情类
+    "daily_matrix", "daily_basic", "daily_basic_hist",
+    "hs300_daily", "market_benchmark", "ashare_index_brief", "chinext_daily", "star50_daily",
+    "sse50_index_daily", "csi500_index_daily", "csi1000_index_daily", "csi_all_a_daily",
+    "csi_all_a_total_return", "csi_cb_idx_hist",
+    "stock_moneyflow_daily", "north_money", "limit_list_d", "ashare_limit_list", "lhb_daily",
+    # agent 脚本：ETF、申万行业日线、GVRM 行情类
+    "etf_daily", "etf_data_collection", "etf_flows_a",
+    "sw_daily", "sw_first_level_amount", "sw_first_level_close", "sw_pe_history", "sw_pb_history",
+    "gvrm_adjusted_prices", "gvrm_north_activity",
+    # fmdata 内置抓取函数
+    "sw_tech_screen", "gvrm_a500_index",
 }
 
 
@@ -629,6 +666,37 @@ def audit_agent_recipe_registration(recipes=None):
         f"（{checked} 个 agent recipe 核对）")
     return bad
 
+def _a_share_no_new_session(now=None):
+    """SZ3-039: 最近一个已收盘的 A 股交易日既不是今天也不是昨天 → True（A_SHARE_SESSION_RECIPES 自那以后没有新数据）。
+
+    对治理两班的含义：交易日当晚 19:15 放行（今天收盘）；假期第一晚 19:15 也放行（重试前一交易日的数据）；
+    03:15 班只在昨天是交易日时放行。日历模块缺失 / 不可用 / 出任何问题 → None（不跳过）。"""
+    try:
+        if trade_calendar is None or not trade_calendar.available():
+            return None
+        now = now or datetime.now(ZoneInfo("Asia/Shanghai"))
+        last = trade_calendar.last_closed_session("A_SHARE", now)
+        if not last:
+            return None
+        return last not in (now.date().isoformat(), (now.date() - timedelta(days=1)).isoformat())
+    except Exception:
+        return None
+
+
+def _unfetchable_recipe(info):
+    """static 表没有取数通道（/fetch 必回 unknown source: static），直刷必 502。"""
+    return info.get("source") == "static"
+
+
+def _recipe_retired(name):
+    """配方 yaml 顶层有没有 retired: 字段（/recipes 不回这个字段）。"""
+    try:
+        with open(os.path.join(HOME, "fmdata", "store", "recipes", f"{name}.yaml")) as f:
+            return any(re.match(r"^retired:\s*\S", line) for line in f)
+    except OSError:
+        return False
+
+
 def refresh_recipes(force=False):
     """刷新需要更新的 recipe（按 update_freq 分频，避免 weekly/monthly 每夜重复重抓）
 
@@ -644,7 +712,7 @@ def refresh_recipes(force=False):
     recipes = get_fmdata_recipes()
     if not recipes or "error" in recipes:
         log("无法获取 recipe 列表", "ERROR")
-        return
+        return None   # 刷新没跑：main 据此回非 0
 
     audit_agent_recipe_registration(recipes)
 
@@ -655,8 +723,12 @@ def refresh_recipes(force=False):
 
     refreshed = 0
     failed = 0
+    failed_names = []   # 带出失败的配方名：退出码和 20:52 的告警都靠它
     skipped_freq = 0   # 因频率未到而跳过（非 daily，且不在其时间窗口内）
     skipped_external = 0   # 专属 cron 维护、/fetch 通路不通的（见 EXTERNALLY_REFRESHED_BY_CRON）
+    skipped_closed = 0        # 跟着 A 股交易日走、但近两天没有收盘的交易日（见 A_SHARE_SESSION_RECIPES）
+    skipped_static = 0     # static 表与带 retired 的配方：直刷必 502（SZ3-006 追记）
+    no_new_session = _a_share_no_new_session() if not force else False
 
     for name, info in recipes.items():
         # update_freq is a TOP-LEVEL field (server.py /recipes serves it at top level,
@@ -671,6 +743,18 @@ def refresh_recipes(force=False):
         # cron 唯一写入(append-only 冻结)；source 不在 /fetch 分发表，治理直刷必 502(unknown source)
         if info.get("source") in ("soochow_mcp", "htsc_mcp") or name in EXTERNALLY_REFRESHED_BY_CRON:
             skipped_external += 1
+            continue
+
+        # 2026-12-01（SZ3-006 追记）：static 表没有取数通道（/fetch 必回 unknown source: static），
+        # 带 retired: 的配方是守卫故意报错——直刷必 502，每月 1–3 日白报 4 个 failed。
+        # /recipes 不回 retired 字段，读配方文件才知道。
+        if _unfetchable_recipe(info) or _recipe_retired(name):
+            skipped_static += 1
+            continue
+
+        # 休市跳过（SZ3-039）：近两天没有收盘的 A 股交易日 → 这些配方没有新数据，不调上游（--refresh-all 不受此限）
+        if no_new_session and name in A_SHARE_SESSION_RECIPES:
+            skipped_closed += 1
             continue
 
         # 分频 gate：减少 weekly/monthly 的重复拉取（force 时全刷）
@@ -691,13 +775,32 @@ def refresh_recipes(force=False):
         if "error" in result:
             log(f"  ❌ {name}: {result['error']}", "WARN")
             failed += 1
+            failed_names.append(name)
         else:
             rows = result.get("rows", "?")
             log(f"  ✅ {name} ({freq}): {rows} rows")
             refreshed += 1
 
     log(f"  刷新完成: {refreshed} OK, {failed} failed, {skipped_freq} 跳过(频率未到), "
-        f"{skipped_external} 跳过(专属cron维护)")
+        f"{skipped_external} 跳过(专属cron维护), {skipped_closed} 跳过(A股休市), "
+        f"{skipped_static} 跳过(static/退役)")
+    return failed_names
+
+
+def refresh_verdict(failed):
+    """收尾判定 → (退出码, 日志最后一行)。failed 是刷新失败的配方名；None 表示没拿到 recipe 列表、刷新没跑。
+
+    20:52 那班读日志末尾的 EXIT=N：非 0 就发监控群，所以名单写在这最后一行里。
+    不满 ALERT_FAILED_THRESHOLD 个不告警：零星的 502 下一班会再刷；持续失败的由 Phase 4b 的新鲜度告警跟。
+    """
+    if failed is None:
+        return 2, "没拿到 recipe 列表，这一轮刷新没跑"
+    if not failed:
+        return 0, ""
+    names = ", ".join(failed)
+    if len(failed) >= ALERT_FAILED_THRESHOLD:
+        return 2, f"刷新失败 {len(failed)} 个: {names}"
+    return 0, f"刷新失败 {len(failed)} 个（不满 {ALERT_FAILED_THRESHOLD} 个不告警，下一班会再刷）: {names}"
 
 
 # ─────────────────────────────────────────────────────────
@@ -901,6 +1004,49 @@ def _freshness_floor_epoch():
         return time.time() - 96 * 3600
 
 
+# 2026-12-01（SZ3-066）：htsc_global_macro_factors 是 append-only、首写冻结的周度源——服务端没有
+# 新行就不写盘，mtime 不代表新鲜度（实证：服务端停在 11-06，周度抓取每周正常，mtime 停在装机当天
+# → 报 390h 假 stale）。它的「本地有没有抓到」改看抓取日志的 global 行；上游停不停更只记一行日志。
+HTSC_GLOBAL_LOG = os.path.join(HOME, "fmdata", "logs", "fetch_htsc_mcp.log")
+HTSC_GLOBAL_LINE = re.compile(
+    r"^\[(\d{4}-\d\d-\d\d) \d\d:\d\d:\d\d\] global: 服务端\d+行\(\d{4}-\d\d-\d\d\.\.(\d{4}-\d\d-\d\d)\)")
+
+
+def _htsc_global_verdict(path, now):
+    """返回 (verdict, 说明)，verdict ∈ {"ok", "stale", None}。
+
+    ok    = 9 天内抓成功过，且本地最新日期 == 服务端最新日期
+    stale = 超过 9 天没抓成功，或本地落后服务端
+    None  = 抓取日志读不到 / 解析不了 → 调用方退回 mtime 判定
+    """
+    try:
+        with open(HTSC_GLOBAL_LOG, encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+    except OSError:
+        return None, "抓取日志读不到"
+    fetched = server_max = None
+    for line in lines:
+        m = HTSC_GLOBAL_LINE.match(line)
+        if m:
+            fetched, server_max = m.group(1), m.group(2)
+    if not fetched:
+        return None, "抓取日志里没有 global 行"
+    fetched_dt = datetime.strptime(fetched, "%Y-%m-%d")
+    if (now - fetched_dt.timestamp()) / 3600 > 9 * 24:
+        return "stale", f"周度抓取 {fetched} 后超过 9 天没成功"
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            local_max = max(r[0] for r in csv.reader(f) if r and r[0][:2] == "20")
+    except (OSError, ValueError):
+        return None, "本地文件读不到"
+    if local_max != server_max:
+        return "stale", f"本地最新 {local_max}，服务端已到 {server_max}"
+    lag = (fetched_dt - datetime.strptime(server_max, "%Y-%m-%d")).days
+    note = (f"本地已与服务端同步(最近抓取 {fetched}，服务端最新 {server_max}，相隔 {lag} 天)，"
+            "跳过 mtime 判定")
+    return "ok", note + ("；⚠️ 上游停更(周度序列正常相隔 4~11 天)" if lag > 16 else "")
+
+
 def audit_daily_freshness(send_alert=True):
     """审计所有日更数据源的新鲜度，返回 stale 列表 [(name, age_hours_or_None)]。"""
     log("--- Phase 4b: 日更数据新鲜度审计 ---")
@@ -994,6 +1140,15 @@ def audit_daily_freshness(send_alert=True):
             _floor -= 36 * 3600
         if freq == "weekly" and name in WEEKLY_RELAXED_SOURCES:
             _floor = now - 16 * 24 * 3600
+        if freq == "weekly" and name == "htsc_global_macro_factors":
+            # SZ3-066：见 _htsc_global_verdict。日志判定不了（None）就落回下面的 mtime 判定。
+            verdict, note = _htsc_global_verdict(path, now)
+            if verdict == "ok":
+                log(f"  ⏭ {name}: {note}", "WARN" if "上游停更" in note else "INFO")
+                continue
+            if verdict == "stale":
+                stale.append((f"{name}(weekly, {note})", (now - os.path.getmtime(path)) / 3600))
+                continue
         if os.path.getmtime(path) < _floor:
             stale.append((f"{name}({freq})", (now - os.path.getmtime(path)) / 3600))
 
@@ -1114,6 +1269,22 @@ def rebuild_registry():
 # Main
 # ─────────────────────────────────────────────────────────
 
+_HELD_LOCK_FD = None
+
+
+def acquire_lock(path=None):
+    """拿住治理锁回 True，握到进程退出（被杀也释放）；被别的治理占着回 False。只审计的只读，不占锁。"""
+    global _HELD_LOCK_FD
+    fd = os.open(LOCK_PATH if path is None else path, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return False
+    _HELD_LOCK_FD = fd
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description="fmdata 数据治理")
     parser.add_argument("--scan-only", action="store_true", help="只扫描不归档")
@@ -1126,6 +1297,11 @@ def main():
     parser.add_argument("--audit-only", action="store_true",
                         help="只跑 Phase 4b 日更新鲜度审计（不刷新不归档，手动巡检用）")
     args = parser.parse_args()
+
+    # 两班治理与手工跑互斥（SZ3-006）。被占回 3：20:52 那班会看到 EXIT≠0
+    if not args.audit_only and not acquire_lock():
+        log("另一班治理还在跑（锁被占），这一班不跑", "WARN")
+        sys.exit(3)
 
     # 检查 fmdata
     status = get_fmdata_status()
@@ -1156,8 +1332,9 @@ def main():
         merged = merge_stray_to_fmdata(scan_results, dry_run=args.dry_run)
 
     # Phase 3: 刷新（nightly --merge 默认分频；--refresh-all 强制全刷）
+    failed = []   # 刷新失败的配方名（SZ3-006）；--scan-only 不刷新
     if not args.scan_only:
-        refresh_recipes(force=args.refresh_all)
+        failed = refresh_recipes(force=args.refresh_all)
 
     # Phase 4: 报告
     generate_report(scan_results, archived, freed_kb)
@@ -1167,6 +1344,13 @@ def main():
 
     # Phase 4c: 因子库日检（六源实弹+PIT围栏+锚包+factor_query通路）
     audit_factor_library()
+
+    # 收尾判定（SZ3-006，2026-12-01）：20:52 那班读日志末尾的 EXIT=N，非 0 就发监控群，所以名单写在最后一行
+    code, last_line = refresh_verdict(failed)
+    if last_line:
+        log(f"  {last_line}", "ERROR" if code else "WARN")
+    if code:
+        sys.exit(code)
 
 
 if __name__ == "__main__":
