@@ -1,10 +1,10 @@
 name: actual_financials
 category: fundamentals
-description: "实际财报数据(业绩报表) - 最近4个季度全市场, akshare stock_yjbb_em"
+description: "实际财报数据(业绩报表) - 最近4个季度全市场, 东财数据中心业绩报表接口(套 QG 代理池)"
 file: fundamentals/actual_financials.csv
 source: agent
 update_freq: daily
 fetch:
   func: agent
   command: "python3 /home/ubuntu/fmdata/store/scripts/fetch_actual_financials.py"
-  timeout: 120
+  timeout: 300
