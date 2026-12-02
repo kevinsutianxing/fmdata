@@ -89,6 +89,7 @@
 | A股涨跌停/炸板清单(含连板数) | **ashare_limit_list**(tushare limit_list_d; 17:05+07:45) | — | GVRM晨会看板T-0盘面速览;🔴tushare盘后才有当日数据 |
 | 核心指数日度速览(涨跌幅+成交额) | **ashare_index_brief**(上证/深成/创业板/深综) | — | 同上;成交额=上证+深综合计 |
 | 中证500/1000 全历史指数日线 | **csi500_index_daily / csi1000_index_daily**(tushare index_daily, 积分内; governance 03:15 夜刷; 2026-11-16 建——起因 GVRM 日线监控消费 sw_index_daily(SW MCP 月刷)最长滞后 30 天; tushare vs SW 重叠 5305 天收盘相对差 0.00000000%) | sw_index_daily(深历史+HSI/SPX/IXIC/N225 保留, 月刷) | — |
+| 中证红利全收益 / 中证TMT全收益 日线 | **csi_dividend_total_return(H00922.CSI) / csi_tmt_total_return(H00998.CSI)**(tushare index_daily; governance 夜刷，12-01 实测 19:17 CST 落盘; 2026-12-02 建——GVRM 看板「成长与科技：相对表现是否走强？」比值线的两腿；只有 close，open/high/low/volume 为空；12-02 与妙想逐日核对 11-30、12-01 两天收盘一致) | — | 净收益（扣红利税）版没接 |
 | 新闻/资讯 | NewsAPI 3 频道 / westock data_news | — | — |
 | 天软独有（per-meeting 等小众表） | cjpy MCP | — | 批量导出走 Python API 非 MCP |
 

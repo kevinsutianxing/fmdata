@@ -1,0 +1,12 @@
+category: market
+description: 中证红利全收益指数(H00922.CSI)日线，含分红再投资(tushare index_daily)；2026-12-02建：GVRM看板「成长与科技：相对表现是否走强」比值线
+  中证TMT全收益/中证红利全收益 的分母端，与 price 版 000922.CSI 口径不同，勿混用
+fetch:
+  date_col: trade_date
+  func: index_daily
+  params:
+    ts_code: H00922.CSI
+file: market/csi_dividend_total_return.csv
+name: csi_dividend_total_return
+source: tushare
+update_freq: daily
