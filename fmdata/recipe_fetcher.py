@@ -200,6 +200,17 @@ def _set_requests_proxy(proxy_url):
         os.environ.pop("HTTPS_PROXY", None)
 
 
+def _em_http_twin(url):
+    """东财行情主机(push2 / push2his 及带数字前缀的 push2 子域)地址的 http 版;别的主机、已经是 http 的,返回 None。
+    出口 IP 到这些主机的 443 时段性被断开(06:00 前后最明显),同一个 IP 走 80 端口取到的是同样的数据
+    (2026-12-03 三个出口实测,台账 SZ3-069)。"""
+    host = url[8:].split("/", 1)[0] if url.startswith("https://") else ""
+    name, dot, rest = host.partition(".")
+    quote = host in ("push2.eastmoney.com", "push2his.eastmoney.com") or (
+        dot and name.isdigit() and rest == "push2.eastmoney.com")
+    return "http://" + url[8:] if quote else None
+
+
 def eastmoney_get(url, params, max_tries=8, timeout=12, backoff=0.15):
     """东财经 QG 代理池 IP 轮换抓取(2026-06-16 固化,自 refresh_sw_fund_flow 的 req_retry 抽取)。
 
@@ -210,11 +221,14 @@ def eastmoney_get(url, params, max_tries=8, timeout=12, backoff=0.15):
        才轮换抽新——簇集波动窗口下抽新次数大幅下降(省 QG 余额),轮换语义仅在失败时保留。
     3. 退避递增(0.5+backoff·i)避免快速重试同一批差 IP;ProxyError 快速失败故高 max_tries 代价低。
     4. 死窗口(0%)穿不过,靠上层 cron 多次跑轮换窗口兜底(脚本诚实 exit success==0 即可)。
+    5. 443 取不到(连不上、被断、回的不是 JSON)时,先在同一个出口 IP 上试 80 端口,两条都不通才换 IP
+       (2026-12-03):少抽 IP,06:00 前后那一班也不再空手。80 是明文,只对东财行情主机用(_em_http_twin)。
 
     返回 JSON dict 或 None。
     """
     import time as _t
     import requests as _rq
+    twin = _em_http_twin(url)
     for i in range(max_tries):
         p = _get_qg_proxy()
         if not p:
@@ -224,8 +238,16 @@ def eastmoney_get(url, params, max_tries=8, timeout=12, backoff=0.15):
         try:
             return _rq.Session().get(url, params=params, timeout=timeout).json()
         except Exception:
-            _qg_ip_failed()  # 失败换 IP(粘性语义: 成功复用,失败才轮换)
-            _t.sleep(0.5 + i * backoff)
+            pass  # 443 没取到: 同一个出口 IP 上再试 80
+        if twin:
+            try:
+                js = _rq.Session().get(twin, params=params, timeout=timeout).json()
+                _qg_usage_log("http_fallback", _QG_IP_CACHE["pool"] or "?")
+                return js
+            except Exception:
+                pass
+        _qg_ip_failed()  # 两条都不通才换 IP(粘性语义: 成功复用,失败才轮换)
+        _t.sleep(0.5 + i * backoff)
     return None
 
 

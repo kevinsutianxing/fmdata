@@ -30,7 +30,6 @@ sys.path.insert(0, "/home/ubuntu/fmdata")
 from fmdata.config import STORE_DIR  # noqa: E402
 
 KLINE_URL = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
-KLINE_URL_HTTP = KLINE_URL.replace("https://", "http://")  # 2026-12-03: 代理出口对 push2his 的 443 时段性被拒, 80 通
 FIELDS2 = "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"
 COLS = ["date", "open", "close", "high", "low", "volume", "amount",
         "amp", "pct_chg", "change", "turnover"]
@@ -85,39 +84,12 @@ def _westock_kline(ts_code, lmt):
     return df
 
 
-def em_kline_json(params, max_tries=8, timeout=12):
-    """东财 kline 经 QG 代理池: 同一个出口 IP 上先 https、连不上再 http, 两条都不通才换 IP。
-
-    抽 IP 次数与原来的 eastmoney_get 相同(每换一个 IP = 代理池 1 单位)。2026-12-03 实测: 06:00 前后
-    抽到的出口 IP 对 push2his:443 的 CONNECT 被直接断开, 同一个 IP 走 80 端口 0.2 秒返回完整日线
-    (datacenter 接口的 443 不受影响)。返回 JSON dict, 全部失败返回 None。
-    """
-    import time
-    import requests
-    from fmdata.recipe_fetcher import _get_qg_proxy, _qg_ip_failed, _set_requests_proxy
-    for i in range(max_tries):
-        proxy = _get_qg_proxy()
-        if not proxy:
-            time.sleep(1)
-            continue
-        _set_requests_proxy(proxy)
-        try:
-            return requests.Session().get(KLINE_URL, params=params, timeout=timeout).json()
-        except Exception:  # noqa: BLE001 — 连不上、被拒、回的不是 JSON: 同一个 IP 再试 80
-            pass
-        try:
-            return requests.Session().get(KLINE_URL_HTTP, params=params, timeout=timeout).json()
-        except Exception:  # noqa: BLE001
-            _qg_ip_failed()
-            time.sleep(0.5 + i * 0.15)
-    return None
-
-
 def fetch_one(ts_code, secid, lmt):
     """单指数 kline 拉取 → DataFrame(date/open/high/low/close/volume/amount/name)。"""
     if ts_code in WESTOCK_CODES:
         return _westock_kline(ts_code, lmt)
-    js = em_kline_json({
+    from fmdata.recipe_fetcher import eastmoney_get
+    js = eastmoney_get(KLINE_URL, {
         "secid": secid, "klt": "101", "fqt": "0", "lmt": lmt, "end": "20500000",
         "iscca": "1", "fields1": "f1,f2,f3,f4,f5,f6,f7,f8", "fields2": FIELDS2,
         "ut": "f057cbcbce2a86e2866ab8877db1d059", "forcect": "1"})
