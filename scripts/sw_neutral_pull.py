@@ -1,120 +1,199 @@
 #!/usr/bin/env python3
 """SW 新因子库 10 张风格中性化表(*_Neutral)月末采样 → sw_neutral_monthend.csv(宽表, 列=估值_中性 等)。
 
-中性化版=合成因子剔除共线风格后的残差强度, 对指增 TE 控制直接有用。日频表取月末(全月最后交易日)。
-用法: setsid nohup python3 sw_neutral_pull.py >> ~/fmdata/logs/sw_neutral_pull.log 2>&1 &
-断点续跑: 已有 (date,ts_code) 跳过; codes 对半规避 5000 行上限。
+中性化版=合成因子剔除共线风格后的残差强度, 对指增 TE 控制直接有用。日频表取月末（当月最后一个交易日，统一交易日历）。
+
+2026-12-06 重写（台账 SZ3-091）：原来每表查「月末前 13 天」× 半个股票池，超过服务端行数上限，
+每期只回约 2 成股票、近一年 10 列只有估值一列有值。现在每表只问月末那一天（股票池对半，每半不到 5000 行）。
+  - 月度自动补新月（cron 每月 2～20 日每天一班）：只补文件里没有、已经走完的月份；
+    近三个月里任一张表还没发布就整月不写、等下一班（原样退出，退出码 0）。
+  - --rebuild：从 2016-01 起全部重拉，写到 --out 指的另一个文件（不动正本），核过再换；老月份偶发回空会隔两秒再问一遍。
+  - 补完正本以后自动转 parquet（convert_monthly_to_parquet.py sw_neutral_monthend）。
+用法:
+    python3 sw_neutral_pull.py                                   # cron 用：补缺的月份，没有要补的就退出 0
+    python3 sw_neutral_pull.py --rebuild --out /path/to/new.csv  # 全量重拉到别的文件
+    python3 sw_neutral_pull.py --out /path/to/copy.csv --asof 2026-12-05 --only 2026-11-30   # 演练
 """
+import argparse
+import calendar
+import os
+import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pandas as pd
 
 sys.path.insert(0, "/home/ubuntu/fmdata")
-from fmdata.config import STORE_DIR
-from fmdata.recipe_fetcher import _SwMcpClient, SW_MCP_URL, SW_MCP_CODE
+sys.path.insert(0, "/home/ubuntu/fmdata/store/scripts")
+from fmdata.config import STORE_DIR  # noqa: E402
+from fmdata.recipe_fetcher import _SwMcpClient, SW_MCP_CODE, SW_MCP_URL  # noqa: E402
+import trade_calendar as tc  # noqa: E402  统一交易日历：月末交易日从这里取
 
 OUT = STORE_DIR / "factors/sw_neutral_monthend.csv"
 UNI = STORE_DIR / "factors/sw_universe.csv"
+CONVERT = Path("/home/ubuntu/fmdata/scripts/convert_monthly_to_parquet.py")
 SLEEP = 0.25
+START = "201601"
+CST = timezone(timedelta(hours=8))
 
 TABLES = {  # 英文表名 -> 中文列名(标准术语+首现注释: _中性=该风格剔除市值/行业等共线暴露后的残差强度)
     "CN_ASHARE_STYLE/Value_Neutral": "估值_中性",
     "CN_ASHARE_STYLE/Volatility_Neutral": "低波_中性",
     "CN_ASHARE_STYLE/Liquidity_Neutral": "低流动性_中性",
-    "CN_ASHARE_STYLE/Analyst_Neutral": "分析师_中性",
     "CN_ASHARE_STYLE/Momentum_Neutral": "动量_中性",
     "CN_ASHARE_STYLE/Reverse_Neutral": "反转_中性",
     "CN_ASHARE_STYLE/Size_Neutral": "市值_中性",
     "CN_ASHARE_STYLE/Growth_Neutral": "成长_中性",
     "CN_ASHARE_STYLE/Profitable_Neutral": "盈利_中性",
     "CN_ASHARE_STYLE/Dividend_Neutral": "红利_中性",
+    "CN_ASHARE_STYLE/Analyst_Neutral": "分析师_中性",
 }
+COLS = list(TABLES.values())
 
 
 def log(msg):
-    print(f"[{datetime.now().strftime('%F %T')}] {msg}", flush=True)
+    print(f"[{datetime.now(CST).strftime('%F %T')}] {msg}", flush=True)
 
 
-def fetch(cli, table, start, end, codes):
+def fetch(cli, table, td, codes):
     for attempt in range(3):
         try:
             d = cli.call("factorlib_query_factor",
-                         {"name": table, "start": start, "end": end, "codes": codes}, 120)
+                         {"name": table, "start": td, "end": td, "codes": codes}, 120)
             return d.get("data", [])
-        except Exception as e:
-            log(f"ERROR {table} {start} try{attempt+1}: {str(e)[:120]}")
+        except Exception as e:  # noqa: BLE001
+            log(f"ERROR {table} {td} try{attempt+1}: {str(e)[:120]}")
             time.sleep(5 * (attempt + 1))
     return None
 
 
-def main():
-    cli = _SwMcpClient(SW_MCP_URL, SW_MCP_CODE)
-    codes = pd.read_csv(UNI)["ts_code"].tolist()
-    half = (len(codes) + 1) // 2
-    halves = [codes[:half], codes[half:]]
-    have = set()
-    if OUT.exists():
-        try:
-            for chunk in pd.read_csv(OUT, usecols=["date", "ts_code"], chunksize=200000):
-                have |= set(zip(chunk["date"], chunk["ts_code"]))
-        except Exception:
-            pass
-    log(f"universe={len(codes)} 已有对={len(have)} tables={len(TABLES)}")
+def month_ends(asof, after=None):
+    """2016-01 起到 asof 已经走完的每个月的月末交易日 → ['YYYY-MM-DD']；after 给了就只留它之后的。"""
+    out, y, m = [], int(START[:4]), int(START[4:])
+    while True:
+        last = f"{y:04d}-{m:02d}-{calendar.monthrange(y, m)[1]:02d}"
+        if last > asof:
+            break
+        td = tc.last_trading_day("A_SHARE", last)
+        if td and (after is None or td > after):
+            out.append(td)
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    return out
 
-    months = pd.period_range("2016-01", pd.Period.now(freq="M") - 1, freq="M")
-    have_months = {d[:7] for d, _ in have}
-    for m in months:
-        if f"{m.year:04d}-{m.month:02d}" in have_months:
-            continue  # 月级跳过: 已有月不重查
-        start = (m.end_time - pd.Timedelta(days=12)).strftime("%Y%m%d")
-        end = m.end_time.strftime("%Y%m%d")
-        month_rows = {}
-        for table in TABLES:
-            rows = []
-            for h in halves:
-                r = fetch(cli, table, start, end, h)
-                if r is None:
-                    rows = None
-                    break
-                rows += r
+
+def pull_month(cli, td, codes, strict):
+    """这个月 10 张表各问月末那一天 → (本月各股的值 {code: {列: 值}}, 没回行的表)。
+    strict（近三个月）时任一张表 0 行就算服务端还没发布 → (None, 没回行的表)；网络 / 服务端出错也是 (None, …)。"""
+    half = (len(codes) + 1) // 2
+    halves = (codes[:half], codes[half:])
+    td8 = td.replace("-", "")
+    recs, missing = {}, []
+
+    def grab(table):
+        got = []
+        for chunk in halves:
+            r = fetch(cli, table, td8, chunk)
+            if r is None:
+                return None
+            got += [x for x in r if str(x["TRADE_DATE"]) == td8]
+        return got
+
+    for table, col in TABLES.items():
+        rows = grab(table)
+        if rows is None:
+            return None, [table]
+        if not rows and not strict:      # 老月份偶发回空：隔两秒再问一遍，再认定服务端没有这张表
+            time.sleep(2)
+            rows = grab(table)
             if rows is None:
-                log(f"SKIP {m} {table}: 拉取失败留待续跑")
-                continue
-            if rows:
-                last = max(x["TRADE_DATE"] for x in rows)
-                for x in rows:
-                    if x["TRADE_DATE"] == last:
-                        key = x["CODE"]
-                        if key not in month_rows:
-                            month_rows[key] = {}
-                        month_rows[key][TABLES[table]] = x.get(f"{table.split('/')[-1]}", None) or next(iter([v for k, v in x.items() if k not in ("TRADE_DATE", "CODE")]), None)
-        if not month_rows:
-            log(f"{m}: 0 行")
+                return None, [table]
+        if not rows:
+            missing.append(table)
+            if strict:
+                return None, missing
             continue
-        date_str = str(pd.Period(m).end_time.date())
-        recs = [{"date": date_str, "ts_code": k, **v} for k, v in month_rows.items()
-                if (date_str, k) not in have]
-        if recs:
-            df = pd.DataFrame(recs)
-            header = not OUT.exists()
-            df.to_csv(OUT, mode="a", header=header, index=False)
-            have |= set(zip(df["date"], df["ts_code"]))
-            log(f"{m}: +{len(df)} 行 x {len(TABLES)} 列")
+        key = table.split("/")[-1]
+        for x in rows:
+            v = x.get(key)
+            if v is None:
+                v = next((v for k, v in x.items() if k not in ("TRADE_DATE", "CODE")), None)
+            recs.setdefault(x["CODE"], {})[col] = v
+    return recs, missing
+
+
+def main():
+    ap = argparse.ArgumentParser(description="SW 10 张风格中性化表的月末采样：补缺的月份，或全量重拉")
+    ap.add_argument("--rebuild", action="store_true", help="从 2016-01 起全部重拉，写到 --out 指的另一个文件")
+    ap.add_argument("--out", default=str(OUT), help="写到哪个文件（--rebuild 必须给一个正本以外的路径）")
+    ap.add_argument("--asof", default=datetime.now(CST).strftime("%Y-%m-%d"), help="算到哪一天为止已经走完的月份")
+    ap.add_argument("--only", default="", help="演练用：只拉这些月末交易日（逗号分隔 YYYY-MM-DD）")
+    args = ap.parse_args()
+    out = Path(args.out)
+    if args.rebuild and out.resolve() == OUT.resolve():
+        raise SystemExit("--rebuild 不能写正本，用 --out 指到别的文件")
+    cli = _SwMcpClient(SW_MCP_URL, SW_MCP_CODE)
+    codes = pd.read_csv(UNI)["ts_code"].astype(str).tolist()
+    have = set()
+    if out.exists():
+        have = set(pd.read_csv(out, usecols=["date"])["date"].astype(str))
+    ends = month_ends(args.asof)
+    if not args.rebuild:                 # 只补文件里最后一个月之后的
+        done = max(have) if have else None
+        ends = [d for d in ends if done is None or d > done]
+        if not ends:
+            log(f"ALREADY_UP_TO_DATE（已有到 {done}）")
+            return 0
+    if args.only:
+        keep = set(args.only.split(","))
+        ends = [d for d in ends if d in keep]
+    log(f"universe={len(codes)} 已有 {len(have)} 个月；要拉 {len(ends)} 个"
+        + (f"（{ends[0]}..{ends[-1]}）" if ends else ""))
+    recent_from = str(pd.Timestamp(args.asof) - pd.Timedelta(days=100))[:10]
+    appended, waited, gaps = 0, False, []
+    for td in ends:
+        if td in have:
+            continue
+        recs, missing = pull_month(cli, td, codes, td >= recent_from)
+        if recs is None:
+            log(f"[WAIT] {td}: {'、'.join(missing)} 还没发布（或拉取失败），整月不写，等下一班")
+            waited = True
+            break
+        if not recs:
+            log(f"[WAIT] {td}: 10 张表都是 0 行，等下一班")
+            waited = True
+            break
+        if missing:
+            log(f"{td}: 服务端这个月没有 {'、'.join(missing)}")
+            gaps.append(td)
+        df = pd.DataFrame([{"date": td, "ts_code": k, **v} for k, v in recs.items()])[["date", "ts_code"] + COLS]
+        if args.rebuild:
+            df.to_csv(out, mode="a", header=not out.exists(), index=False)
         else:
-            log(f"{m}: 全部已有")
+            old = pd.read_csv(out) if out.exists() else pd.DataFrame(columns=["date", "ts_code"] + COLS)
+            df = pd.concat([old, df], ignore_index=True)
+            tmp = out.with_suffix(".csv.tmp")
+            df.to_csv(tmp, index=False)
+            os.replace(tmp, out)
+        appended += 1
+        log(f"{td}: +{len(df)} 行，10 列里有值的 {int((df[COLS].notna().sum() > 0).sum())} 列")
         time.sleep(SLEEP)
 
-    if OUT.exists():
-        df = pd.read_csv(OUT)
-        df = df.drop_duplicates(subset=["date", "ts_code"], keep="last")
+    if args.rebuild and appended:
+        df = pd.read_csv(out).drop_duplicates(["date", "ts_code"], keep="last")
         df = df.sort_values(["date", "ts_code"]).reset_index(drop=True)
-        tmp = OUT.with_suffix(".csv.tmp")
+        tmp = out.with_suffix(".csv.tmp")
         df.to_csv(tmp, index=False)
-        tmp.rename(OUT)
-        log(f"consolidate: {len(df)} rows -> {OUT}")
-    log("NEUTRAL PULL DONE")
+        os.replace(tmp, out)
+        log(f"consolidate: {len(df)} 行 / {df['date'].nunique()} 个月 -> {out}")
+    if gaps:
+        log(f"服务端缺表的月份 {len(gaps)} 个：{gaps[:12]}{' …' if len(gaps) > 12 else ''}")
+    if appended and not args.rebuild and out.resolve() == OUT.resolve():
+        r = subprocess.run([sys.executable, str(CONVERT), "sw_neutral_monthend"], capture_output=True, text=True)
+        log(f"转 parquet rc={r.returncode}：{(r.stdout + r.stderr).strip().splitlines()[-1:]}")
+        if r.returncode != 0:
+            return 1
     return 0
 
 

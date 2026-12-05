@@ -5,6 +5,7 @@
 - 单文件、按 (date, ts_code) 排序、row_group 65,536 → 行组 date 统计可裁剪
 - ts_code 字典编码；数值 float64 原样（禁降 float32）
 - CSV 保持不动（正本暂不切换，parquet 作为快速读取层）
+- 2026-12-06：可以只转指定的表（命令行参数给表名，不给就三张都转）——月度自动刷新只动了中性化表时用
 """
 import os
 import sys
@@ -27,9 +28,10 @@ def convert(name):
     df = pd.read_csv(src)
     df = df.sort_values(["date", "ts_code"]).reset_index(drop=True)
     tbl = pa.Table.from_pandas(df, preserve_index=False)
-    pq.write_table(tbl, dst, compression="zstd", compression_level=3,
+    pq.write_table(tbl, dst + ".tmp", compression="zstd", compression_level=3,
                    use_dictionary=["ts_code", "date"],
                    write_statistics=True, row_group_size=65_536)
+    os.replace(dst + ".tmp", dst)     # 先写完再换名：半夜转一半被打断也不会留下半份 parquet
     w = time.time() - t0
 
     # 校验: 行数/列名/逐块值全等(排序后对齐)
@@ -53,5 +55,6 @@ def convert(name):
     return ok
 
 if __name__ == "__main__":
-    allok = all(convert(n) for n in TABLES)
+    names = sys.argv[1:] or TABLES
+    allok = all(convert(n) for n in names)
     sys.exit(0 if allok else 1)
