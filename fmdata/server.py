@@ -806,7 +806,7 @@ def create_recipe(request: Request, recipe: dict):
     - source: agent/remote → requires X-API-Key header (can execute commands)
     - name must match [A-Za-z0-9_-]+
     """
-    from fmdata.registry import RECIPES_DIR, init_registry_from_store
+    from fmdata.registry import RECIPES_DIR
     name = recipe.get("name")
     if not name:
         return JSONResponse(status_code=400, content={"status": "error", "message": "recipe must have a 'name'"})
@@ -850,7 +850,8 @@ def create_recipe(request: Request, recipe: dict):
     with open(recipe_path, "w") as f:
         _yaml.dump(recipe, f, default_flow_style=False, allow_unicode=True)
 
-    init_registry_from_store()
+    # 不做全量 registry 重建：重建要把整个 store 扫一遍，在服务进程里实测占住 5 分多钟（12-02、12-05 各两次，
+    # SZ3-068 / SZ3-087）。这条配方由首次 fetch 自动登记——同手放 yaml 再 POST /fetch/{name} 那条路。
 
     auto_fetch = recipe.get("_auto_fetch", True)
     fetch_result = None
