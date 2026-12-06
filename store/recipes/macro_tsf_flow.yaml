@@ -1,7 +1,10 @@
-category: macro
-description: 社会融资规模增量月度亿元(商务部)
-fetch:
-  func: macro_china_shrzgm
-file: macro/macro_tsf_flow.csv
 name: macro_tsf_flow
-source: akshare
+category: macro
+description: 社会融资规模增量及分项（月度，亿元；2002 年起），与 macro_tsf 同构。2026-11-28 起来源：广发 gfclaw 数仓（Wind 口径），由 fetch_gfclaw_macro.py 物化；原 akshare macro_china_shrzgm（当时没有取到数据）
+file: macro/macro_tsf_flow.csv
+source: agent
+update_freq: daily
+fetch:
+  func: agent
+  command: python3 /home/ubuntu/fmdata/store/scripts/fetch_gfclaw_macro.py macro_tsf_flow
+  timeout: 120

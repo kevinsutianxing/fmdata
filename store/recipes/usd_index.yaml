@@ -1,6 +1,6 @@
 name: usd_index
 category: overseas
-description: "美元指数"
+description: "欧元兑美元（周更，不是美元指数）— 美联储 H.10 汇率表里「1 欧元兑多少美元」这一行，FRED 序列 DEXUSEU；每周一美东下午发布到上周五，数据停 5~7 天属正常。要美元指数用 dxy_index"
 file: overseas/usd_index.csv
 source: remote
 update_freq: daily

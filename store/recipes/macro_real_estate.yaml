@@ -1,0 +1,7 @@
+category: macro
+description: 房地产开发投资与销售(统计局)
+fetch:
+  func: macro_china_real_estate
+file: macro/macro_real_estate.csv
+name: macro_real_estate
+source: akshare

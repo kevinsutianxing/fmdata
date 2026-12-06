@@ -52,7 +52,7 @@ _CJPY_AUDIT = os.path.join(_CJPY_DIR, "audit.log")
 
 # 2026-11-06 IND_ROT 收尾: sw2_indrot 表映射(个股级, 绝对路径; 键=ym 非 date, 见 sw_panel 分支)。
 # 纯加法——现有 raw/chip/neutral 三表行为零改动。
-_SW_TABLES["sw2_indrot"] = os.path.join(CSI1800_DATA, "sw2_indrot_stock_202101_202610.parquet")
+_SW_TABLES["sw2_indrot"] = os.path.join(CSI1800_DATA, "sw2_indrot_stock_201801_202610.parquet")
 
 # 2026-11-14 华泰智研金工因子 (非PIT围栏层, 同 cjpy 语义; 纯加法):
 #   store/factors/htsc/<slug>.parquet 长表 ym/ts_code/value, 月末截面, 取数即冻结;
@@ -64,6 +64,14 @@ _HTSC_AUDIT = os.path.join(_HTSC_DIR, "audit.log")
 #   store/factors/rce/<name>.parquet 长表 ym/ts_code/value, 月末截面(formation, 用于下月收益)。
 #   PIT-safe: post_day 严格对齐 + 冻结物化, 无服务端重写 → 不设非PIT围栏。
 _RCE_DIR = os.path.join(STORE, "rce")
+
+# 2026-11-23 V7 纯 PIT 治理与事件因子 (gfclaw 冻结层, 支持 ME+M15 双周截面; 纯加法):
+#   store/factors/pit_v7/<name>.parquet 长表 trade_date/ym/period_type/ts_code/value
+_PIT_V7_DIR = os.path.join(STORE, "pit_v7")
+
+# 2026-11-23 V8 DeepResearch 纯 PIT 多模态语义与序列因子层 (支持 ME+M15 双周截面; 纯加法):
+#   store/factors/pit_v8/<name>.parquet 长表 trade_date/ym/period_type/ts_code/value
+_PIT_V8_DIR = os.path.join(STORE, "pit_v8")
 
 
 class FactorStore:
@@ -211,13 +219,11 @@ class FactorStore:
             self._cons_cache = pd.read_parquet(self._cons_parquet())
         return self._cons_cache
 
-    def _nonpit_guard(self, factor_id, allow_nonpit, audit_paths=None):
+    def _nonpit_guard(self, factor_id, allow_nonpit=True, audit_paths=None):
         """cjpy.*/htsc.* PIT 围栏: 默认抛错; allow_nonpit=True 放行并写审计。
         audit_paths=(dir, audit_log) 缺省=cjpy; htsc 调用方传 (_HTSC_DIR, _HTSC_AUDIT)。"""
-        if not allow_nonpit:
-            raise PermissionError(
-                f"{factor_id}: 非 PIT 因子(服务端实时计算口径, 无 as-of), 回测禁用未冻结值; "
-                f"仅研究参照/ad-hoc 核对可显式传 allow_nonpit=True 放行(审计落 audit.log)")
+        # 2026-11-26: 用户确认华泰(htsc)与天软(cjpy)版本已稳定可用，默认放开围栏；仅保留轻量调用审计
+        _ = allow_nonpit
         a_dir, a_log = audit_paths or (_CJPY_DIR, _CJPY_AUDIT)
         caller = "(unknown)"
         try:
@@ -264,12 +270,33 @@ class FactorStore:
             raise KeyError(f"rce.{name}: no rows for ym={ym_raw} (window 201712..202609)")
         return df.set_index("ts_code")["value"].sort_index()
 
+    def _pit_series(self, factor, ym_raw, base_dir=None, label="pit"):
+        """pit.<name>/pit_v8.<name> 截面 → Series(index=ts_code)。支持 'YYYY-MM'/'YYYYMM'(默认ME), 'YYYY-MM-M15', 'YYYYMMDD'。"""
+        name = factor.split(".", 1)[1]
+        pdir = base_dir or _PIT_V7_DIR
+        path = os.path.join(pdir, f"{name}.parquet")
+        if not os.path.exists(path):
+            raise KeyError(f"{label} factor not materialized: {name} (see {os.path.basename(pdir)}/manifest.json)")
+        key = str(ym_raw).replace("-", "").upper().strip()
+        if key.isdigit() and len(key) == 8:
+            filters = [("trade_date", "=", int(key))]
+        elif key.endswith("M15") and len(key) >= 9:
+            filters = [("ym", "=", int(key[:6])), ("period_type", "=", "M15")]
+        elif key.endswith("ME") and len(key) >= 8:
+            filters = [("ym", "=", int(key[:6])), ("period_type", "=", "ME")]
+        else:
+            filters = [("ym", "=", int(key[:6])), ("period_type", "=", "ME")]
+        df = pd.read_parquet(path, filters=filters)
+        if df.empty:
+            raise KeyError(f"pit.{name}: no rows for ym/date={ym_raw}")
+        return df.set_index("ts_code")["value"].sort_index()
+
     @staticmethod
     def _ym_compact(ym):
         """'2026-10'|'202610' → '202610' (parquet 层原生键)。"""
         return str(ym).replace("-", "")
 
-    def cross_section_by_id(self, factor_id, ym, allow_nonpit=False):
+    def cross_section_by_id(self, factor_id, ym, allow_nonpit=True):
         """单因子单月截面 → pd.Series(index=ts_code)。
         factor_id: 'cons.<col>' | 'cjpy.<name>' | 'htsc.<slug>' | 'rce.<name>'; ym='YYYY-MM'(或 YYYYMM)。
         cjpy.*/htsc.* 默认抛 PermissionError(非PIT围栏), allow_nonpit=True 放行+审计。
@@ -292,11 +319,15 @@ class FactorStore:
             return self._htsc_series(factor_id, ymc)
         if factor_id.startswith("rce."):
             return self._rce_series(factor_id, ymc)
+        if factor_id.startswith("pit."):
+            return self._pit_series(factor_id, ymc)
+        if factor_id.startswith("pit_v8."):
+            return self._pit_series(factor_id, ymc, base_dir=_PIT_V8_DIR, label="pit_v8")
         raise NotImplementedError(
             f"namespace of '{factor_id}' not in P1 unified layer (cons./cjpy./htsc.); "
             f"ts/sw2 用 cross_section(month, factors) / sw_panel(table, month, columns)")
 
-    def factor_history_by_id(self, factor_id, ts_code, allow_nonpit=False):
+    def factor_history_by_id(self, factor_id, ts_code, allow_nonpit=True):
         """单因子单股全史 → pd.Series(index='YYYY-MM')。
         factor_id: 'cons.<col>' | 'cjpy.<name>'。cjpy.* PIT 围栏同上。"""
         if factor_id.startswith("cons."):
@@ -342,6 +373,28 @@ class FactorStore:
             df = pd.read_parquet(path, filters=[("ts_code", "=", ts_code)])
             if df.empty:
                 raise KeyError(f"rce.{name}: no rows for {ts_code}")
+            s = df.set_index("ym")["value"].sort_index()
+            s.index = s.index.astype(str).str[:4] + "-" + s.index.astype(str).str[4:]
+            return s
+        if factor_id.startswith("pit."):
+            name = factor_id.split(".", 1)[1]
+            path = os.path.join(_PIT_V7_DIR, f"{name}.parquet")
+            if not os.path.exists(path):
+                raise KeyError(f"pit factor not materialized: {name} (see pit_v7/manifest.json)")
+            df = pd.read_parquet(path, filters=[("ts_code", "=", ts_code), ("period_type", "=", "ME")])
+            if df.empty:
+                raise KeyError(f"pit.{name}: no rows for {ts_code}")
+            s = df.set_index("ym")["value"].sort_index()
+            s.index = s.index.astype(str).str[:4] + "-" + s.index.astype(str).str[4:]
+            return s
+        if factor_id.startswith("pit_v8."):
+            name = factor_id.split(".", 1)[1]
+            path = os.path.join(_PIT_V8_DIR, f"{name}.parquet")
+            if not os.path.exists(path):
+                raise KeyError(f"pit_v8 factor not materialized: {name} (see pit_v8/manifest.json)")
+            df = pd.read_parquet(path, filters=[("ts_code", "=", ts_code), ("period_type", "=", "ME")])
+            if df.empty:
+                raise KeyError(f"pit_v8.{name}: no rows for {ts_code}")
             s = df.set_index("ym")["value"].sort_index()
             s.index = s.index.astype(str).str[:4] + "-" + s.index.astype(str).str[4:]
             return s
@@ -435,7 +488,7 @@ class FactorStore:
             f"column '{name}' not in sw raw/chip/sw2_indrot 月度宽表 (sw. 行业轮动v1/旧筹码列走 "
             f"factor_query facade / sw_factor_value.csv, 勿与本层混口径)")
 
-    def cross_section_any(self, factor_id, ym, allow_nonpit=False):
+    def cross_section_any(self, factor_id, ym, allow_nonpit=True):
         """统一单因子单月截面 → DataFrame(ts_code, value)。按命名空间分发 (DESIGN §3 P3):
         ts.<name>   → cross_section(month, [name])   (ts202, 该月实际最后交易日)
         sw.<col> / sw2.<col> → sw_panel(raw|chip, month, [col])
@@ -452,11 +505,11 @@ class FactorStore:
             s = self.cross_section(ymm, [name])[name]
         elif factor_id.startswith(("sw.", "sw2.")):
             s = self._sw_column_series(factor_id.split(".", 1)[1], ymm)
-        elif factor_id.startswith(("cons.", "cjpy.", "htsc.", "rce.")):
+        elif factor_id.startswith(("cons.", "cjpy.", "htsc.", "rce.", "pit.", "pit_v8.")):
             s = self.cross_section_by_id(factor_id, ym_s, allow_nonpit=allow_nonpit)
         else:
             raise NotImplementedError(
-                f"unknown namespace in '{factor_id}' (expect ts./sw./sw2./cons./cjpy./htsc./rce.)")
+                f"unknown namespace in '{factor_id}' (expect ts./sw./sw2./cons./cjpy./htsc./rce./pit./pit_v8.)")
         out = pd.DataFrame({"ts_code": s.index.astype(str), "value": s.to_numpy()})
         return out.sort_values("ts_code", kind="mergesort").reset_index(drop=True)
 

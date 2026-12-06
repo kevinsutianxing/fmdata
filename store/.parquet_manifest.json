@@ -1,0 +1,352 @@
+{
+ "research_export/csi1800_full_3474_20261005/daily_basic.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:03"
+ },
+ "fundamentals/irm_qa.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:03"
+ },
+ "research_export/csi1800_full_3474_20261005/daily.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:03"
+ },
+ "research_export/daily_basic.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:03"
+ },
+ "fundamentals/consensus_history/report_rc_full_history.csv": {
+  "status": "OK",
+  "rows": 2094140,
+  "csv_bytes": 490312261,
+  "parquet_bytes": 73807464,
+  "converted_at": "2026-12-05 04:40:31"
+ },
+ "factors/sw_raw_monthend_v2.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:31"
+ },
+ "research_export/daily.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:31"
+ },
+ "market/cb_daily.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:31"
+ },
+ "market/chip_window_20250701_20260930/moneyflow.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:31"
+ },
+ "market/adj_factor_csi1800.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:31"
+ },
+ "research_export/csi1800_full_3474_20261005/adj_factor.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:31"
+ },
+ "research_export/fina_indicator_full-20260922.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:31"
+ },
+ "research_export/stk_limit.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:31"
+ },
+ "market/chip_window_20250701_20260930/daily.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:31"
+ },
+ "factors/ts_compare_factors.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:31"
+ },
+ "research_export/adj_factor.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:31"
+ },
+ "market/chip_window_20250701_20260930/daily_basic.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:31"
+ },
+ "factors/sw_chip_monthend_v2.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:31"
+ },
+ "research_export/fina_indicator.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:33"
+ },
+ "factors/sw_factor_value_v2.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:33"
+ },
+ "data/soochow/soochow_timing_section.csv": {
+  "status": "OK",
+  "rows": 704612,
+  "csv_bytes": 65621546,
+  "parquet_bytes": 10502761,
+  "converted_at": "2026-12-05 04:40:33"
+ },
+ "research_export/balancesheet.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:33"
+ },
+ "market/stock_daily_for_cb.csv": {
+  "status": "OK",
+  "rows": 946224,
+  "csv_bytes": 47200584,
+  "parquet_bytes": 5330700,
+  "converted_at": "2026-12-05 04:40:33"
+ },
+ "market/chip_window_20250701_20260930/adj_factor.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:33"
+ },
+ "market/fact_500_nav_v2.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:33"
+ },
+ "research_export/income.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:33"
+ },
+ "market/fact_500_nav.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:33"
+ },
+ "fundamentals/consensus_panel_full_history.csv": {
+  "status": "SKIP_JSON",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:33"
+ },
+ "factors/monthly_returns.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:33"
+ },
+ "fundamentals/research_reports.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-11-28 09:26:54"
+ },
+ "market/fact_500_portfolio_v4.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:33"
+ },
+ "research_export/cashflow.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:33"
+ },
+ "market/fact_500_industry_alloc.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:33"
+ },
+ "market/fact_500_portfolio_v3.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:33"
+ },
+ "market/us_equity_kline_em.csv": {
+  "status": "OK",
+  "rows": 180956,
+  "csv_bytes": 24163302,
+  "parquet_bytes": 7468541,
+  "converted_at": "2026-12-05 04:40:33"
+ },
+ "fundamentals/em_analyst_reports/em_reports_raw.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:33"
+ },
+ "market/daily_basic_window_20260822_20260930.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:33"
+ },
+ "fundamentals/fina_indicator/fina_indicator_combined.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:33"
+ },
+ "market/equity_etf_monthly_aum.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:34"
+ },
+ "factors/sw_neutral_monthend.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:34"
+ },
+ "fundamentals/consensus_history.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:34"
+ },
+ "market/adj_factor_csi300.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:34"
+ },
+ "market/etf_monthly_aum.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:34"
+ },
+ "market/chip_window_full_20261001_20261030/moneyflow.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:34"
+ },
+ "market/daily_window_20260822_20260930.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:34"
+ },
+ "data/soochow/soochow_stock_flow.csv": {
+  "status": "OK",
+  "rows": 151457,
+  "csv_bytes": 20353893,
+  "parquet_bytes": 4848105,
+  "converted_at": "2026-12-05 04:40:34"
+ },
+ "fundamentals/disclosure_report.csv": {
+  "status": "OK",
+  "rows": 42060,
+  "csv_bytes": 11174296,
+  "parquet_bytes": 110848,
+  "converted_at": "2026-11-26 04:40:05"
+ },
+ "market/chip_window_ext_20261001_20261027/moneyflow.csv": {
+  "status": "SKIP_FRESH",
+  "rows": null,
+  "csv_bytes": null,
+  "parquet_bytes": null,
+  "converted_at": "2026-12-05 04:40:34"
+ },
+ "market/cboe_historical/cboe_historical_summary.csv": {
+  "status": "OK",
+  "rows": 210374,
+  "csv_bytes": 14414368,
+  "parquet_bytes": 3355582,
+  "converted_at": "2026-12-05 04:40:34"
+ },
+ "data/soochow/soochow_etf_flow.csv": {
+  "status": "OK",
+  "rows": 50054,
+  "csv_bytes": 10659720,
+  "parquet_bytes": 1945224,
+  "converted_at": "2026-12-05 04:40:34"
+ }
+}

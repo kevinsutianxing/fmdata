@@ -72,6 +72,9 @@ if src == "sw":
     cols = ["date", "ts_code", name]
     try:
         df = pd.read_csv(SW_CSV, usecols=cols)
+    except FileNotFoundError:
+        die("sw v1 因子库已于 2026-11-17 退役(原 sw_factor_value.csv 改名 RETIRED,见 factors/sw_factor_value.RETIRED.md);"
+            "sw.* 全部 DEPRECATED,替代=sw2 因子(GET /data/factor_catalog source=sw2)")
     except ValueError as e:
         die(f"sw 因子不存在或读列失败: {e}；可用因子见 /data/factor_catalog source=sw")
     if trade_date:
@@ -172,8 +175,78 @@ elif src == "rce":
         "factor_value": df["value"],
     })
 
+elif src == "htsc":
+    # Existing frozen monthly snapshots only; missing months must fail, never forward-fill.
+    if not trade_date:
+        die("htsc 源需要 trade_date（YYYYMMDD 或 YYYYMM）")
+    if name not in {"composite_value", "composite_growth", "vp_fullband_fusion"}:
+        die(f"htsc 因子未物化: {name}")
+    ym = trade_date[:6]
+    if len(ym) != 6 or not ym.isdigit():
+        die("htsc trade_date 格式必须为 YYYYMM 或 YYYYMMDD")
+    p = STORE / f"factors/htsc/{name}.parquet"
+    if not p.exists():
+        die(f"htsc 因子未物化: {name}")
+    df = pd.read_parquet(p, filters=[("ym", "=", ym)])
+    if ts_code:
+        df = df[df["ts_code"] == ts_code]
+    if df.empty:
+        die(f"htsc.{name} 无数据: ym={ym} ts_code={ts_code or '-'}")
+    out = pd.DataFrame({"factor_name": name, "ts_code": df["ts_code"],
+                        "trade_date": df["ym"].astype(str), "factor_value": df["value"]})
+
+elif src == "htsc_probe":
+    # Historical retrieval on today's date is research-only and is NOT an as-of vintage.
+    import importlib.util
+    choices = {"composite_growth": "综合成长因子", "composite_value": "综合价值因子", "vp_fullband_fusion": "全频段量价融合因子"}
+    windows = {"20261030": "2026-10-25", "20261130": "2026-11-25"}
+    if name not in choices or trade_date not in windows:
+        die("htsc_probe 仅支持三个已列因子及 20261030/20261130；研究候选，非PIT")
+    spec = importlib.util.spec_from_file_location("fmdata_htsc_probe", "/data/fmdata/scripts/fetch_htsc_factors.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    client = mod.HTSC(mod.load_env())
+    end = f"{trade_date[:4]}-{trade_date[4:6]}-{trade_date[6:]}"
+    markdown = client.call("get_quant_factor", {"start_date": windows[trade_date], "end_date": end, "factor_names": [choices[name]]}, retries=1)
+    rows = [(mod.to_ts_code(code), value) for date, code, value in mod.parse_quant_md(markdown) if date == end]
+    if not rows:
+        die(f"htsc_probe.{name} 无 {trade_date} 截面；非PIT探测")
+    data = pd.DataFrame(rows, columns=["ts_code", "factor_value"])
+    if data["ts_code"].duplicated().any():
+        die(f"htsc_probe.{name} 存在重复股票代码")
+    if ts_code:
+        data = data[data["ts_code"] == ts_code]
+    if data.empty:
+        die(f"htsc_probe.{name} 无所需股票")
+    out = pd.DataFrame({"factor_name": "htsc_probe." + name, "ts_code": data["ts_code"],
+                        "trade_date": trade_date, "factor_value": data["factor_value"]})
+
+elif src in ("pit", "pit_v8"):
+    # V7/V8 纯 PIT 因子: 支持 YYYYMMDD (M15/ME 精确日期) 或 YYYYMM (默认 ME)
+    if not trade_date:
+        die(f"{src} 源需要 trade_date（YYYYMMDD 精确到期，或 YYYYMM 默认当月 ME）")
+    _sub = "pit_v8" if src == "pit_v8" else "pit_v7"
+    p = STORE / f"factors/{_sub}/{name}.parquet"
+    if not p.exists():
+        die(f"{src} 因子未物化: {name}；目录见 /data/factor_catalog source={src}")
+    td_s = trade_date.strip()
+    if len(td_s) == 8 and td_s.isdigit():
+        df = pd.read_parquet(p, filters=[("trade_date", "=", int(td_s))])
+    else:
+        df = pd.read_parquet(p, filters=[("ym", "=", int(td_s[:6])), ("period_type", "=", "ME")])
+    if ts_code:
+        df = df[df["ts_code"] == ts_code]
+    if df.empty:
+        die(f"pit.{name} 无数据: trade_date={trade_date} ts_code={ts_code or '-'}")
+    out = pd.DataFrame({
+        "factor_name": name,
+        "ts_code": df["ts_code"],
+        "trade_date": df["trade_date"].astype(str),
+        "factor_value": df["value"],
+    })
+
 else:
-    die(f"未知源前缀 {src!r}（支持 sw/ts/cons/cjpy/rce）；目录见 /data/factor_catalog")
+    die(f"未知源前缀 {src!r}（支持 sw/ts/cons/cjpy/rce/htsc/pit/pit_v8）；目录见 /data/factor_catalog")
 
 OUT_CSV.parent.mkdir(parents=True, exist_ok=True)
 tmp = OUT_CSV.with_suffix(".csv.tmp")

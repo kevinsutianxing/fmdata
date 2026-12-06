@@ -1,0 +1,10 @@
+name: distress_adjf_20261028_20261117
+category: market
+description: Distress reversal repair adjustment factors 20261028-20261117
+file: market/distress_adjf_20261028_20261117.csv
+source: tushare
+fetch:
+  func: adj_factor
+  params:
+    start_date: '20261028'
+    end_date: '20261117'

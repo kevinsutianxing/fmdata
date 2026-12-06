@@ -1,0 +1,10 @@
+name: trading_calendar
+category: reference
+description: "三市场统一交易日历（A 股 / 港股 / 美股，只列开市日）— A 股取广发数仓 mkt_ashare_calendar 的 SSE、港股取 mkt_hk_calendar 的 HKEX、美股取 exchange_calendars 的 NYSE（XNYS）；date 为 YYYY-MM-DD，early_close=1 表示美股当天 13:00 美东提前收盘。每周由 fetch_trading_calendar.py 重建（cron 周日 05:40 直跑脚本，不经 /fetch）。查日历请直接读这个 CSV，或用 store/scripts/trade_calendar.py"
+file: reference/trading_calendar.csv
+source: agent
+update_freq: weekly
+fetch:
+  func: agent
+  command: "python3 /home/ubuntu/fmdata/store/scripts/fetch_trading_calendar.py"
+  timeout: 300

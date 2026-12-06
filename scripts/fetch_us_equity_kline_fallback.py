@@ -16,14 +16,18 @@ FAILED_SYMBOLS 交给本脚本。主脚本 fetch_us_equity_kline.py **零改动*
 用法: python3 fetch_us_equity_kline_fallback.py --symbols AAPL,NVDA [--dry-run]
 """
 import argparse
+import csv
+import os
 import sys
+from pathlib import Path
 
 sys.path.insert(0, "/home/ubuntu/fmdata")
 import pandas as pd  # noqa: E402
 
 from fmdata.config import STORE_DIR  # noqa: E402
 
-OUT = STORE_DIR / "market" / "us_equity_kline_em.csv"
+OUT = Path(os.environ.get("FUEK_OUT", str(STORE_DIR / "market" / "us_equity_kline_em.csv")))
+CBOE_CSV = Path(os.environ.get("FUEK_CBOE_CSV", str(STORE_DIR / "market" / "cboe_historical" / "cboe_historical_summary.csv")))
 
 # 2026-11-16 实证映射（gfclaw eq_us_quote_daily 逐标的探测 36/36 命中；
 # ETF 后缀无规律：SPY/XLK/IWM=.P 而 QQQ/SMH/SOXQ=.O，故硬编码勿猜）
@@ -40,6 +44,7 @@ GF_MAP = {
 }
 
 MAX_GAP_BARS = 60  # 超窗=异常断档,拒补(勿用长链复合收益放大漂移),留给EM全量重锚
+SPLIT_SUSPECT_RET = 0.35  # 2026-11-26 (X-007): 原始价桥接的 ≥35% 变动疑似拆股, CBOE 同为不复权不能作证
 
 
 def _em_names():
@@ -65,6 +70,22 @@ def _gfclaw_bars(sym, start_ymd, end_ymd):
     return df
 
 
+def _cboe_confirms(sym, prev_ymd, cur_ymd, r_val):
+    if not CBOE_CSV.exists():
+        return False
+    mp = {}
+    with open(CBOE_CSV, encoding="utf-8") as f:
+        for row in csv.reader(f):
+            if len(row) >= 6 and row[0] != "symbol":
+                try:
+                    mp[(row[0], row[1])] = float(row[5])
+                except ValueError:
+                    pass
+    p0, p1 = mp.get((sym, prev_ymd)), mp.get((sym, cur_ymd))
+    if p0 and p1 and p0 > 0:
+        return abs((p1 / p0 - 1.0) - r_val) <= 0.03
+    return False
+
 def fill_symbol(sym, existing, em_names, dry_run=False):
     """返回 (状态串, 新行df)。逐棒复合收益重定基；异常棒即停防漂移放大。
 
@@ -89,23 +110,36 @@ def fill_symbol(sym, existing, em_names, dry_run=False):
 
     anchor = float(sym_df["close"].iloc[-1])
     prev_gf_close = None  # gfclaw 前一根原始收盘(prior 缺失时的收益桥)
+    prev_ymd_for_cboe = None
     rows = []
     for r in gf.itertuples():
         if r.ymd_s <= last_date:
             if r.day_last_px is not None and not pd.isna(r.day_last_px) and r.day_last_px > 0:
                 prev_gf_close = r.day_last_px
+            prev_ymd_for_cboe = r.mark_day
             continue
         px = r.day_last_px
         if px is None or pd.isna(px) or px <= 0:
             return f"[stop] {sym}: {r.mark_day} close 无效, 中止防漂移, 已得 {len(rows)} 根", (pd.DataFrame(rows) if rows else None)
         if r.prior_close_px is not None and not pd.isna(r.prior_close_px) and r.prior_close_px > 0:
             ret = px / r.prior_close_px
+            raw_bridge = False   # prior_close_px 是除权口径: 拆股日 ret≈1, 本身就免疫
         elif prev_gf_close:
             ret = px / prev_gf_close
+            raw_bridge = True    # 原始价对原始价: 拆股会显成大跌, 与 CBOE 同为不复权
         else:
             return f"[stop] {sym}: {r.mark_day} 无收益基础(prior与桥均缺), 已得 {len(rows)} 根", (pd.DataFrame(rows) if rows else None)
-        if abs(ret - 1) > 0.30:  # 单日|收益|>30% 可疑(gfclaw 口径事故), 中止
-            return f"[stop] {sym}: {r.mark_day} 收益 {ret:.3f} 可疑, 中止, 已得 {len(rows)} 根", (pd.DataFrame(rows) if rows else None)
+        if raw_bridge and abs(ret - 1) >= SPLIT_SUSPECT_RET:
+            # 2026-11-26 (X-007): 这里 CBOE 不能作证(两源都是不复权, 真拆股会互相确认) → 中止告警
+            return (f"[stop] {sym}: {r.mark_day} 收益 {ret:.3f} 疑似拆股或异常波动 "
+                    f"(prior_close 缺失, 只能原始价桥接; CBOE 不复权不能作证), 中止, 已得 {len(rows)} 根",
+                    (pd.DataFrame(rows) if rows else None))
+        if abs(ret - 1) > 0.30:  # 单日|收益|>30% 先与 CBOE 交叉确认（容差3%）
+            prev_day_str = prev_ymd_for_cboe or last_ymd
+            if _cboe_confirms(sym, prev_day_str, r.mark_day, ret - 1.0):
+                print(f"  [cross-verified:cboe] {sym} {r.mark_day} ret={ret:.3f}", flush=True)
+            else:
+                return f"[stop] {sym}: {r.mark_day} 收益 {ret:.3f} 可疑且无CBOE确认, 中止, 已得 {len(rows)} 根", (pd.DataFrame(rows) if rows else None)
         close = anchor * ret
         scale = close / px
         o, h, l = r.day_first_px, r.day_peak_px, r.day_floor_px
@@ -121,6 +155,7 @@ def fill_symbol(sym, existing, em_names, dry_run=False):
         })
         anchor = close
         prev_gf_close = px
+        prev_ymd_for_cboe = r.mark_day
     out = pd.DataFrame(rows)
     return (f"[dry] {sym}: 应补 {len(out)} 根 {out['trade_date'].min()}..{out['trade_date'].max()}"
             if dry_run else
@@ -139,10 +174,12 @@ def main():
 
     existing = pd.read_csv(OUT, dtype={"trade_date": str})
     em_names = _em_names()
-    appended, n_syms = 0, 0
+    appended, n_syms, failed_syms = 0, 0, []
     for sym in [s for s in syms if s in GF_MAP]:
         status, new = fill_symbol(sym, existing, em_names, dry_run=args.dry_run)
         print(status, flush=True)
+        if status.startswith(("[stop]", "[refuse]", "[fail]")):
+            failed_syms.append(sym)
         if new is not None and not new.empty and not args.dry_run:
             existing = pd.concat([existing, new], ignore_index=True)
             existing = existing.sort_values(["ts_code", "trade_date"]).reset_index(drop=True)
@@ -151,8 +188,8 @@ def main():
             tmp.rename(OUT)
             appended += len(new)
             n_syms += 1
-    print(f"[done] fallback appended={appended} symbols={n_syms} dry_run={args.dry_run}", flush=True)
-    return 0
+    print(f"[done] fallback appended={appended} symbols={n_syms} failed={failed_syms or '无'} dry_run={args.dry_run}", flush=True)
+    return 2 if failed_syms else 0
 
 
 if __name__ == "__main__":

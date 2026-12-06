@@ -1,11 +1,10 @@
+name: cgb_yield_curve
 category: macro
-description: 中债国债到期收益率曲线(1Y/3Y/5Y/7Y/10Y/30Y), 来源akshare bond_china_yield
+description: 中债国债收益率曲线（1/2/3/5/7/10/20/30 年，日频，2002 年起）。2026-11-28 起来源：广发 gfclaw 数仓（Wind 口径），由 fetch_gfclaw_macro.py 物化；原 akshare bond_china_yield 版只有 2026 年、带 3月 / 6月 期限和中短票据 AAA、商业银行普通债 AAA 两条曲线，换源后不再提供
+file: macro/cgb_yield_curve.csv
+source: agent
 update_freq: daily
 fetch:
-  proxy: direct
-  date_col: date
-  func: bond_china_yield
-  params: {}
-file: macro/cgb_yield_curve.csv
-name: cgb_yield_curve
-source: akshare
+  func: agent
+  command: python3 /home/ubuntu/fmdata/store/scripts/fetch_gfclaw_macro.py cgb_yield_curve
+  timeout: 120

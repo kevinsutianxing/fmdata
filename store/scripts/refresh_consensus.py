@@ -8,6 +8,7 @@ import pandas as pd
 import numpy as np
 import time
 import json
+import re
 import urllib.request
 from pathlib import Path
 from datetime import datetime
@@ -20,6 +21,39 @@ FMURL = "http://127.0.0.1:1934"
 SNAP_DIR = STORE / "fundamentals" / "consensus_snapshots"
 SNAP_DIR.mkdir(parents=True, exist_ok=True)
 
+
+def forecast_years(columns):
+    """东财返回里「<年>预测每股收益」几列的年份，从小到大，最多取 4 个。"""
+    found = (re.match(r"^(\d{4})预测每股收益$", str(c)) for c in columns)
+    return sorted(int(m.group(1)) for m in found if m)[:4]
+
+
+def map_profit_forecast(df, this_year):
+    """东财的业绩预测表 → analyst_consensus 的 21 列。年度跟着列名走，不写死：
+    最早一年早于今年就标 A（上一年，年报已出），其余标 E。东财返回里有整行重复的行
+    （2026-11 每周都有 400 行上下），按映射后的 21 列去掉，不然 consensus_proxy 和周快照跟着重复。"""
+    years = forecast_years(df.columns)
+    if len(years) < 4:
+        raise ValueError("东财返回里「预测每股收益」的年份列不足 4 个：%s" % years)
+    mapped = pd.DataFrame({
+        'SECUCODE': df['代码'].apply(lambda x: f"{x}.SZ" if x.startswith(('0','3')) else f"{x}.SH"),
+        'SECURITY_CODE': df['代码'],
+        'SECURITY_NAME_ABBR': df['名称'],
+        'RATING_ORG_NUM': df['研报数'],
+        'RATING_BUY_NUM': df['机构投资评级(近六个月)-买入'],
+        'RATING_ADD_NUM': df['机构投资评级(近六个月)-增持'],
+        'RATING_NEUTRAL_NUM': df['机构投资评级(近六个月)-中性'],
+        'RATING_REDUCE_NUM': df['机构投资评级(近六个月)-减持'],
+        'RATING_SALE_NUM': df['机构投资评级(近六个月)-卖出'],
+    })
+    for i, year in enumerate(years, 1):
+        mapped[f'YEAR{i}'] = year
+        mapped[f'YEAR_MARK{i}'] = 'A' if year < this_year else 'E'
+        mapped[f'EPS{i}'] = df[f'{year}预测每股收益']
+    # 东财给一部分股票返回两行：映射用到的列都一样、没用到的列不同，所以按映射后的 21 列去重（按原始行去重去不掉）
+    return mapped.drop_duplicates()
+
+
 # ── 0. QG 代理池 (CLAUDE.md 铁律: akshare 禁止裸连东财/同花顺) ──
 _qg_proxy_url = _get_qg_proxy()
 if not _qg_proxy_url:
@@ -31,21 +65,7 @@ print("Using QG proxy for akshare calls")
 # ── 1. analyst_consensus (EM - all stocks batch) ──────────
 print("Fetching analyst_consensus (EM)...")
 df = ak.stock_profit_forecast_em(symbol="")
-mapped = pd.DataFrame({
-    'SECUCODE': df['代码'].apply(lambda x: f"{x}.SZ" if x.startswith(('0','3')) else f"{x}.SH"),
-    'SECURITY_CODE': df['代码'],
-    'SECURITY_NAME_ABBR': df['名称'],
-    'RATING_ORG_NUM': df['研报数'],
-    'RATING_BUY_NUM': df['机构投资评级(近六个月)-买入'],
-    'RATING_ADD_NUM': df['机构投资评级(近六个月)-增持'],
-    'RATING_NEUTRAL_NUM': df['机构投资评级(近六个月)-中性'],
-    'RATING_REDUCE_NUM': df['机构投资评级(近六个月)-减持'],
-    'RATING_SALE_NUM': df['机构投资评级(近六个月)-卖出'],
-    'YEAR1': 2025, 'YEAR_MARK1': 'A', 'EPS1': df['2025预测每股收益'],
-    'YEAR2': 2026, 'YEAR_MARK2': 'E', 'EPS2': df['2026预测每股收益'],
-    'YEAR3': 2027, 'YEAR_MARK3': 'E', 'EPS3': df['2027预测每股收益'],
-    'YEAR4': 2028, 'YEAR_MARK4': 'E', 'EPS4': df['2028预测每股收益'],
-})
+mapped = map_profit_forecast(df, datetime.now().year)
 mapped.to_csv(STORE / "fundamentals" / "analyst_consensus.csv", index=False)
 # Save weekly snapshot for historical accumulation
 today = datetime.now().strftime("%Y%m%d")

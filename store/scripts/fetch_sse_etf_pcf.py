@@ -13,26 +13,37 @@ fetch_sse_etf_pcf.py — 上交所ETF申购赎回清单(PCF)每日抓取
   python3 fetch_sse_etf_pcf.py            # 白名单模式(watchlist)
   python3 fetch_sse_etf_pcf.py --all      # 全部沪市ETF(约540只, 较慢)
   python3 fetch_sse_etf_pcf.py 510050 510300   # 指定代码
-主动ETF白名单: 2026-10-19首批获批18只中9只将登陆上交所, 代码待上市公告后加入 ACTIVE_ETF_WATCHLIST
+主动ETF白名单: 首批 9 只沪市主动 ETF 2026-11-23 上市 (2026-10-19 获批), 代码与全称已按上交所
+  「ETF公告申购赎回清单」列表 (COMMON_SSE_PL_ETFGGSGSHQD_L, ETF_CLASS=03) 核对并填入 ACTIVE_ETF_WATCHLIST;
+  2026-11-27 起白名单模式只跟这 9 只, DEFAULT_WATCH (宽基替身) 不再跟。本接口只给当日清单, 补不了历史。
 """
 import sys, os, json, time, urllib.request, urllib.parse, xml.etree.ElementTree as ET
 import pandas as pd
+
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+sys.path.insert(0, "/home/ubuntu/fmdata/store/scripts")  # 统一交易日历模块（只用标准库）
+try:
+    import trade_calendar
+except ImportError:
+    trade_calendar = None  # 日历模块缺失时退回原逻辑（回滚日历后脚本仍可用）
 
 HDR = {'Referer': 'https://www.sse.com.cn/', 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
 STORE = '/home/ubuntu/fmdata/store/reference'
 H_CSV, C_CSV = f'{STORE}/etf_pcf_header.csv', f'{STORE}/etf_pcf_components.csv'
 
-# 首批主动ETF(上交所9只, 代码上市公告后回填; 获批日2026-10-19)
+# 首批沪市主动 ETF (2026-11-23 上市)。键是基金代码, 值是上交所清单列表里的基金全称 (2026-11-27 核对)。
 ACTIVE_ETF_WATCHLIST = {
-    # 'XXXXXX': '易方达品质均衡主动ETF',
-    # 'XXXXXX': '华夏质量甄选主动ETF',
-    # 'XXXXXX': '永赢景气均衡主动ETF',
-    # 'XXXXXX': '摩根大盘成长主动ETF',
-    # 'XXXXXX': '华泰柏瑞价值精选主动ETF',
-    # 'XXXXXX': '汇添富均衡策略智选主动ETF',
-    # 'XXXXXX': '华安均衡慧选主动ETF',
-    # 'XXXXXX': '招商价值智选主动ETF',
-    # 'XXXXXX': '平安红利景气主动ETF',
+    '581000': '摩根大盘成长主动管理交易型开放式股票证券投资基金',
+    '581010': '汇添富均衡策略智选主动管理交易型开放式股票证券投资基金',
+    '581020': '华安均衡慧选主动管理交易型开放式股票证券投资基金',
+    '581030': '华夏质量甄选主动管理交易型开放式股票证券投资基金',
+    '581050': '易方达品质均衡主动管理交易型开放式股票证券投资基金',
+    '581060': '永赢景气均衡主动管理交易型开放式股票证券投资基金',
+    '581070': '平安红利景气主动管理交易型开放式股票证券投资基金',
+    '581080': '招商价值智选主动管理交易型开放式股票证券投资基金',
+    '581090': '华泰柏瑞价值精选主动管理交易型开放式股票证券投资基金',
 }
 # 默认验证白名单(头部宽基, 用于管道健康监控)
 DEFAULT_WATCH = ['510050', '510300', '510500', '588000', '512100']
@@ -96,8 +107,26 @@ def parse_pcf(xml_bytes):
                       'redemption_discount_rate': cg('RedemptionDiscountRate')})
     return hdr, comps
 
+def calendar_closed_today(now=None):
+    """SZ3-039: 今天（北京时间）A 股休市 → 返回这一天（'YYYY-MM-DD'）；
+    今天开市、日历模块缺失 / 不可用 / 不在覆盖范围 / 出任何问题 → None（调用方按「不跳过」处理）。"""
+    try:
+        if trade_calendar is None or not trade_calendar.available():
+            return None
+        today = (now or datetime.now(ZoneInfo("Asia/Shanghai"))).date().isoformat()
+        return today if trade_calendar.is_trading_day("A_SHARE", today) is False else None
+    except Exception:
+        return None
+
+
 def main():
     args = sys.argv[1:]
+    # SZ3-039: 不带参数 = cron 班次；今天 A 股休市就没有当日清单，不调上游。点名代码或 --all 属手工调用，照常执行。
+    if not args:
+        closed = calendar_closed_today()
+        if closed:
+            print(f"[calendar] 今天（{closed}）A 股休市，不调上游")
+            return
     codes = []
     if args and args[0] == '--all':
         allrows = []

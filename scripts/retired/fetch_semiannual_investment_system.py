@@ -1247,7 +1247,7 @@ def compute_fund_flow_proxy(df_noevent, window=5):
         try:
             market = "sh" if code_s[0] == "6" else "sz" if code_s[0] in ("0","3") else None
             if not market: continue
-            df_ff = ak.stock_individual_fund_flow(stock=code_s, market=market)
+            df_ff = ak.stock_fund_flow_individual_hist_em(symbol=code_s, market=market)
             if df_ff is None or len(df_ff) < window: continue
             recent = df_ff.tail(window)
             main_pct = recent['主力净流入-净占比'].mean()

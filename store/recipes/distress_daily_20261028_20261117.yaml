@@ -1,0 +1,10 @@
+name: distress_daily_20261028_20261117
+category: market
+description: Distress reversal repair daily OHLCV increment 20261028-20261117
+file: market/distress_daily_20261028_20261117.csv
+source: tushare
+fetch:
+  func: daily
+  params:
+    start_date: '20261028'
+    end_date: '20261117'

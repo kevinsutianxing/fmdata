@@ -1,0 +1,10 @@
+name: macro_ip2
+category: macro
+description: 规模以上工业增加值同比（当月、累计；月度；1998 年起）。2026-11-28 起来源：广发 gfclaw 数仓（Wind 口径），由 fetch_gfclaw_macro.py 物化；原 akshare macro_china_industrial_value_added。1 月留空、2 月取 1—2 月合并同比。发布时间列沿用原表的写法填当月 1 日，不是真实发布日期，别拿它当时点依据
+file: macro/macro_ip2.csv
+source: agent
+update_freq: daily
+fetch:
+  func: agent
+  command: python3 /home/ubuntu/fmdata/store/scripts/fetch_gfclaw_macro.py macro_ip2
+  timeout: 120

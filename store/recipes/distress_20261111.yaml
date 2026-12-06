@@ -1,0 +1,7 @@
+name: distress_20261111
+category: market
+file: market/distress_daily_20261111.csv
+source: tushare
+fetch:
+  func: daily
+  params: {trade_date: '20261111'}

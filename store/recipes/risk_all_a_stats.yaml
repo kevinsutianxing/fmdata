@@ -1,0 +1,7 @@
+name: risk_all_a_stats
+category: factors
+description: "全A双套滚动风险协方差底座每日元统计(2018-07-02..2026-11-24, 2,038交易日 / 202双周月末截面, 9,592,582行/套)。主载荷与fcov存于 /data/fmdata/store/risk_all_a/（factorlab34 等权34因子 + barra_cne5 WLS加权40因子+PCA4），Python统一读取走 from fmdata.risk_store import AllARiskStore, compute_ex_ante_te。本表仅暴露每日覆盖样本/R2/特征值等轻量监控指标。"
+file: risk_all_a/meta_daily_stats.csv
+source: static
+_auto_fetch: false
+update_freq: manual

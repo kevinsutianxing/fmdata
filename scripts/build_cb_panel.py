@@ -20,7 +20,8 @@ MVP scope & known limits (documented, not hidden):
     historical cb_basic snapshots tushare does not expose -> survivorship-lite).
   - Recent history window (default 6 months). Pass --start/--end or --months
     for backtests; full history = larger fetch.
-  - rating: '' (tushare cb_basic carries no CB rating) -> source_status unverified.
+  - rating: latest credit rating from tushare cb_basic.newest_rating, a current
+  snapshot on every historical row (not PIT).
   - redemption_price: 105.0 placeholder (real 赎回价 lives in prospectus /
     rate_clause; parsing deferred) -> source_status unverified.
   - ytm_pct: an approximation based on the available rate_clause. It has no
@@ -269,35 +270,23 @@ def per_bond_call_date(call_events: pd.DataFrame) -> pd.DataFrame:
             .rename(columns={"call_date": "force_call_date"}))
 
 
-def fetch_cb_ratings() -> pd.DataFrame:
-    """Bond code -> 信用评级, from akshare bond_zh_cov (东财可转债一览).
+def fetch_cb_ratings(fetcher: TushareFetcher) -> pd.DataFrame:
+    """Bond code -> latest credit rating (债项评级), from tushare cb_basic.newest_rating.
 
-    tushare exposes no CB rating; akshare does. 东财 must go through the QG
-    proxy pool or the IP gets banned (CLAUDE.md: 禁止裸连东财). This script is
-    a sanctioned fmdata data source, so it may call akshare with the proxy."""
-    from fmdata.recipe_fetcher import _get_qg_proxy, _set_requests_proxy
-    import akshare as ak
-
-    proxy = _get_qg_proxy()
-    try:
-        if proxy:
-            _set_requests_proxy(proxy)
-        df = ak.bond_zh_cov()
-    finally:
-        _set_requests_proxy(None)
-    if df is None or df.empty:
-        print("[warn] bond_zh_cov returned no ratings")
+    newest_rating / issue_rating / rating_comp are not returned by default; they
+    must be asked for through fields=. issue_rating is the rating at issuance and
+    never shows a downgrade, so it is not used. Values are kept verbatim
+    (including the AA+STI provisional-rating suffix): on 2026-09-02 they matched
+    the previous source (东财可转债一览, dropped 2026-11-28) on 312 of the 313
+    bonds rated by both. This is a CURRENT snapshot pasted onto every historical
+    row, not PIT; delisted bonds carry their last rating."""
+    df = fetcher._call("cb_basic", None, fields="ts_code,newest_rating")
+    if df is None or df.empty or "newest_rating" not in df.columns:
+        print("[warn] cb_basic returned no newest_rating")
         return pd.DataFrame(columns=["code", "rating"])
-    col_code = "债券代码" if "债券代码" in df.columns else df.columns[0]
-    col_rate = "信用评级" if "信用评级" in df.columns else None
-    if col_rate is None:
-        print("[warn] no 信用评级 column in bond_zh_cov")
-        return pd.DataFrame(columns=["code", "rating"])
-    out = pd.DataFrame({
-        "code": df[col_code].astype(str).str.zfill(6),
-        "rating": df[col_rate].astype(str).str.strip().str.upper(),
-    })
-    out = out[out["rating"].notna() & (out["rating"] != "") & (out["rating"] != "NAN")]
+    rating = df["newest_rating"].fillna("").astype(str).str.strip().str.upper()
+    out = pd.DataFrame({"code": df["ts_code"].map(_strip_suffix), "rating": rating})
+    out = out[out["rating"] != ""]
     return out.drop_duplicates("code")
 
 
@@ -424,7 +413,7 @@ def assemble_panel(cb_raw, cb_basic, stock_panel, industry, ratings, share, forc
         # use PIT price where known, else fall back to cb_basic current snapshot
         panel["conversion_price"] = panel["conversion_price_pit"].fillna(panel["conversion_price"])
 
-    # --- credit rating from akshare bond_zh_cov (tushare has none) ---
+    # --- credit rating from tushare cb_basic.newest_rating (current snapshot) ---
     panel = panel.merge(ratings, on="code", how="left")
 
     # --- engine column contract ---
@@ -579,7 +568,7 @@ def main() -> int:
     industry = fetch_stock_industry(fetcher)
     print(f"[info] industry map: {len(industry):,} stocks")
 
-    ratings = fetch_cb_ratings()
+    ratings = fetch_cb_ratings(fetcher)
     print(f"[info] ratings: {len(ratings):,} bonds with 信用评级")
 
     panel = assemble_panel(cb_raw, cb_basic, stock_panel, industry, ratings, share, force_call)

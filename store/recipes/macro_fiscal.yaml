@@ -1,0 +1,7 @@
+category: macro
+description: 全国一般公共预算收支(财政部)
+fetch:
+  func: macro_china_fiscal_revenue
+file: macro/macro_fiscal.csv
+name: macro_fiscal
+source: akshare

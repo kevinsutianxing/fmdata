@@ -19,7 +19,9 @@ cron : daily 19:15 CST (money/qdii/timing/senti + brief 增量) + 周一~六 07:
 密钥 : /data/fmdata/.env 的 SOOCHOW_MCP_URL / SOOCHOW_API_KEY (Bearer=邮箱,东吴对口销售发放).
 """
 import argparse
+import fcntl
 import json
+import os
 import re
 import sys
 import time
@@ -28,6 +30,14 @@ from pathlib import Path
 
 import pandas as pd
 import requests
+
+sys.path.insert(0, "/home/ubuntu/fmdata/store/scripts")  # 统一交易日历模块（只用标准库）
+try:
+    import trade_calendar
+except ImportError:
+    trade_calendar = None  # 日历模块缺失时退回原逻辑（回滚日历后脚本仍可用）
+
+_CAL_NOTICE_PRINTED = False  # 日历不可用的提示每进程最多打一次
 
 ENV_PATH = Path("/data/fmdata/.env")
 STORE = Path("/data/fmdata/store/data/soochow")
@@ -130,18 +140,23 @@ class MCP:
 # ---------- 通用 CSV append-only 工具 ----------
 
 def append_csv(df: pd.DataFrame, rel: str, key_cols: list):
-    """append-only + key 去重(已有 key 的行不重写 = 首写冻结)."""
+    """append-only + key 去重(已有 key 的行不重写 = 首写冻结).
+    SZ3-013 (2026-11-25): 改整表 tmp+os.replace 原子落盘——原 append/首建直写, 进程中途被杀
+    (重启/OOM)会留截断 CSV 给下游(HK43 sync/研究脚本)。语义不变: 旧行为准(keep=first), 新行只增。"""
     path = STORE / rel
     path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".csv.tmp")
     if path.exists():
         old = pd.read_csv(path, dtype=str)
         have = set(map(tuple, old[key_cols].astype(str).values))
         df = df[~df[key_cols].astype(str).apply(tuple, axis=1).isin(have)]
         if df.empty:
             return 0
-        df.to_csv(path, mode="a", index=False, header=False)
+        combined = pd.concat([old, df], ignore_index=True)
+        combined.to_csv(tmp, index=False)
     else:
-        df.to_csv(path, index=False)
+        df.to_csv(tmp, index=False)
+    os.replace(tmp, path)
     return len(df)
 
 
@@ -498,12 +513,44 @@ def fetch_pool(mc: MCP):
     return n
 
 
+def _acquire_single_instance(lock_path: str):
+    """SZ3-012 (2026-11-25): 入口非阻塞 flock——5 个 cron 班次间隔虽远, 手工/agent 触发与 cron
+    重叠时两进程会对同一 append-only CSV 并发写, 后写胜出丢数据。拿不到锁即退出(rc=0)。"""
+    fh = open(lock_path, "w")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print(f"[lock] 已有实例在跑({lock_path}), 本轮退出", flush=True)
+        sys.exit(0)
+    return fh  # 引用保活到进程结束; 进程退出即释放
+
+
+def calendar_last_closed_session(now=None):
+    """SZ3-039: 最近一个已收盘的 A 股交易日（'YYYY-MM-DD'，与各表日期列同格式）。
+    日历模块缺失 / 不可用 / 出任何问题 → None（提示一次），调用方按「不跳过」处理。"""
+    global _CAL_NOTICE_PRINTED
+    session = None
+    if trade_calendar is not None and trade_calendar.available():
+        try:
+            session = trade_calendar.last_closed_session("A_SHARE", now or datetime.now(CST))
+        except Exception:
+            session = None
+    if session is None:
+        if not _CAL_NOTICE_PRINTED:
+            log("[calendar] 统一交易日历不可用，按原逻辑执行")
+            _CAL_NOTICE_PRINTED = True
+        return None
+    return session
+
+
 def main():
+    _lock = _acquire_single_instance("/tmp/fetch_soochow_mcp.lock")
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["money", "timing", "senti", "qdii", "weekly", "model",
                                     "review", "news", "pool", "brief", "daily", "all"])
     ap.add_argument("--lookback", type=int, default=10)
     ap.add_argument("--dates", default="")
+    ap.add_argument("--force", action="store_true", help="忽略交易日历跳过（手工补拉用）")
     args = ap.parse_args()
     want = [x.strip() for x in args.dates.split(",") if x.strip()] or None
     STORE.mkdir(parents=True, exist_ok=True)
@@ -517,6 +564,33 @@ def main():
             "review": lambda: fetch_review(mc, want),
             "news": lambda: fetch_news(mc, want),
             "pool": lambda: fetch_pool(mc)}
+    # SZ3-039: 这五项跟着 A 股交易日走。最近一个已收盘的交易日已在本地 → 上游不会有更新的，不调上游。
+    # 点名 --dates 或带 --force 时不生效；review / news / weekly / model 是文本，非交易日也可能更新，不在此列。
+    def gated(name, fn, have):
+        def run():
+            last = None if (want or args.force) else calendar_last_closed_session()
+            if last and last in have():
+                log(f"[calendar] {name}: 最近一个已收盘的 A 股交易日 {last} 已在本地，不调上游")
+                return 0
+            return fn()
+        return run
+
+    def timing_done():   # 与 fetch_timing 同口径：已有截面、或已记为空截面的日期都算已处理
+        marker = STORE / "soochow_timing_section.empty"
+        return (existing_dates("soochow_timing_section.csv", date_col="date")
+                | (set(marker.read_text().split()) if marker.exists() else set()))
+
+    _gates = {
+        "money": lambda: (existing_dates("soochow_etf_flow.csv")
+                          & existing_dates("soochow_stock_flow.csv")
+                          & existing_dates("soochow_industry_flow.csv")
+                          & existing_dates("soochow_etf_flow_agg.csv")),
+        "qdii": lambda: existing_dates("soochow_qdii_status.csv"),
+        "timing": timing_done,
+        "senti": lambda: existing_dates("soochow_sentiment_matrix.csv", date_col="date"),
+        "pool": lambda: existing_dates("soochow_signal_pool.csv", date_col="date"),
+    }
+    jobs = {k: gated(k, fn, _gates[k]) if k in _gates else fn for k, fn in jobs.items()}
     brief = ("review", "news", "pool")
     if args.cmd == "brief":
         for k in brief:

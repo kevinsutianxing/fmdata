@@ -1,9 +1,10 @@
 name: performance_express
 category: fundamentals
-description: '业绩快报数据 - akshare stock_yjkb_em | 2026-11-16: 消费者(业绩披露日报cron)暂停中,降频manual停日更省QG代理;日报重启前先换tushare
-  express(token已够)并适配列名'
+description: 业绩快报（2005 年起全量；EPS、营业总收入、归母净利润及各自的上年同期和同比、每股净资产、加权 ROE）。2026-11-28 起来源：广发 gfclaw 数仓，由 fetch_gfclaw_financial.py 物化；原 akshare stock_yjkb_em（只有最新一期）。两个同比由金额现算；原版的所处行业和两个季度环比增长数仓没有；按公告日期倒序；股票简称取自数仓的证券资料（科创板带 -U / -W 后缀）
 file: fundamentals/performance_express.csv
-source: akshare
-update_freq: manual
+source: agent
+update_freq: daily
 fetch:
-  func: stock_yjkb_em
+  func: agent
+  command: python3 /home/ubuntu/fmdata/store/scripts/fetch_gfclaw_financial.py performance_express
+  timeout: 120

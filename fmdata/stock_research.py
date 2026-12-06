@@ -185,6 +185,16 @@ def _empty(sources: list[str], why: str) -> dict[str, Any]:
 # ── section builders ───────────────────────────────────────────────────
 
 
+def _captured_today(capture_ts) -> bool:
+    """盘中快照是不是今天（北京时间）抓的。不是今天的就不当「最近盘中快照」展示。
+    2026-11-28 生产者换 westock 时加的护栏：上生产者停更 5 个多月没人发现，这里不能再把旧快照当最新的显示。"""
+    try:
+        from zoneinfo import ZoneInfo
+        return str(capture_ts)[:10] == datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d")
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _sec_identity(ts: str, c6: str, as_of: str) -> dict[str, Any]:
     src = ["stock_list", "stock_basic_all", "namechange", "suspend_d"]
     basic = _read_small("stock_list")
@@ -292,13 +302,10 @@ def _sec_financials(ts: str, c6: str, as_of: str) -> dict[str, Any]:
 
 
 def _sec_earnings(ts: str, c6: str, as_of: str) -> dict[str, Any]:
-    src = ["performance_forecast", "performance_express", "income_full", "semiannual_tracker"]
+    src = ["performance_express", "income_full"]
     out: dict[str, Any] = {}
-    try:
-        pf = _read_small("performance_forecast")
-        out["业绩预告"] = _records(pf[_code_mask(pf["SECURITY_CODE"], c6, ts)] if not pf.empty else pf, 6, "NOTICE_DATE")
-    except Exception as exc:  # noqa: BLE001
-        out["业绩预告"] = {"error": str(exc)[:200]}
+    # 「业绩预告」（performance_forecast）2026-11-28 退役：用户定这条链不要了，广发数仓的 fdm_profit_notice 覆盖
+    # 「半年报追踪」（semiannual_tracker）2026-11-28 退役：半年报日报线用户定不要了（数据停在 10-27）
     try:
         pe = _read_small("performance_express")
         out["业绩快报"] = _records(pe[_code_mask(pe["股票代码"], c6, ts)] if not pe.empty else pe, 4)
@@ -310,17 +317,12 @@ def _sec_earnings(ts: str, c6: str, as_of: str) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001
         out["正式财报"] = {"error": str(exc)[:200]}
     try:
-        tr = _read_small("semiannual_tracker")
-        out["半年报追踪"] = _records(tr[_code_mask(tr["code"], c6, ts)] if not tr.empty else tr, 4, "notice_date")
-    except Exception as exc:  # noqa: BLE001
-        out["半年报追踪"] = {"error": str(exc)[:200]}
-    try:
         af = _read_small("actual_financials")
         f = af[_code_mask(af["SECURITY_CODE"], c6, ts)] if not af.empty else pd.DataFrame()
         out["近四季业绩报表"] = _records(_tail(f, "REPORTDATE", 4), 4)
     except Exception as exc:  # noqa: BLE001
         out["近四季业绩报表"] = {"error": str(exc)[:200]}
-    return _section("ok", out, src, note="合并优先级: 财报>快报>预告 (fdm规则)")
+    return _section("ok", out, src, note="合并优先级: 财报>快报>预告 (fdm规则；业绩预告、半年报追踪 2026-11-28 已退役，本页不再出)")
 
 
 def _sec_price_volume(ts: str, c6: str, as_of: str) -> dict[str, Any]:
@@ -351,7 +353,7 @@ def _sec_price_volume(ts: str, c6: str, as_of: str) -> dict[str, Any]:
     try:
         spot = _read_small("spot_snapshot", usecols=["ts_code", "close", "pct_chg", "amount", "capture_ts"])
         sp = spot[_code_mask(spot["ts_code"], c6, ts)] if not spot.empty else pd.DataFrame()
-        if not sp.empty:
+        if not sp.empty and _captured_today(sp.iloc[-1].get("capture_ts")):
             r0 = sp.iloc[-1]
             summary["spot_latest"] = {"close": r0.get("close"), "pct_chg": r0.get("pct_chg"),
                                       "capture_ts": str(r0.get("capture_ts", ""))[:19]}
@@ -813,7 +815,7 @@ def _sec_hot_topics(ts: str, c6: str, as_of: str, name: str = "") -> dict[str, A
 
 
 def _sec_events(ts: str, c6: str, as_of: str) -> dict[str, Any]:
-    src = ["restricted_release", "repurchase", "semiannual_investment"]
+    src = ["restricted_release", "repurchase"]
     out: dict[str, Any] = {}
     try:
         rr = _read_small("restricted_release")
@@ -826,11 +828,6 @@ def _sec_events(ts: str, c6: str, as_of: str) -> dict[str, Any]:
         out["回购"] = _records(rp[_code_mask(rp["SECURITY_CODE"], c6, ts)] if not rp.empty else rp, 4)
     except Exception as exc:  # noqa: BLE001
         out["回购"] = {"error": str(exc)[:200]}
-    try:
-        si = _read_small("semiannual_investment")
-        out["净利润断层评分"] = _records(si[_code_mask(si["code"], c6, ts)] if not si.empty else si, 3)
-    except Exception as exc:  # noqa: BLE001
-        out["净利润断层评分"] = {"error": str(exc)[:200]}
     try:
         pg = _read_small("stock_pledge")
         out["股权质押"] = _records(_tail(pg[_code_mask(pg["ts_code"], c6, ts)] if not pg.empty else pg, "end_date", 3), 3)

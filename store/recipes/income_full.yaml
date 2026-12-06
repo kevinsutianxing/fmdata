@@ -1,10 +1,10 @@
 name: income_full
 category: fundamentals
-description: "全市场正式财报合并报表归母净利润(akshare stock_yjbb_em 东财业绩报表, 最近8季度全市场)"
+description: 全市场正式财报归母净利润与营业总收入（最近 8 个季度末，合并报表）。2026-11-28 起来源：广发 gfclaw 数仓，由 fetch_gfclaw_financial.py 物化；原 akshare stock_yjbb_em（东财业绩报表）。ann_date 是记录自己的公告日，同一期有更正行取最晚那行；数值是首次公告的值（东财那版带更正 / 重述后的值，换源前对账 44,524 行里 648 行不同）；只收 6 位数字的交易所代码，不含新三板；新股上市前的报告期没有
 file: fundamentals/income_full.csv
 source: agent
 update_freq: daily
 fetch:
   func: agent
-  command: "python3 /home/ubuntu/fmdata/store/scripts/fetch_income_full.py"
+  command: python3 /home/ubuntu/fmdata/store/scripts/fetch_gfclaw_financial.py income_full
   timeout: 120

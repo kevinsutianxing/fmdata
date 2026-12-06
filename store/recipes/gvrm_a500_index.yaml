@@ -1,0 +1,13 @@
+name: gvrm_a500_index
+category: market
+description: "GVRM 中证A500指数日线，fmdata腾讯桥接；指数点位，非复权股票价格，非PIT历史。"
+file: market/gvrm_a500_index.csv
+source: westock_mcp
+update_freq: daily
+fetch:
+  func: data_kline
+  params:
+    code: sh000510
+    period: day
+    limit: 10000
+  timeout: 60

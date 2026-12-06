@@ -10,8 +10,10 @@ tushare hk_daily 直连(配额 5次/天,已全部迁出)。
 表: tencent_hk_daily.csv(00700) / _09988.csv(09988) / _batch.csv(00700+02800+09618,GVRM sync 消费)。
 规则: 只追加新完成交易日棒(HK 16:30 前不收当日);幂等 (ts_code,trade_date) keep=last 升序;
 守门: 单标的近 25 棒取回 <10 根或最晚日期落后表内 max 即报警退出(防上游静默变脸)。
+休市日或重复运行：库存已到最近一个已收盘的港股交易日时逐只跳过，不调上游（交易日历读不到则照旧）。
 """
 import argparse
+import fcntl
 import json
 import sys
 from datetime import datetime, timezone, timedelta
@@ -19,6 +21,36 @@ from pathlib import Path
 
 import pandas as pd
 import requests
+
+sys.path.insert(0, "/home/ubuntu/fmdata/store/scripts")  # 交易日历模块（只用标准库）
+try:
+    import trade_calendar
+except ImportError:
+    trade_calendar = None  # 日历模块缺失时退回原逻辑（回滚日历后脚本仍可用）
+
+_CAL_NOTICE_PRINTED = False  # 日历不可用的 stderr 提示每进程最多打一次
+
+
+def calendar_expected_hk_session(now=None):
+    """日历可用时返回最近一个已收盘的港股交易日 ('YYYY-MM-DD'，与表内日期同格式)；
+    不可用返回 None（stderr 提示一次）。"""
+    global _CAL_NOTICE_PRINTED
+    session = None
+    if trade_calendar is not None and trade_calendar.available():
+        now = now or datetime.now(timezone.utc)
+        if now.tzinfo is None:          # 兼容传 naive 时间：按 UTC 处理
+            now = now.replace(tzinfo=timezone.utc)
+        try:
+            session = trade_calendar.last_closed_session("HK", now)
+        except Exception:              # 日历出任何问题都退回原逻辑，不能因此不抓数
+            session = None
+    if session is None:
+        if not _CAL_NOTICE_PRINTED:
+            print("[calendar] 交易日历不可用，按原逻辑执行", file=sys.stderr)
+            _CAL_NOTICE_PRINTED = True
+        return None
+    return trade_calendar.to_iso(session)
+
 
 HK_TZ = timezone(timedelta(hours=8))
 IFZQ = "https://web.ifzq.gtimg.cn/appstock/app/hkfqkline/get"
@@ -79,10 +111,11 @@ def fetch_bars(code: str):
         return "westock", westock_bars(code)
 
 
-def process_file(store: Path, rel: str, symbols: list, today: str, allow_today: bool, dry_run: bool = False):
+def process_file(store: Path, rel: str, symbols: list, today: str, allow_today: bool, dry_run: bool = False,
+                 expected_session: str = ""):
     path = store / rel
     df = pd.read_csv(path, dtype={"ts_code": str})
-    appended, skipped = [], []
+    appended, skipped, calendar_skipped = [], [], []
     for sym in symbols:
         ts_code = TS_CODE[sym]
         sub = df[df["ts_code"] == ts_code]
@@ -90,6 +123,11 @@ def process_file(store: Path, rel: str, symbols: list, today: str, allow_today: 
             raise RuntimeError(f"{rel} 缺 {ts_code} 段")
         last_done = str(int(sub["trade_date"].max()))
         last_iso = f"{last_done[:4]}-{last_done[4:6]}-{last_done[6:]}"
+        if expected_session and last_iso >= expected_session:
+            print(f"[calendar] {ts_code} 已到最近一个已收盘的港股交易日({expected_session})，不调上游",
+                  file=sys.stderr)
+            calendar_skipped.append(ts_code)
+            continue        # 已到最近一个已收盘的交易日：不调上游、不写盘
         src, bars = fetch_bars(sym)
         bars = sorted(bars, key=lambda b: b["date"])
         if len(bars) < 10:
@@ -124,10 +162,24 @@ def process_file(store: Path, rel: str, symbols: list, today: str, allow_today: 
         tmp.rename(path)
     return {"file": rel, "appended": len(appended),
             "new": [f"{r['ts_code']}:{r['trade_date']}" for r in appended],
-            "intraday_skipped": sorted(set(skipped))}
+            "intraday_skipped": sorted(set(skipped)),
+            "calendar_skipped": calendar_skipped}
+
+
+def _acquire_single_instance(lock_path: str):
+    """SZ3-012 (2026-11-25): 入口非阻塞 flock——cron 班次与手工/agent 触发重叠时, 两进程会基于
+    同一旧尾部各自 concat+append+rename, 后写胜出丢棒。拿不到锁即退出(rc=0, 记一行日志)。"""
+    fh = open(lock_path, "w")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print(f"[lock] 已有实例在跑({lock_path}), 本轮退出", flush=True)
+        sys.exit(0)
+    return fh  # 引用保活到进程结束; 进程退出即释放
 
 
 def main():
+    _lock = _acquire_single_instance("/tmp/fetch_hk_daily_incremental.lock")
     ap = argparse.ArgumentParser()
     ap.add_argument("--symbols", default="", help="逗号分隔过滤,默认全部")
     ap.add_argument("--files", default="", help="按文件名子串过滤,默认全部")
@@ -140,6 +192,7 @@ def main():
     allow_today = now_hk.hour > 16 or (now_hk.hour == 16 and now_hk.minute >= 30)
     want = set(args.symbols.split(",")) if args.symbols else None
     files = args.files.split(",") if args.files else None
+    expected_session = calendar_expected_hk_session()
     summary = []
     for rel, symbols in FILE_MAP.items():
         if files and not any(f in rel for f in files):
@@ -147,7 +200,7 @@ def main():
         use = [s for s in symbols if not want or s in want]
         if not use:
             continue
-        res = process_file(store, rel, use, today, allow_today, args.dry_run)
+        res = process_file(store, rel, use, today, allow_today, args.dry_run, expected_session)
         if args.dry_run:
             res["appended_would"] = res.pop("appended")
         summary.append(res)

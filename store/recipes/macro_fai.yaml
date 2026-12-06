@@ -1,7 +1,10 @@
-category: macro
-description: 固定资产投资累计同比(东方财富)
-fetch:
-  func: macro_china_gdzctz
-file: macro/macro_fai.csv
 name: macro_fai
-source: akshare
+category: macro
+description: 固定资产投资完成额（当月、同比、环比、自年初累计及其同比；月度，亿元；1992 年起）。2026-11-28 起来源：广发 gfclaw 数仓（Wind 口径），由 fetch_gfclaw_macro.py 物化；原 akshare macro_china_fixed_asset_investment。2 月不拆当月值（1—2 月合并发布）
+file: macro/macro_fai.csv
+source: agent
+update_freq: daily
+fetch:
+  func: agent
+  command: python3 /home/ubuntu/fmdata/store/scripts/fetch_gfclaw_macro.py macro_fai
+  timeout: 120

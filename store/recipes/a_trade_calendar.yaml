@@ -1,13 +1,13 @@
 name: a_trade_calendar
 category: market
-description: "A股交易日历(SSE, tushare trade_cal 2019-2026, is_open+pretrade_date;2026-11-08 为流量覆盖/主题缺日认证而建,长休市核验用)"
+description: "A股交易日历(SSE, tushare trade_cal, 2019 年起、含交易所已公布的前瞻日期, is_open+pretrade_date;2026-11-08 为流量覆盖/主题缺日认证而建,长休市核验用。2026-11-27 起改为每周由治理自动刷新(此前写死到 2026-12-31 且从不刷新, 2027 年起会停住——台账 SZ3-032)"
 file: market/a_trade_calendar.csv
 source: tushare
-update_freq: yearly
+update_freq: weekly
 fetch:
   func: trade_cal
   date_col: cal_date
   params:
     exchange: SSE
     start_date: "20190101"
-    end_date: "20261231"
+    end_date: "20351231"

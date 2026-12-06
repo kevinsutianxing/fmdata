@@ -1,0 +1,9 @@
+name: gvrm_adjusted_prices
+category: market
+description: "GVRM 港股、A股及ETF前复权日线，fmdata腾讯桥接，重叠分页核验；完整截面原子发布，非PIT历史。交易日16:25专属cron每日刷新。负值前复权历史不纳入。"
+file: market/gvrm_adjusted_prices.csv
+source: agent
+update_freq: daily
+fetch:
+  command: python3 /data/fmdata/scripts/fmdata_gvrm_prices.py
+  timeout: 600

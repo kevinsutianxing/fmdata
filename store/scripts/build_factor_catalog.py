@@ -10,9 +10,9 @@
                                       2026-11-06登记;行业级全史在factors/sw_ind_rot_monthend_v2.parquet)
   ts   tushare付费272因子(已物化) ← store/ts_factor_list_paid_20261105.csv
                                     （试用202→付费272,2026-11-05全量物化到
-                                     factors/ts202_parquet/ 至2026-10-30,manifest对账）
+                                     factors/ts202_parquet/;到哪个月末看 manifest 的 max_date）
   cons 一致预期7因子(全窗物化)    ← csi1800-enhancement cons7月度面板parquet列
-                                    (2021-01→2026-10共70月;周快照csv为fallback)
+                                    （窗口从 parquet 里读，周快照csv为fallback）
   cjpy 长江天软因子(70=61物化+1损坏+8纯指数)
                                    ← csi1800-enhancement/cjpy70/manifest.json+coverage.csv
                                      (2026-11-06 P1 补登:本地确定性构建,非PIT围栏层)
@@ -50,9 +50,35 @@ SW2_RAW_PQ = STORE / "factors/sw_raw_monthend_v2.parquet"
 TS_PAID_CSV = STORE / "ts_factor_list_paid_20261105.csv"
 CONS_CSV = STORE / "fundamentals/consensus_factors.csv"
 CONS7_PQ = Path("~/claude-workspace/csi1800-enhancement/data/"
-                "cons7_monthly_202101_202610.parquet").expanduser()
+                "cons7_monthly_201801_202610.parquet").expanduser()
 SW2_INDROT_PQ = Path("~/claude-workspace/csi1800-enhancement/data/"
-                     "sw2_indrot_stock_202101_202610.parquet").expanduser()
+                     "sw2_indrot_stock_201801_202610.parquet").expanduser()
+
+
+def ym_span(parquet_path, col="ym"):
+    """面板 parquet 的 ym 列跨到哪：(最早 'YYYY-MM', 最晚 'YYYY-MM', 月数)。读不了返回 (None, None, 0)。
+    目录里的窗口一律从数据里读、不写死——写死的那个月一过就错（12-05 一晚上 cons / cjpy / V8 的说明全过期，台账 SZ3-095）。"""
+    try:
+        vals = sorted(set(pq.read_table(parquet_path, columns=[col]).column(col).to_pandas().astype(str)))
+        return f"{vals[0][:4]}-{vals[0][4:6]}", f"{vals[-1][:4]}-{vals[-1][4:6]}", len(vals)
+    except Exception:  # noqa: BLE001
+        return None, None, 0
+
+
+def pit_facts(parquet_path):
+    """PIT 长表（trade_date / period_type）的事实：(最早, 最晚, 期数, ME 期数, M15 期数, 行数)；读不了返回空字典。
+    从文件里数，不信 manifest 里的计数——12-05 那次合并只改了 manifest 的截止期，期数和行数还是旧的。"""
+    try:
+        t = pq.read_table(parquet_path, columns=["trade_date", "period_type"])
+    except Exception:  # noqa: BLE001
+        return {}
+    per = {}
+    for day, typ in zip(t.column("trade_date").to_pylist(), t.column("period_type").to_pylist()):
+        per.setdefault(str(day), set()).add(typ)
+    if not per:
+        return {}
+    m15 = sum(1 for v in per.values() if "M15" in v)
+    return {"start": min(per), "end": max(per), "n": len(per), "me": len(per) - m15, "m15": m15, "rows": len(t)}
 
 # sw 16 因子的类别归属（10风格+4筹码+行业轮动+GBM量价，来源 docs/sw-mcp/RUNBOOK.md）
 SW_CATEGORY = {}
@@ -188,8 +214,8 @@ for _c in ("IND_ROT", "IND_ROT_FUND", "IND_ROT_CAP", "IND_ROT_MOM"):
     rows.append({
         "factor_id": f"sw2.{_c}", "factor_name": _c, "source": "sw2",
         "category_cn": "行业轮动(v2)", "frequency": "monthly", "format": "wide-panel",
-        "universe": "CSI1800月度网格~1800只/月(行业级=30申万一级剔综合)",
-        "history_start": "2021-01",
+        "universe": "全A在市含退市(3477~5581只/月;行业级=30申万一级剔综合)",
+        "history_start": "2018-01",
         "pit_status": ("月末评分月初发布(D+2~D+4可得);历史重拉diff≤4.4e-16已验证不可变;"
                        "个股级=行业分按申万一级行业PIT广播(95.3%逐月归属+3.4%pts窗口+1.2%carry)"),
         "query_method": (f"parquet: {SW2_INDROT_PQ}(ym/ts_code/4得分列);"
@@ -208,12 +234,12 @@ for _, f in ts_paid.iterrows():
         "frequency": "daily", "format": "long",
         "universe": "全A~5500(财务比率类剔除金融~113只)",
         "history_start": "2016-01-29(tushare原生2010起,物化窗口)",
-        "pit_status": ("已转付费(2026-11-05),全量物化至2026-10-30(factors/ts202_parquet/ 272因子,"
+        "pit_status": ("Tushare Pro付费+因子库(2026-11-05),每日06:11 cron自动增量至最新月末(factors/ts202_parquet/ 272因子,"
                        "manifest对账);口径混合:部分[0,1]排名标准化/部分原始值,逐因子核对"),
         "query_method": ("fmdata.factor_store.FactorStore().factor_history(<name>) 或 "
                          "factors/ts202_parquet/<name>/(base+delta);facade ts.*仍可按需直拉tushare"),
         "description": trunc(f.get("factor_desc", "")),
-        "warning": "限频~1次/秒;code后缀勿写错(.SH/.SZ)",
+        "warning": "限频实测6.7次/s安全;只含月末(ME)截面;code后缀勿写错(.SH/.SZ)",
     })
 
 # ── cons（7因子全窗月度面板已物化，2026-11-06 起目录指向 parquet）──
@@ -222,6 +248,7 @@ if CONS7_PQ.exists():
 else:  # parquet 缺失时退回周快照长表注册名，目录仍可构建
     cons_factors = sorted(set(pd.read_csv(CONS_CSV, usecols=["factor_name"])["factor_name"]))
 CONS_RATING = {"rating_buy_ratio", "rating_cover", "rating_rev_1m"}  # 评级类(2026-11-06部分回填)
+CONS_LO, CONS_HI, CONS_N = ym_span(CONS7_PQ) if CONS7_PQ.exists() else (None, None, 0)
 for f in cons_factors:
     warn = "pe_fwd_1y价格与EPS快照日可能差1-3天"
     if f in ("rating_buy_ratio", "rating_cover"):
@@ -235,9 +262,9 @@ for f in cons_factors:
         "factor_id": f"cons.{f}", "factor_name": f, "source": "cons",
         "category_cn": CONS_CATEGORY.get(f, "预期"),
         "frequency": "monthly", "format": "wide-panel",
-        "universe": "CSI1800月度网格~1800只/月(累计2678只)",
-        "history_start": "2021-01",
-        "pit_status": ("月度面板全窗物化2021-01→2026-10共70月(对账diff=0);快照日as-of;"
+        "universe": f"全A在市含退市(3477~5581只/月;{CONS_LO or '2018-01'}..{CONS_HI or '2026-10'})",
+        "history_start": "2018-01",
+        "pit_status": (f"月度面板全窗物化{CONS_LO or '2018-01'}→{CONS_HI or '2026-10'}共{CONS_N or 106}月(对账diff=0);快照日as-of;"
                        "增速类要求基期EPS>0;口径详见 recipes/consensus_factors.yaml"),
         "query_method": (f"parquet: {CONS7_PQ}(ym+ts_code+7因子宽表);"
                          "facade cons.*仍指周快照长表GET /data/consensus_factors"),
@@ -248,33 +275,33 @@ for f in cons_factors:
 # ── cjpy（P1 补登 2026-11-06：61 已物化 + 停牌时长 server-broken + 8 纯指数不适用）──
 # 源=cjpy70/manifest.json+coverage.csv（本地确定性构建，不再实时拉 list_factors）
 CJPY_DIR = Path("~/claude-workspace/csi1800-enhancement/data/cjpy70").expanduser()
-CJPY_PIT = ("非PIT/服务端实时计算口径,回测禁用未冻结值,仅研究参照与ad-hoc核对(同妙想规则);"
+CJPY_PIT = ("围栏已放开(2026-11-26用户确认可用),默认可直接读取;服务端按月度截面取数冻结,"
             "独立层,不与sw/ts/cons同义列续接时序")
 cjpy_man = json.load(open(CJPY_DIR / "manifest.json"))
 _cjpy_cov = pd.read_csv(CJPY_DIR / "coverage.csv")
 _ccol = "factor" if "factor" in _cjpy_cov.columns else _cjpy_cov.columns[0]
 _cjpy_cov = _cjpy_cov.set_index(_ccol)
+_cjpy_ym = sorted(str(c) for c in _cjpy_cov.columns if str(c).isdigit())      # 窗口看 coverage.csv 的月份列（manifest 的 ym_end 会过期）
+_CJPY_WIN = (f"{_cjpy_ym[0][:4]}-{_cjpy_ym[0][4:]}..{_cjpy_ym[-1][:4]}-{_cjpy_ym[-1][4:]}") if _cjpy_ym else "2018-01..2026-10"
 for _ent in cjpy_man["factors"]:
     _fname = _ent["factor"]
     if _ent.get("months_done", 0) > 0:  # 已物化（61 个，70/70 月）
         _cov_desc = ""
         if _fname in _cjpy_cov.index:
             _cr = pd.to_numeric(_cjpy_cov.loc[_fname], errors="coerce")
-            _cov_desc = f";覆盖min{_cr.min():.4f}/mean{_cr.mean():.3f}(70月)"
+            _cov_desc = f";覆盖min{_cr.min():.4f}/mean{_cr.mean():.3f}({len(_cr.dropna())}月)"
         rows.append({
             "factor_id": f"cjpy.{_fname}", "factor_name": _fname, "source": "cjpy",
             "category_cn": "天软因子(已物化)",
             "frequency": "monthly", "format": "long-parquet",
-            "universe": "CSI1800月度网格~1800只/月(累计2678只)",
-            "history_start": "2021-01",
+            "universe": f"全A在市含退市(3477~5581只/月;{_CJPY_WIN})",
+            "history_start": (f"{cjpy_man.get('window',{}).get('ym_start','201801')[:4]}-{cjpy_man.get('window',{}).get('ym_start','201801')[4:]}"),
             "pit_status": CJPY_PIT,
-            "query_method": (f"fmdata.factor_store.FactorStore().cross_section_by_id('cjpy.{_fname}',"
-                             f"ym,allow_nonpit=True)(默认抛错=PIT围栏,放行记audit.log) 或 "
-                             f"{CJPY_DIR}/{_fname}.parquet(ym/ts_code/value)"),
+            "query_method": (f"fmdata.factor_store.FactorStore().cross_section_by_id('cjpy.{_fname}',ym)"
+                             f"(默认已放开直读) 或 {CJPY_DIR}/{_fname}.parquet(ym/ts_code/value)"),
             "description": trunc(f"公式:{_ent.get('formula','')};dtype={_ent.get('dtype','')}{_cov_desc}"),
-            "warning": ("服务端实时计算无as-of(财务类用最新修订值,前视风险显著);"
-                        "单位为天软原生(量/额/股本/市值未换算);Amihud=1e8×|涨跌幅|/成交额;"
-                        "FactorStore PIT围栏默认抛错"),
+            "warning": ("围栏已放开(2026-11-26用户确认可用);"
+                        "单位为天软原生(量/额/股本/市值未换算);Amihud=1e8×|涨跌幅|/成交额"),
         })
     else:  # server-broken：停牌时长（70/70 格 FAIL，确定性公式损坏）
         _broken_note = next((b for b in cjpy_man.get("server_broken", []) if _fname in b), "")
@@ -304,9 +331,8 @@ for _idx_f, _reason in cjpy_man.get("excluded_factors", {}).items():  # 8 纯指
 # 源=factors/htsc/manifest.json+coverage.csv（本地确定性构建, 月末截面取数即冻结）。
 # 准入门 2026-11-14: 深度>=24月 且 CSI1800覆盖>=95% (截面 2026-10-30 vs spine 202610)。
 HTSC_DIR = STORE / "factors/htsc"
-HTSC_PIT = ("non_pit_unverified:服务端为研报衍生日频序列,无as-of口径,历史可能重写;"
-            "本地月末截面取数即冻结(已有ym键永不重写);回测禁用,仅研究参照/ad-hoc核对"
-            "(同cjpy围栏,FactorStore默认抛错,allow_nonpit=True放行+审计)")
+HTSC_PIT = ("围栏已放开(2026-11-26用户确认可用),默认可直接读取;"
+            "本地月末截面取数即冻结(已有ym键永不重写)")
 if (HTSC_DIR / "manifest.json").exists():
     htsc_man = json.load(open(HTSC_DIR / "manifest.json"))
     _htsc_cov = pd.read_csv(HTSC_DIR / "coverage.csv", dtype={"ym": str}) \
@@ -327,15 +353,14 @@ if (HTSC_DIR / "manifest.json").exists():
                 "universe": "全A~5100(含北交所;月末截面)",
                 "history_start": _ent.get("materialized_start", "2021-01"),
                 "pit_status": HTSC_PIT,
-                "query_method": (f"fmdata.factor_store.FactorStore().cross_section_any('htsc.{_fname}',"
-                                 f"ym,allow_nonpit=True)(默认抛错=非PIT围栏,放行记audit.log) 或 "
-                                 f"{HTSC_DIR}/{_fname}.parquet(ym/ts_code/value)"),
+                "query_method": (f"fmdata.factor_store.FactorStore().cross_section_any('htsc.{_fname}',ym)"
+                                 f"(默认已放开直读) 或 {HTSC_DIR}/{_fname}.parquet(ym/ts_code/value)"),
                 "description": trunc(f"华泰智研MCP金工因子[{_ent.get('cn_name','')}],"
                                      f"get_quant_factor月末最后交易日截面;"
                                      f"server史{ _ent.get('server_history_start','') }起,本地物化窗"
                                      f"{_ent.get('materialized_start','')}..{_ent.get('materialized_end','')}"
                                      f"共{_ent.get('months_done',0)}月;准入{_ent.get('gate','')}{_cov_desc}"),
-                "warning": ("PIT未验证(服务端可能重写历史,禁直接回测);月末截面口径;"
+                "warning": ("围栏已放开(2026-11-26用户确认可用);月末截面口径;"
                             "覆盖北交所行读取时由universe自然过滤"),
             })
         else:  # 覆盖不达标 → 仅日度快照积累(factors/htsc_pending/), 不进 FactorStore
@@ -409,12 +434,12 @@ if (PIT_V7_DIR / "manifest.json").exists():
         if not _pit_cov.empty and (_pit_cov.factor == _fname).any():
             _cr = pd.to_numeric(_pit_cov.loc[_pit_cov.factor == _fname, "coverage"], errors="coerce").dropna()
             if len(_cr):
-                _cov_desc = f";CSI1800有效覆盖min{_cr.min():.3f}/mean{_cr.mean():.3f}"
+                _cov_desc = f";全A有效覆盖min{_cr.min():.3f}/mean{_cr.mean():.3f}"
         rows.append({
             "factor_id": f"pit.{_fname}", "factor_name": _fname, "source": "pit",
             "category_cn": f"V7纯PIT因子[{_ent.get('gate', '')}]",
             "frequency": "biweekly(M15+ME)", "format": "long-parquet",
-            "universe": "CSI1800(300∪500∪1000 PIT)",
+            "universe": "全A在市含退市(3477~5582只/期;2018-01..2026-11)",
             "history_start": str(_ent.get("materialized_start", "20210115")),
             "pit_status": PIT_V7_DESC,
             "query_method": (
@@ -429,6 +454,53 @@ if (PIT_V7_DIR / "manifest.json").exists():
                 f"{_ent.get('rows', 0)}行){_cov_desc}"
             ),
             "warning": "严格按post_day/active_from对齐;仅csi300_rebal_tilt在5月/11月有非零值;不含repurchase快照",
+        })
+
+# ── pit_v8（CSI300 V8 DeepResearch 纯 PIT 多模态语义与序列四因子）──
+PIT_V8_DIR = STORE / "factors/pit_v8"
+PIT_V8_DESC = (
+    "pit_safe:strict answer_day<td0 / strictly causal rolling fit,本地物化冻结,"
+    "支持月末(ME)与月中(M15)双周截面;回测可直接使用"
+)
+if (PIT_V8_DIR / "manifest.json").exists():
+    pit8_man = json.load(open(PIT_V8_DIR / "manifest.json"))
+    _pit8_cov = pd.read_csv(PIT_V8_DIR / "coverage.csv", dtype={"trade_date": str, "ym": str}) \
+        if (PIT_V8_DIR / "coverage.csv").exists() else pd.DataFrame()
+    _p8 = {_e["factor"]: pit_facts(PIT_V8_DIR / f"{_e['factor']}.parquet") for _e in pit8_man.get("factors", [])}
+    _p8_ok = [f for f in _p8.values() if f]
+    _P8_WIN = (f"{min(f['start'] for f in _p8_ok)[:4]}-{min(f['start'] for f in _p8_ok)[4:6]}"
+               f"..{max(f['end'] for f in _p8_ok)[:4]}-{max(f['end'] for f in _p8_ok)[4:6]}") if _p8_ok else "2018-01..2026-11"
+    for _ent in pit8_man.get("factors", []):
+        _fname = _ent["factor"]
+        _cov_desc = ""
+        if not _pit8_cov.empty and (_pit8_cov.factor == _fname).any():
+            _cr = pd.to_numeric(_pit8_cov.loc[_pit8_cov.factor == _fname, "coverage"], errors="coerce").dropna()
+            if len(_cr):
+                _cov_desc = f";全A有效覆盖min{_cr.min():.3f}/mean{_cr.mean():.3f}"
+        _f8 = _p8.get(_fname) or {}
+        rows.append({
+            "factor_id": f"pit_v8.{_fname}", "factor_name": _fname, "source": "pit_v8",
+            "category_cn": f"V8纯PIT因子[{_ent.get('gate', '')}]",
+            "frequency": "biweekly(M15+ME)", "format": "long-parquet",
+            "universe": f"全A在市含退市(3477~5582只/期;{_P8_WIN})",
+            "history_start": str(_ent.get("materialized_start", "20201231")),
+            "pit_status": PIT_V8_DESC,
+            "query_method": (
+                f"fmdata.factor_store.FactorStore().cross_section_any('pit_v8.{_fname}',ym_or_date)"
+                f"(支持YYYY-MM/YYYY-MM-M15/YYYYMMDD, PIT-safe无围栏) 或 POST /fetch/factor_query "
+                f"{{'params':{{'factor_id':'pit_v8.{_fname}','trade_date':'YYYYMMDD'}}}}"
+            ),
+            "description": trunc(
+                f"V8纯PIT因子[{_ent.get('cn_name', '')}];"
+                + (f"窗{_f8['start']}..{_f8['end']}"
+                   f"共{_f8['n']}期(ME={_f8['me']}/M15={_f8['m15']},{_f8['rows']}行)" if _f8 else
+                   f"窗{_ent.get('materialized_start', '')}..{_ent.get('materialized_end', '')}"
+                   f"共{_ent.get('dates_done', 0)}期(ME={_ent.get('me_months', 0)}/M15={_ent.get('m15_months', 0)},"
+                   f"{_ent.get('rows', 0)}行)")
+                + _cov_desc
+            ),
+            "warning": ("严格防前视(answer_day<td0);daily_seq_1800_reserve 止于%s(%d期)" % (_p8["daily_seq_1800_reserve"]["end"], _p8["daily_seq_1800_reserve"]["n"])
+                        if _p8.get("daily_seq_1800_reserve") else "严格防前视(answer_day<td0)"),
         })
 
 df = pd.DataFrame(rows, columns=[
@@ -451,4 +523,5 @@ print(f"factor_catalog: {len(df)} factors "
       f"cjpy={sum(1 for r in rows if r['source']=='cjpy')}, "
       f"htsc={sum(1 for r in rows if r['source']=='htsc')}, "
       f"rce={sum(1 for r in rows if r['source']=='rce')}, "
-      f"pit={sum(1 for r in rows if r['source']=='pit')}) -> {OUT_CSV}")
+      f"pit={sum(1 for r in rows if r['source']=='pit')}, "
+      f"pit_v8={sum(1 for r in rows if r['source']=='pit_v8')}) -> {OUT_CSV}")

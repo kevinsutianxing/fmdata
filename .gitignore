@@ -45,3 +45,6 @@ store/industry/
 store/research_export/
 store/westock/
 store/research_export_pull.log
+# Generated risk model stores (materialized periodic output, not source)
+store/risk_all_a/
+store/risk_v12/

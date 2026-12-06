@@ -1,0 +1,9 @@
+category: market
+description: daily snapshot 20261117
+fetch:
+  func: daily
+  params:
+    trade_date: '20261117'
+file: market/daily_20261117.csv
+name: daily_20261117
+source: tushare

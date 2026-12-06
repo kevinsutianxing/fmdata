@@ -10,7 +10,9 @@ Usage:
   python3 fetch_cjpy.py --dataset factor --codes SZ000001,SZ000002 --dates 20260331 --factors 收盘价,PETTM
 
 Incremental logic:
-  - market_daily: if --start omitted, read existing CSV, start = last_date + 1 day.
+  - market_daily: if --start omitted, read existing CSV, start = last_date (the last stored
+    day is re-pulled so an intraday half-day bar gets overwritten; dedup keep=last).
+    Before 15:30 Beijing time today's still-forming bar is never stored.
   - table / factor: cjpy returns full history; we merge by key and dedup keep=last.
 
 Output goes to recipe's `file` path (passed via --out, defaults below).
@@ -19,6 +21,7 @@ import argparse
 import os
 import sys
 import io
+from datetime import datetime, timedelta, timezone
 import pandas as pd
 
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
@@ -38,7 +41,11 @@ def parse_list(s):
 
 
 def last_date_of_csv(path, date_col="时间"):
-    """Return max date in existing CSV, as YYYYMMDD string, or None."""
+    """Return max date in existing CSV, as YYYYMMDD string, or None.
+
+    Resume AT the last stored day (not +1): a pull made intraday stores a half-day bar,
+    and the next run must re-pull that day to overwrite it (dedup keeps the latest pull).
+    """
     if not os.path.exists(path):
         return None
     try:
@@ -46,10 +53,26 @@ def last_date_of_csv(path, date_col="时间"):
         if df.empty or date_col not in df.columns:
             return None
         last = pd.to_datetime(df[date_col]).max()
-        return (last + pd.Timedelta(days=1)).strftime("%Y%m%d")
+        return last.strftime("%Y%m%d")
     except Exception as e:
         print(f"WARN: could not read existing {path} for incremental: {e}", file=sys.stderr)
         return None
+
+
+CST = timezone(timedelta(hours=8))
+CLOSE_SETTLED_MIN = 15 * 60 + 30  # 北京时间 15:30 起当日日线视为已定型
+
+
+def strip_intraday_bar(df, now=None):
+    """盘中拉到的当日K线是半截棒, 不落盘 (2026-06-29 / 2026-11-26 两次污染样本文件)."""
+    now = (now or datetime.now(CST)).astimezone(CST)
+    if now.hour * 60 + now.minute >= CLOSE_SETTLED_MIN:
+        return df
+    kept = df[pd.to_datetime(df["时间"]) < pd.Timestamp(now.date())]
+    if len(kept) < len(df):
+        print(f"  intraday ({now:%H:%M} CST): dropped {len(df) - len(kept)} "
+              f"forming bar(s) of {now:%Y-%m-%d}")
+    return kept
 
 
 def fetch_market_daily(code, start, end, out_path):
@@ -72,6 +95,8 @@ def fetch_market_daily(code, start, end, out_path):
         return 0
 
     df = cjpy.get_market_data(code=code, start=start, end=end, cycle="day")
+    if df is not None and not df.empty:
+        df = strip_intraday_bar(df)
     if df is None or df.empty:
         print(f"  no data returned for {code} {start}~{end}")
         # still return ok so recipe doesn't error on no-new-data

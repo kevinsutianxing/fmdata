@@ -49,6 +49,23 @@ def iter_csvs(min_bytes):
             yield p, sz
 
 
+def looks_like_json(path):
+    """整个文件是一个 JSON 文档（不是 CSV）：去掉首尾空白后以 { 或 [ 开头、以配对的 } 或 ] 结尾。
+    只在 CSV 解析失败后调用，用来区分「扩展名叫 .csv、内容其实是 JSON」和真损坏。
+    不整份解析：cron 给转换器的内存帽是 600M，32MB 的 JSON 展开成对象可能超帽。"""
+    pair = {b"{": b"}", b"[": b"]"}
+    try:
+        with open(path, "rb") as f:
+            head = f.read(4096).lstrip()
+            if not head or head[:1] not in pair:
+                return False
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 4096))
+            return f.read().rstrip()[-1:] == pair[head[:1]]
+    except OSError:
+        return False
+
+
 def convert(csv_path, force=False):
     """CSV -> .parquet(zstd),pyarrow 原生流式:内存恒定 ≈ block_size 级,不随文件增长。
 
@@ -90,6 +107,8 @@ def convert(csv_path, force=False):
                 os.remove(pq_path)
             except OSError:
                 pass
+        if looks_like_json(csv_path):  # 扩展名叫 .csv、内容却是 JSON：它本来就不是 CSV，不算失败
+            return "SKIP_JSON", None, None, None, time.time() - t0
         return "FAIL: %s" % str(exc)[:120], None, None, None, time.time() - t0
 
 
@@ -139,6 +158,8 @@ def main():
         elif status.startswith("FAIL"):
             failed.append((rel, status))
             print(f"FAIL {rel}  {status}", flush=True)
+        elif status == "SKIP_JSON":
+            print(f"SKIP {rel}  内容是 JSON 文档、不是 CSV，不转也不算失败", flush=True)
         else:
             print(f"SKIP {rel}", flush=True)
 

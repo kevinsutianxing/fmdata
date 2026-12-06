@@ -58,14 +58,14 @@ curl -s "http://127.0.0.1:1934/catalog?include=dated"     # 展开日期快照�
 
 ### `GET /search?q=X` — 模糊搜索
 
-不知道数据集叫啥时用。中英文都行，ranked 返回 top 30。
+不知道数据集叫啥时用。中英文都行，ranked 返回 top 30。URL 里的中文必须编码（`-G --data-urlencode`），直接拼进请求行会回 `Invalid HTTP request received.`、HTTP 400。
 
 ```bash
-curl -s "http://127.0.0.1:1934/search?q=一致预期"     # → analyst_consensus
-curl -s "http://127.0.0.1:1934/search?q=限售解禁"     # → restricted_release
-curl -s "http://127.0.0.1:1934/search?q=龙虎榜"       # → lhb_daily
-curl -s "http://127.0.0.1:1934/search?q=美元指数"     # → usd_index
-curl -s "http://127.0.0.1:1934/search?q=treasury"     # → us_10y_treasury, cgb_yield_*
+curl -s -G --data-urlencode "q=一致预期" http://127.0.0.1:1934/search     # → analyst_consensus
+curl -s -G --data-urlencode "q=限售解禁" http://127.0.0.1:1934/search     # → restricted_release
+curl -s -G --data-urlencode "q=龙虎榜" http://127.0.0.1:1934/search       # → lhb_daily
+curl -s -G --data-urlencode "q=美元指数" http://127.0.0.1:1934/search     # → usd_index
+curl -s -G --data-urlencode "q=treasury" http://127.0.0.1:1934/search     # → us_10y_treasury, cgb_yield_*
 ```
 
 返回每个匹配的 `name / description / endpoint / fetch_method / score`。
@@ -225,7 +225,7 @@ HK43 没有本地 fmdata，**必须走 SSH**：
 ```bash
 # HK43 上的 codex/hermes/oc agent
 ssh sz81 "curl -s http://127.0.0.1:1934/catalog"
-ssh sz81 "curl -s 'http://127.0.0.1:1934/search?q=一致预期'"
+ssh sz81 "curl -s -G --data-urlencode 'q=一致预期' http://127.0.0.1:1934/search"
 ssh sz81 "curl -s 'http://127.0.0.1:1934/data/analyst_consensus'"
 ```
 
@@ -240,10 +240,10 @@ HK43 **不能** `import fmdata`（包不在 HK43）。
 | 我想... | 怎么做 |
 |--------|--------|
 | 看 fmdata 有什么数据 | `/catalog` |
-| 搜「分析师预期」相关 | `/search?q=分析师` |
+| 搜「分析师预期」相关 | `/search`（关键词用 `curl -G --data-urlencode "q=关键词"` 传；中文直接拼进 URL 会回 400） |
 | 取茅台日线 | `/market/stock-daily?code=600519` |
 | 校验代码 002594 是不是比亚迪 | `/validate?codes=002594` |
-| 取申万行业 PE 历史 | `/search?q=行业PE` → `/market/sw-pe` |
+| 取申万行业 PE 历史 | `/search`（关键词 行业PE）→ `/market/sw-pe` |
 | 刷新过期的一致预期 | `POST /fetch/analyst_consensus` |
 | 知道某日是不是交易日 | `/reference/calendar?date=20261001` |
 | 注册 fmdata 没有的新数据 | `POST /recipes`（见 §5） |

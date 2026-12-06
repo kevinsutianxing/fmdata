@@ -1,10 +1,10 @@
 name: pmi
 category: macro
-description: "PMI月度数据（制造业/非制造业指数及同比）"
+description: PMI月度数据（制造业 / 非制造业指数及同比）。2026-11-28 起来源：广发 gfclaw 数仓（Wind 口径），由 fetch_gfclaw_macro.py 物化；原 akshare macro_china_pmi
 file: macro/pmi.csv
-source: akshare
+source: agent
 update_freq: monthly
 fetch:
-  func: macro_china_pmi
-  date_col: 月份
-  incremental: false
+  func: agent
+  command: python3 /home/ubuntu/fmdata/store/scripts/fetch_gfclaw_macro.py pmi
+  timeout: 120

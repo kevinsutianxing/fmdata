@@ -1,0 +1,10 @@
+name: dxy_index
+category: overseas
+description: "美元指数（日频，次日发布）— 广发数仓 gfclaw macro_data 表的 Wind 代码 M0000271，逐工作日一个收盘值（周一至周五；美股休市的节假日多数也有值），水平约 100；gfclaw 每天 23:10 同步后由 fetch_dxy_index.py 物化（cron 23:30 直跑脚本，不经 /fetch）。2026-11-27 起接替 usd_index 供 GVRM 当美元指数用。注意：是「1 美元对一篮子货币」的指数，涨=美元强；usd_index 是欧元兑美元，方向相反"
+file: overseas/dxy_index.csv
+source: agent
+update_freq: daily
+fetch:
+  func: agent
+  command: "python3 /home/ubuntu/fmdata/store/scripts/fetch_dxy_index.py"
+  timeout: 120

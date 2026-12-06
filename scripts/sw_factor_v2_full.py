@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# 🔴 RETIRED 2026-11-17（sw v1 退役处置批次）: 本脚本一次性产物 sw_factor_value_v2.csv 已被
+# sw_raw_monthend_v2.parquet + sw_chip_monthend_v2.parquet 双表管线取代(月度刷新 cron 37 7 4 * *
+# sw_v2_monthly_refresh.sh, 对齐终审证书 130/130)。重跑无意义,留档勿删。v1 活 CSV 同日退役改名
+# sw_factor_value.RETIRED-20261117.csv(见 store/factors/sw_factor_value.RETIRED.md)。
 """SW 新因子库(V1.62) 44 因子分析口径全历史拉取 → sw_factor_value_v2.csv(新口径基统一文件)。
 
 与旧 sw_factor_value.csv 的关系: 旧文件保留作"旧基历史档案"(≤2026-07 旧z基/≥2026-08 新基的拼接体,

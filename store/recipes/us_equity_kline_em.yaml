@@ -1,6 +1,5 @@
 category: overseas
-description: '[2026-11-17主源切westock data_kline,EM退役封存/QG止血] 美股个股/ETF日线(东财push2his fqt=2 hfq全史重定基为锚定今天的前复权,36标的): EOD当日北京午后即有,救CBOE
-  delayed charts偶发次日才发日K; 全史单call; 每日全量重拉(qfq锚随除权整体重写)~2-4min已摘出06:00批,专用cron 06:15/15:35'
+description: '[2026-11-17新棒主源切westock data_kline(东财push2his退役,QG止血); 2026-11-26口径统一(台账X-007)] 美股个股/ETF日线,36标的: 除权除息口径的日收益续链价位(不是可成交价)——历史段=东财hfq全史重定基/gfclaw全收益重链, 2026-11-17起新棒=westock data_kline fq=qfq前复权日收益增量续接, 每场先由gfclaw全收益公式复核订正(TSM/ASML前复权不可信,先记westock_raw过渡棒); 新棒在美股交易日次日北京06:15可取; cron 06:15/15:25增量续接(非全量重拉); westock的fq必须显式传(省略时上游默认值会变)'
 fetch:
   command: python3 /home/ubuntu/fmdata/scripts/fetch_us_equity_kline_westock.py
   func: agent

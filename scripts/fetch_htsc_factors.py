@@ -39,6 +39,9 @@ import pandas as pd
 import urllib.request
 import urllib.error
 
+sys.path.insert(0, "/data/fmdata/store/scripts")
+import trade_calendar as tc  # noqa: E402  统一交易日历：月末最后交易日从这里取
+
 ENV_PATH = Path("/data/fmdata/.env")
 STORE = Path("/data/fmdata/store/factors/htsc")
 PENDING = Path("/data/fmdata/store/factors/htsc_pending")
@@ -51,7 +54,7 @@ FACTORS = {
     "vp_fullband_fusion": ("全频段量价融合因子", "2017-01", "PASS(2026-10覆盖99.44%)"),
 }
 PENDING_FACTORS = {"llm_fadt": ("LLM-FADT因子", "2019-08", "FAIL覆盖34.11%<95%(838只)")}
-WINDOW_START = "2021-01"  # 物化窗起点(对齐 spine_1800/cjpy70)
+WINDOW_START = "2018-01"  # 物化窗起点(对齐 spine_1800/cjpy70)
 
 MIN_INTERVAL = 1.0  # 每次调用间隔(秒); 限速未知, 保守 1s
 
@@ -159,11 +162,14 @@ def to_ts_code(code6):
 
 
 def month_end_window(ym):
-    """'202609' → ('2026-09-25','2026-09-30') 区间(月末±6天, 必含≥1交易日, 国庆/春节月末安全)。"""
+    """'202609' → ('2026-09-30','2026-09-30')：只问这个月最后一个交易日那一天（约 5 千行）。
+    原先问「月末前 5 天到月末」整段（11-26 起改成前 10 天）：华泰服务端一次回不了那么多行，整段回「暂无数据」，
+    新月份就取不到了——2026-11 那期 12-03 那班就是这么漏的（实测 8 个自然日能回、11 个自然日回「暂无数据」）。
+    最后交易日按统一交易日历取，月头月尾是长假也不怕；日历读不到就退回问月末那个自然日。"""
     y, m = int(ym[:4]), int(ym[4:])
-    last = calendar.monthrange(y, m)[1]
-    end = datetime(y, m, last)
-    return (end - timedelta(days=5)).strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
+    last = datetime(y, m, calendar.monthrange(y, m)[1]).strftime("%Y-%m-%d")
+    day = tc.last_trading_day("A_SHARE", last) or last
+    return day, day
 
 
 def month_cross_section(htsc, cn_name, ym):

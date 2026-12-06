@@ -21,12 +21,14 @@
 cron: 06:09 / 22:33 (周二~六 = 美股周一~五收盘对应 CST 日):
   22:33 档喂 GVRM 22:40 槽 (当晚收盘 bar 尽力而为, 指数先落地);
   06:09 档兜底 — 股票 bar ~22:30±落地, 迟到者次日晨必齐。
+日历可用且全部默认标的都已到最近一个已收盘交易日时, 本轮直接跳过不调上游 (休市日/重复运行)。
 
 退出码: 失败标的 >20% → exit 1 (cron 飞书告警); 单标的失败不影响其余。
 """
 from __future__ import annotations
 
 import csv
+import datetime as dt
 import json
 import os
 import sys
@@ -34,7 +36,37 @@ import time
 import urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I 模式下脚本目录不在 sys.path
+try:
+    import trade_calendar
+except ImportError:
+    trade_calendar = None  # 日历模块缺失时退回原逻辑（回滚日历后脚本仍可用）
+
 STORE = Path("/home/ubuntu/fmdata/store/market/cboe_historical")
+SUMMARY_PATH = STORE / "cboe_historical_summary.csv"
+
+_CAL_NOTICE_PRINTED = False  # 日历不可用的 stderr 提示每进程最多打一次
+
+
+def calendar_expected_us_trade_date(now_utc=None):
+    """日历可用时返回最近一个已收盘的美股交易日 ('YYYY-MM-DD', 和累计表 date 列同格式)；
+    不可用返回 None（stderr 提示一次）。"""
+    global _CAL_NOTICE_PRINTED
+    session = None
+    if trade_calendar is not None and trade_calendar.available():
+        now = now_utc or dt.datetime.now(dt.timezone.utc)
+        if now.tzinfo is None:          # 兼容传 naive 时间：按 UTC 处理
+            now = now.replace(tzinfo=dt.timezone.utc)
+        try:
+            session = trade_calendar.last_closed_session("US", now)
+        except Exception:              # 日历出任何问题都退回原逻辑，不能因此不抓数
+            session = None
+    if session is None:
+        if not _CAL_NOTICE_PRINTED:
+            print("[calendar] 交易日历不可用，按原逻辑执行", file=sys.stderr)
+            _CAL_NOTICE_PRINTED = True
+        return None
+    return trade_calendar.to_iso(session)
 BASE_URL = "https://cdn-api.cboe.com/api/global/delayed_quotes/charts/historical/{}.json"
 HEADERS = {
     "User-Agent": "Mozilla/5.0 fmdata-cboe-historical/1.0",
@@ -122,6 +154,25 @@ def upsert_cumulative(new_rows: list[dict], path: Path) -> None:
     tmp.rename(path)
 
 
+def latest_date_by_symbol(path: Path) -> dict:
+    """累计表里每个标的的最大 date（'YYYY-MM-DD'）；文件不存在算空字典。
+    读不了/解析坏也按空字典处理 (宁可多抓一次上游，也不因闸门异常漏抓)。"""
+    latest: dict = {}
+    if not path.exists():
+        return latest
+    try:
+        with open(path, newline="", encoding="utf-8") as fh:
+            for r in csv.DictReader(fh):
+                sym, d = r.get("symbol"), r.get("date") or ""
+                if not sym or not d:
+                    continue
+                if d > latest.get(sym, ""):
+                    latest[sym] = d
+    except (OSError, csv.Error):
+        return {}
+    return latest
+
+
 def main() -> int:
     params = {}
     if os.environ.get("FMDATA_PARAMS"):
@@ -132,6 +183,17 @@ def main() -> int:
     tickers = [t.upper() for t in params.get("tickers", DEFAULT_TICKERS)]
     if params.get("tickers"):
         print(f"FMDATA_PARAMS tickers override: {len(tickers)} names")
+
+    # 日历闸门: 只在没点名 tickers 时生效 (点名要标的的调用方是要数据的, 必须真抓)
+    if not params.get("tickers"):
+        expected = calendar_expected_us_trade_date()
+        if expected is not None:
+            latest = latest_date_by_symbol(SUMMARY_PATH)
+            n_ok = sum(1 for t in tickers if latest.get(t, "") >= expected)
+            if latest and n_ok == len(tickers):
+                print(f"[calendar] 美股最近一个已收盘交易日 {expected} 已在表内"
+                      f"（{n_ok}/{len(tickers)} 个标的），本轮不调上游（休市日或重复运行）")
+                return 0
 
     STORE.mkdir(parents=True, exist_ok=True)
     all_rows: list[dict] = []
@@ -145,6 +207,10 @@ def main() -> int:
             continue
         fetched_at = str(payload.get("timestamp", ""))
         rows = parse_rows(payload, ticker, fetched_at)
+        if not rows:
+            print(f"[{i}/{len(tickers)}] {ticker} FAIL: zero rows", file=sys.stderr)
+            failed.append(ticker)
+            continue
         all_rows.extend(rows)
         print(f"[{i}/{len(tickers)}] {ticker}: rows={len(rows)} "
               f"first={rows[0]['date'] if rows else '-'} "
@@ -154,13 +220,12 @@ def main() -> int:
     if not all_rows:
         print("ERROR: zero rows fetched", file=sys.stderr)
         return 1
-    upsert_cumulative(all_rows, STORE / "cboe_historical_summary.csv")
-    print(f"cumulative: {STORE / 'cboe_historical_summary.csv'} "
+    upsert_cumulative(all_rows, SUMMARY_PATH)
+    print(f"cumulative: {SUMMARY_PATH} "
           f"(+{len(all_rows)} this run) tickers_ok={len(tickers) - len(failed)}/{len(tickers)}")
     if failed:
         print(f"failed tickers: {', '.join(failed)}", file=sys.stderr)
-        if len(failed) / len(tickers) > 0.2:
-            return 1
+        return 1
     return 0
 
 

@@ -2,6 +2,7 @@
 import json
 import logging
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -20,10 +21,10 @@ logger = logging.getLogger("fmdata.recipe_fetcher")
 # Only these scripts can be executed by agent recipes.
 # Maps script alias → absolute path.
 AGENT_SCRIPT_ALLOWLIST = {
+    "fmdata_gvrm_prices": "/data/fmdata/scripts/fmdata_gvrm_prices.py",
+    "fmdata_gvrm_north": "/data/fmdata/scripts/fmdata_gvrm_north.py",
     "refresh_sw_daily_full": "/home/ubuntu/fmdata/scripts/refresh_sw_daily_full.py",
     "sync_gfclaw": "/data/gfclaw/scripts/sync_locked.py",
-    "refresh_spot_snapshot": "/home/ubuntu/fmdata/scripts/refresh_spot_snapshot.py",
-    "refresh_sw_data": "/home/ubuntu/fmdata/scripts/refresh_sw_data.py",
     "refresh_sw_fundamentals": "/home/ubuntu/fmdata/scripts/refresh_sw_fundamentals.py",
     "refresh_sw_fund_flow": "/home/ubuntu/fmdata/scripts/refresh_sw_fund_flow.py",
     "compute_tech_signals": "/home/ubuntu/fmdata/scripts/compute_tech_signals.py",
@@ -33,17 +34,16 @@ AGENT_SCRIPT_ALLOWLIST = {
     "refresh_etf_daily": "/home/ubuntu/fmdata/scripts/refresh_etf_daily.py",
     "refresh_etf_data_collection": "/home/ubuntu/fmdata/scripts/refresh_etf_daily.py",
     "refresh_etf_monthly": "/home/ubuntu/fmdata/scripts/refresh_etf_monthly.py",
-    "refresh_cgb_yield": "/home/ubuntu/fmdata/scripts/refresh_cgb_yield.py",
+    "fetch_spot_snapshot_westock": "/home/ubuntu/fmdata/store/scripts/fetch_spot_snapshot_westock.py",
+    "fetch_gfclaw_macro": "/home/ubuntu/fmdata/store/scripts/fetch_gfclaw_macro.py",
+    "fetch_gfclaw_financial": "/home/ubuntu/fmdata/store/scripts/fetch_gfclaw_financial.py",
     "fetch_actual_financials": "/home/ubuntu/fmdata/store/scripts/fetch_actual_financials.py",
     "fetch_active_fund_list": "/home/ubuntu/fmdata/store/scripts/fetch_active_fund_list.py",
-    "fetch_historical_consensus_ak": "/home/ubuntu/fmdata/store/scripts/fetch_historical_consensus_ak.py",
     "refresh_consensus": "/home/ubuntu/fmdata/store/scripts/refresh_consensus.py",
-    "fetch_performance_forecast": "/home/ubuntu/fmdata/store/scripts/fetch_performance_forecast.py",
     "compute_factors": "/home/ubuntu/claude-workspace/industry_rotation/compute_factors.py",
     # cjpy (长江金工/天软 TS-OPI) 数据源
     "fetch_cjpy": "/home/ubuntu/fmdata/scripts/fetch_cjpy.py",
     # 半年报追踪 (快报+预告+Q2拆解+同比/环比)
-    "fetch_semiannual_tracker": "/home/ubuntu/fmdata/scripts/fetch_semiannual_tracker.py",
     "fetch_fund_nav": "/home/ubuntu/fmdata/store/scripts/fetch_fund_nav.py",
     "fetch_reit_dev_invest": "/home/ubuntu/fmdata/store/scripts/fetch_reit_dev_invest.py",
     # Alpha Vantage 美股盈利 (2026-11-07, 免费档25次/天全局配额, 3组轮转)
@@ -90,15 +90,11 @@ AGENT_SCRIPT_ALLOWLIST = {
     "fetch_cboe_iv_surface": "/home/ubuntu/fmdata/store/scripts/fetch_cboe_iv_surface.py",
     # 披露/融资融券/互动易/业绩 (akshare-em 系, 2026-08-17 补登记)
     "fetch_disclosure": "/home/ubuntu/fmdata/store/scripts/fetch_disclosure.py",
-    "fetch_income_full": "/home/ubuntu/fmdata/store/scripts/fetch_income_full.py",
     "fetch_irm_qa": "/home/ubuntu/fmdata/store/scripts/fetch_irm_qa.py",
     "fetch_margin_detail": "/home/ubuntu/fmdata/store/scripts/fetch_margin_detail.py",
-    "fetch_semiannual_investment": "/home/ubuntu/fmdata/scripts/fetch_semiannual_investment_system.py",
     # 回购/研报/限售解禁/基金基础 (akshare-em 系, 2026-08-31 补登记——连续两晚治理 502 真因)
     "fetch_repurchase": "/home/ubuntu/fmdata/store/scripts/fetch_repurchase.py",
-    "fetch_research_reports": "/home/ubuntu/fmdata/store/scripts/fetch_research_reports.py",
     "fetch_restricted_release": "/home/ubuntu/fmdata/store/scripts/fetch_restricted_release.py",
-    "fetch_fund_5y_returns_full": "/home/ubuntu/fmdata/store/scripts/fetch_fund_5y_returns_full.py",
     "fetch_fund_basic_open": "/home/ubuntu/fmdata/store/scripts/fetch_fund_basic_open.py",
 }
 
@@ -189,12 +185,17 @@ def _get_qg_proxy(force_new=False):
     return None
 
 
+def _mask_proxy(proxy_url):
+    """日志里只留协议、主机、端口：代理地址里的账号和密码不进任何输出（2026-11-28）。"""
+    return re.sub(r"//[^/@]+@", "//***@", str(proxy_url))
+
+
 def _set_requests_proxy(proxy_url):
     """Set HTTP/HTTPS proxy for the requests library (used by akshare)."""
     if proxy_url:
         os.environ["HTTP_PROXY"] = proxy_url
         os.environ["HTTPS_PROXY"] = proxy_url
-        logger.info(f"proxy set: {proxy_url}")
+        logger.info("proxy set: %s", _mask_proxy(proxy_url))
     else:
         os.environ.pop("HTTP_PROXY", None)
         os.environ.pop("HTTPS_PROXY", None)
@@ -949,6 +950,7 @@ class RecipeFetcher:
         timeout = fetch_cfg.get("timeout", 300)
         output_rel = fetch_cfg.get("output", recipe.get("file", ""))
         output_path = STORE_DIR / output_rel if output_rel else None
+        before = output_path.stat() if output_path and output_path.is_file() else None
 
         # Parse command to extract script path
         parts = shlex.split(command)
@@ -1000,7 +1002,13 @@ class RecipeFetcher:
 
         if output_path and output_path.exists():
             rows = sum(1 for _ in open(output_path)) - 1
+            after = output_path.stat()
+            if before and (before.st_ino, before.st_mtime_ns, before.st_size) == (after.st_ino, after.st_mtime_ns, after.st_size):
+                return {"status": "unchanged", "message": "command completed but output was not updated", "rows": rows, "file": str(output_path)}
             return {"status": "ok", "rows": rows, "file": str(output_path)}
+
+        if output_path:
+            return {"status": "error", "message": "command completed without the expected output file"}
 
         return {
             "status": "ok",
@@ -1037,7 +1045,7 @@ class RecipeFetcher:
         remote_cmd = f"{env_prefix}{command}"
         # Use subprocess without shell=True: ["ssh", host, command]
         argv = ["ssh", host, remote_cmd]
-        logger.info(f"fetching {name} via remote ({host}): {remote_cmd}")
+        logger.info("fetching %s via remote (%s)", name, host)
 
         result = subprocess.run(
             argv, capture_output=True, text=True, timeout=timeout

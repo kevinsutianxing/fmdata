@@ -28,6 +28,15 @@ from datetime import date, datetime, timedelta
 sys.path.insert(0, "/home/ubuntu/fmdata")
 from fmdata.config import STORE_DIR  # noqa: E402
 from fmdata.fetcher import TushareFetcher  # noqa: E402
+from zoneinfo import ZoneInfo  # noqa: E402
+
+sys.path.insert(0, "/home/ubuntu/fmdata/store/scripts")  # 统一交易日历模块（只用标准库）
+try:
+    import trade_calendar
+except ImportError:
+    trade_calendar = None  # 日历模块缺失时退回原逻辑（回滚日历后脚本仍可用）
+
+_CAL_NOTICE_PRINTED = False  # 日历不可用的提示每进程最多打一次
 
 OUT = STORE_DIR / "market/cffex_atm_iv.csv"
 PRODUCTS = {"IO": "000300.SH", "MO": "000852.SH"}
@@ -98,10 +107,49 @@ def load_shibor():
     return out
 
 
+def calendar_last_closed_session(now=None):
+    """SZ3-039: 最近一个已收盘的 A 股交易日（'YYYY-MM-DD'）。
+    日历模块缺失 / 不可用 / 出任何问题 → None（stderr 提示一次），调用方按「不跳过」处理。"""
+    global _CAL_NOTICE_PRINTED
+    session = None
+    if trade_calendar is not None and trade_calendar.available():
+        try:
+            session = trade_calendar.last_closed_session("A_SHARE", now or datetime.now(ZoneInfo("Asia/Shanghai")))
+        except Exception:
+            session = None
+    if session is None:
+        if not _CAL_NOTICE_PRINTED:
+            print("[calendar] 统一交易日历不可用，按原逻辑执行", file=sys.stderr)
+            _CAL_NOTICE_PRINTED = True
+        return None
+    return session
+
+
+def newest_date_in_out():
+    """产出文件里最晚的日期（YYYYMMDD）；文件不存在或没有数据行 → ''。"""
+    newest = ""
+    if OUT.exists():
+        with open(OUT, encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                if r["date"] > newest:
+                    newest = r["date"]
+    return newest
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--days", type=int, default=90, help="首次回填的自然日窗口")
+    ap.add_argument("--force", action="store_true", help="忽略交易日历跳过（手工补算用）")
     args = ap.parse_args()
+
+    # SZ3-039: 本脚本只补「产出文件里还没有的交易日」。最近一个已收盘的 A 股交易日已在文件里 →
+    # 本轮不会有新日期，不调上游（省 2 次全年 index_daily）。
+    if not args.force:
+        last = calendar_last_closed_session()
+        newest = newest_date_in_out()
+        if last and newest and last.replace("-", "") <= newest:
+            print(f"[calendar] 最近一个已收盘的 A 股交易日 {last} 已在产出文件（最晚 {newest}），本轮不调上游")
+            return
 
     ts = TushareFetcher()
     index_close = {}

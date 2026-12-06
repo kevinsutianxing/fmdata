@@ -1,0 +1,7 @@
+category: macro
+description: LPR贷款市场报价利率(东财)
+fetch:
+  func: interest_rate_lpr_em
+file: macro/macro_lpr.csv
+name: macro_lpr
+source: akshare

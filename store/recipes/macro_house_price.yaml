@@ -1,0 +1,7 @@
+category: macro
+description: 70城新房价格指数(统计局)
+fetch:
+  func: macro_china_new_house_price
+file: macro/macro_house_price.csv
+name: macro_house_price
+source: akshare

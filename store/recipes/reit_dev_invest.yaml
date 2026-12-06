@@ -1,0 +1,9 @@
+name: reit_dev_invest
+category: macro
+description: 房地产开发投资完成额月度(当月值+自算单月同比, 妙想MCP/EDB源)
+file: macro/reit_dev_invest.csv
+source: agent
+update_freq: monthly
+fetch:
+  command: python3 /home/ubuntu/fmdata/store/scripts/fetch_reit_dev_invest.py
+  timeout: 300

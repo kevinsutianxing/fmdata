@@ -1,14 +1,10 @@
+name: bond_composite_index
 category: market
-description: 中债综合指数(净价/全价/财富), 日频
+description: 中债综合指数（财富指数，日频，2002 年起）。2026-11-28 起来源：广发 gfclaw 数仓（Wind 口径），由 fetch_gfclaw_macro.py 物化；原 akshare bond_composite_index_cbond 版的日期错前一个交易日，换源后日期即中债估值日
+file: market/bond_composite_index.csv
+source: agent
 update_freq: daily
 fetch:
-  proxy: direct
-  incremental: false
-  date_col: date
-  func: bond_composite_index_cbond
-  params:
-    indicator: 财富
-    period: 总值
-file: market/bond_composite_index.csv
-name: bond_composite_index
-source: akshare
+  func: agent
+  command: python3 /home/ubuntu/fmdata/store/scripts/fetch_gfclaw_macro.py bond_composite_index
+  timeout: 120

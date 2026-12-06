@@ -35,13 +35,19 @@ mapfile -t WATCHED < <(grep -lE '^category:\s*overseas' "${RECIPES}"/*.yaml 2>/d
 
 [ ${#WATCHED[@]} -eq 0 ] && { echo "[$(ts)] no overseas recipes found, skip"; exit 0; }
 
-STALE_LIST=""
+STALE_LIST=""; MANUAL_N=0
 for ds in "${WATCHED[@]}"; do
   # 2026-11-07: recipe 的 file: 字段是权威路径(fred_risk_series 落 market/), 旧默认 overseas/ 兼容
   rel=$(grep -m1 '^file:' "${RECIPES}/${ds}.yaml" 2>/dev/null | sed -e 's/^file:[[:space:]]*//' -e 's/^"//' -e 's/"[[:space:]]*$//' -e "s/^'//" -e "s/'[[:space:]]*$//")
   csv="${STORE}/${rel:-overseas/${ds}.csv}"
   [ -f "$csv" ] || { STALE_LIST="${STALE_LIST}${ds}(无CSV文件)\n"; continue; }
   freq=$(grep -m1 '^update_freq:' "${RECIPES}/${ds}.yaml" 2>/dev/null | tr -d '"'"'" | sed -e 's/^update_freq:[[:space:]]*//' -e 's/[[:space:]]*$//')
+  # SZ3-009 (2026-11-25): update_freq=manual = 有意停刷/纯手动触发(us_stock_spot 2026-11-17 起
+  # SUSPENDED 做 QG 止血), 哨兵不判 STALE——否则每个停刷数据集每天固定产生一条已知异常,稀释真告警。
+  if [ "$freq" = "manual" ]; then
+    MANUAL_N=$((MANUAL_N+1))
+    continue
+  fi
   limit=$(stale_limit_days "${freq:-daily}")
   mtime_epoch=$(stat -c %Y "$csv")
   age_days=$(( (now_epoch - mtime_epoch) / 86400 ))
@@ -59,5 +65,5 @@ if [ -n "$STALE_LIST" ]; then
   exit 1
 fi
 
-echo "[$(ts)] all ${#WATCHED[@]} overseas datasets fresh (<${STALE_DAYS}d)" >> "$LOG"
+echo "[$(ts)] all ${#WATCHED[@]} overseas datasets fresh (<${STALE_DAYS}d, manual 停刷跳过 ${MANUAL_N})" >> "$LOG"
 exit 0

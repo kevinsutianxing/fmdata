@@ -64,3 +64,16 @@ build_factor_catalog.py（生成器，改 catalog 改它勿手改产物；月度
 3. **代码改动（各留 .bak.rce-20261117）**：`fmdata/factor_store.py`（+`_RCE_DIR`/`_rce_series`，cross_section_by_id / factor_history_by_id / cross_section_any 加 rce. 分发）；`store/scripts/build_factor_catalog.py`（rce6 源段，catalog 419→425）；`store/scripts/factor_query.py`（facade 加 rce 路由，trade_date 月粒度匹配，输出 trade_date=YYYYMM）。
 4. **验证**：cross_section_any 106/106 月可取；POST /fetch/factor_query(X-API-Key)→GET /data/factor_query 4399 行与 FactorStore 值一致；走库回测（integration/05）composite 超额 9.02%/ICIR 0.76/9 年正超额，与原复现逐月 bit 级一致。
 5. **已知限制（继承自复现基线）**：gfclaw 证券 id 迁移致 2019 前多数股票报表挂内部 id（A 前缀，行情 join 自动剔除）→ 2018 早期覆盖 ~61%（2026-09 达 92%）；U 因子含 Q4 单季 FY 公告前近似；ST 剔除用当前名单全期。
+
+## 七、2026-11-26 全 A 双套滚动风险协方差底座登记（`risk_all_a`）
+
+1. **存储路径（SZ81 + Google Drive + GCS 三端持久化）**：
+   - SZ81 主目录：`/data/fmdata/store/risk_all_a/`（`1,009 MB`，`2018-07-02..2026-11-24` 共 `2,038` 个交易日 + `202` 个双周/月末切片，含 `9,592,582` 条个股-交易日低秩载荷）。
+   - Drive 镜像：`gdrive:fmdata-parquet-mirror/store/risk_all_a/`。
+2. **两套并行模型**：
+   - `factorlab34`：`[sz, beta_z, vol60_z] + 31 申万一级行业`（`ind_id int8` 编码，保留原始 `beta_raw` 供 `|Δβ|<=0.12`），`120d` / 半衰期 `42d` EWMA + 等权岭回归（`λ=5.0`）+ `LedoitWolf × 252` + 残差收缩方差，无缝兼容 `csi300_enhancer` / V8。
+   - `barra_cne5`：`[sz, nlsz, beta_z, vol60_z, liq_z, mom_z, rev1m_z, val_z, gro_z] + 31 申万一级行业`，样本 `in_est_sample` 剔除停牌/ST/上市不足 60 日/窗口不足 40 日股票，按 `√free_mv`（P1–P99 截尾）WLS 回归 + 残差 Top-4 PCA 隐含因子；全量在市股票以行业中位数兜底覆盖。
+3. **统一读取与增量续算**：
+   - Python 统一入口：`from fmdata.risk_store import AllARiskStore, compute_ex_ante_te`（传 `prefer_biweekly=True` 可秒读 `biweekly_monthend/` 切片）。
+   - HTTP 元信息登记：`GET /catalog` / `GET /search?q=risk_all_a` / `GET /data/risk_all_a_stats`（仅暴露 `meta_daily_stats` 轻量统计表）。
+   - 本地增量追加：`python3 /data/fmdata/store/risk_all_a/scripts/build_all_a_risk_models.py --data-root /data/fmdata --out-dir /data/fmdata/store/risk_all_a --start-date YYYYMMDD --incremental`。

@@ -10,6 +10,8 @@
 cron : 17:05 daily (收盘后数据落地) + 07:45 自愈; 失败飞书告警。
 """
 import argparse
+import fcntl
+import os
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -86,10 +88,29 @@ def append_money_effect(td: str, value: float):
     df = pd.read_csv(p, dtype=str) if p.exists() else pd.DataFrame(columns=["date", "money_effect"])
     df = df[df["date"] != td]
     df = pd.concat([df, pd.DataFrame([{"date": td, "money_effect": value}])], ignore_index=True)
-    df.to_csv(p, index=False)
+    tmp = p.with_suffix(".csv.tmp")  # SZ3-013 (2026-11-25): 原子写, 防中途被杀留截断文件
+    df.to_csv(tmp, index=False)
+    os.replace(tmp, p)
 
 
 def main():
+    lock_path = Path(os.environ.get("ASHARE_BRIEF_LOCK", "/tmp/fetch_ashare_market_brief.lock"))
+    _lf = open(lock_path, "w")
+    try:
+        fcntl.flock(_lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log(f"[lock] 已有 fetch_ashare_market_brief 实例持锁 ({lock_path}), 等待...")
+        wait_s = int(os.environ.get("ASHARE_BRIEF_LOCK_WAIT", "60"))
+        deadline = time.time() + wait_s
+        while True:
+            try:
+                fcntl.flock(_lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.time() >= deadline:
+                    log(f"[lock] 等待超时({wait_s}s), 安全退出防并发重写")
+                    sys.exit(0)
+                time.sleep(0.5)
     ap = argparse.ArgumentParser()
     ap.add_argument("--date", default="")
     args = ap.parse_args()
@@ -143,9 +164,14 @@ def _run_day(pro, td):
         _mask = (_lim_all["trade_date"] == td) & (_lim_all["limit_type"] == lt) & (_lim_all["ts_code"].isna() | (_lim_all["ts_code"] == "") | _lim_all["ts_code"].isnull())
         if _mask.any():
             _lim_all = _lim_all[~_mask]
-            _lim_all.to_csv(STORE / "ashare_limit_list.csv", index=False)  # 🔴2026-11-21 修复:原"market/..."双重目录必崩,致空标记永远清不掉
+            _tmp = (STORE / "ashare_limit_list.csv").with_suffix(".csv.tmp")  # SZ3-013 (2026-11-25): 原子写
+            _lim_all.to_csv(_tmp, index=False)
+            os.replace(_tmp, STORE / "ashare_limit_list.csv")  # 🔴2026-11-21 修复:原"market/..."双重目录必崩,致空标记永远清不掉
             log(f"  limit {lt}: 清除旧空标记 {_mask.sum()} 行")
         n += append_csv(df[keep], "ashare_limit_list.csv")
+        # 🔴2026-11-26 修复: 追加后同步内存表。否则清下一类标记时用过期的 _lim_all 整表重写,
+        # 会抹掉本轮刚追加的行(11-23~11-25 每天只剩 Z, U/D 全丢)。
+        _lim_all = pd.concat([_lim_all, df[keep]], ignore_index=True)
         log(f"  limit {lt}: +{len(df)} 行")
     # 空标记行不参与统计(消费侧过滤 ts_code 非空)
 

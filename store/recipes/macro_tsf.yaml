@@ -1,0 +1,10 @@
+name: macro_tsf
+category: macro
+description: 社会融资规模增量及分项（月度，亿元；2002 年起）。2026-11-28 起来源：广发 gfclaw 数仓（Wind 口径），由 fetch_gfclaw_macro.py 物化；原 akshare macro_china_social_financing。第三列原叫「其中-委托贷款外币贷款」实为外币贷款，已更正列名；2017—2018 年是央行 2019 年重述后的口径（并入地方政府专项债、ABS 等），总量比东财旧口径大；2022-06 的人民币贷款东财那版多算了一倍
+file: macro/macro_tsf.csv
+source: agent
+update_freq: daily
+fetch:
+  func: agent
+  command: python3 /home/ubuntu/fmdata/store/scripts/fetch_gfclaw_macro.py macro_tsf
+  timeout: 120

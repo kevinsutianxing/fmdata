@@ -4,7 +4,7 @@
 2026-11-05 P1 迁移: CSV 长表(6.2G)已转 per-factor Parquet(943M, 源归档 .csv.zst)。
 增量语义: Parquet 不可追加 → 每因子目录新增 delta-NNN.parquet + manifest 记账;
 读取层 fmdata.factor_store.FactorStore 透明合并。
-免费试用 ~1000 次/天: 每日 cron 触发, 断点续跑(已有 factor×trade_date 跳过)。
+配额: 2026-11-05 起 Tushare Pro 付费 + 因子库权益, 无日配额 (DAILY_CALL_CAP=1e9), 限频实测 6.7 次/s 安全; 每日 06:11 cron 触发, 断点续跑(已有 factor×trade_date 跳过)。注意: 只拉月末(ME)截面, 不含月中(M15)——V7 bw_periods 的 M15 期用 prev_eom 值。
 月末网格与 SW v2 对齐(2020-01=20200123); 含定向窗 2016-2020。
 """
 import json
@@ -58,12 +58,41 @@ def done_keys():
     return have
 
 
+
+def resolve_month_ends(pro, today_str=None):
+    """Return all completed A-share month-end trading dates through last completed CST month."""
+    from zoneinfo import ZoneInfo
+    today_cst = today_str or datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d")
+    ends = list(MONTH_ENDS)
+    if today_cst <= "20261130":
+        return ends
+    try:
+        cal = pro.trade_cal(exchange="SSE", start_date="20261101", end_date=today_cst, is_open="1")
+        if cal is not None and not cal.empty:
+            open_tds = sorted(cal["cal_date"].astype(str).tolist())
+            by_ym = {}
+            for td in open_tds:
+                ym = td[:6]
+                if ym < today_cst[:6]:
+                    by_ym.setdefault(ym, []).append(td)
+            existing = set(ends)
+            for ym in sorted(by_ym):
+                last_td = by_ym[ym][-1]
+                if last_td not in existing:
+                    ends.append(last_td)
+                    existing.add(last_td)
+    except Exception as e:
+        log(f"WARN trade_cal dynamic month_ends failed, fallback static: {str(e)[:80]}")
+    return ends
+
+
 def main():
     pro = ts.pro_api(os.environ["TUSHARE_TOKEN"])
     factors = factor_list()
+    month_ends = resolve_month_ends(pro)
     have = done_keys()
-    todo = [(f, d) for f in factors for d in MONTH_ENDS if (f, d) not in have]
-    log(f"factors={len(factors)} 月={len(MONTH_ENDS)} 已有={len(have)} 待拉={len(todo)} (预计 {len(todo)/1000:.0f} 天免费配额)")
+    todo = [(f, d) for f in factors for d in month_ends if (f, d) not in have]
+    log(f"factors={len(factors)} 月={len(month_ends)} 已有={len(have)} 待拉={len(todo)} (预计 {len(todo)/1000:.0f} 天免费配额)")
     calls = 0
     rows_buf = []
     for f, d in todo:

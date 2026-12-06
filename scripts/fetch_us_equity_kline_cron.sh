@@ -26,11 +26,37 @@ if [ "$rc" -eq 2 ]; then
         SYMS=$(grep -o 'FAILED_SYMBOLS:.*' "$LASTLOG" | head -1 | cut -d: -f2 | tr -d ' ')
         if [ -n "$SYMS" ]; then
             echo "[$(date '+%F %T')] [cron-wrap] EM 仍失败标的[$SYMS] → gfclaw 备选接手"
-            if $FALLBACK_CMD --symbols "$SYMS"; then
-                echo "[$(date '+%F %T')] [cron-wrap] gfclaw 备选处理完成, 吞告警(明细见上; 最新棒T+1可能仍缺属预期)"
+            FB_LOG=/tmp/fuek_fallback_last.log
+            $FALLBACK_CMD --symbols "$SYMS" 2>&1 | tee "$FB_LOG"; fb_rc=${PIPESTATUS[0]}
+            # 拆股护栏(2026-11-26): 主源 |r|>=35% 拒收的错误串带 "SPLIT_SUSPECT: 标的 日期 涨跌幅" 标记。
+            # 备选链已按除权口径补上([fill]) → 打印不告警行; 未补 → 打印未入库行并 exit 2 走 crontab 告警
+            # (gfclaw 同步后下一场 cron 备选链会自动按除权口径补齐)。
+            SS_LINES=$(grep -oE 'SPLIT_SUSPECT: [A-Za-z0-9._]+ [0-9]{4}-[0-9]{2}-[0-9]{2} [-+]?[0-9]+\.[0-9]+%' "$LASTLOG" | sort -u)
+            if [ -n "$SS_LINES" ]; then
+                SS_PENDING=""
+                while IFS= read -r SS_LINE; do
+                    [ -z "$SS_LINE" ] && continue
+                    SS_SYM=$(printf '%s\n' "$SS_LINE" | cut -d' ' -f2)
+                    if grep -qE "^\[fill\] ${SS_SYM}([ :]|$)" "$FB_LOG"; then
+                        echo "[$(date '+%F %T')] [cron-wrap] ${SS_SYM} 疑似拆股：gfclaw 已按除权口径补上，不告警"
+                    else
+                        echo "[$(date '+%F %T')] [cron-wrap] ⚠ 疑似拆股未入库: $(printf '%s\n' "$SS_LINE" | cut -d' ' -f2-)（等 gfclaw 同步后由备选链按除权口径补）"
+                        SS_PENDING=1
+                    fi
+                done <<EOF
+$SS_LINES
+EOF
+                if [ -n "$SS_PENDING" ]; then
+                    echo "[$(date '+%F %T')] [cron-wrap] 疑似拆股未入库, 透传告警(等 gfclaw 同步后备选链按除权口径补)"
+                    exit 2
+                fi
+            fi
+            if [ "$fb_rc" -eq 0 ] && ! grep -qE '^\[(stop|refuse|fail)\]' "$FB_LOG"; then
+                echo "[$(date '+%F %T')] [cron-wrap] gfclaw 备选处理完成, 吞告警(明细见上)"
                 exit 0
             fi
-            echo "[$(date '+%F %T')] [cron-wrap] gfclaw 备选也失败, 透传告警"
+            echo "[$(date '+%F %T')] [cron-wrap] gfclaw 备选未完全收口(rc=$fb_rc), 透传告警"
+            rc=2
         fi
     fi
 fi

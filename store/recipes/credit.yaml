@@ -1,10 +1,10 @@
+name: credit
 category: macro
-description: 新增人民币信贷(月度)
+description: 新增人民币信贷(月度，社融口径；当月、同比、环比、累计)。2026-11-28 起来源：广发 gfclaw 数仓（Wind 口径），由 fetch_gfclaw_macro.py 物化；原 akshare macro_china_new_financial_credit。2026-08 一期与东财初值差 6.6%（央行修订值）
+file: macro/credit.csv
+source: agent
 update_freq: monthly
 fetch:
-  date_col: 月份
-  func: macro_china_new_financial_credit
-  incremental: false
-file: macro/credit.csv
-name: credit
-source: akshare
+  func: agent
+  command: python3 /home/ubuntu/fmdata/store/scripts/fetch_gfclaw_macro.py credit
+  timeout: 120

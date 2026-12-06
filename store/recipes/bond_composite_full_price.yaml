@@ -1,14 +1,10 @@
 name: bond_composite_full_price
 category: market
-description: 中债综合指数(全价), 日频, 用于基金业绩比较基准的债券成分
+description: 中债综合全价指数（日频，2002 年起）。2026-11-28 起来源：广发 gfclaw 数仓（Wind 口径），由 fetch_gfclaw_macro.py 物化；原 akshare bond_composite_index_cbond 版的日期错前一个交易日，换源后日期即中债估值日
 file: market/bond_composite_full_price.csv
-source: akshare
+source: agent
 update_freq: daily
 fetch:
-  proxy: direct
-  incremental: false
-  date_col: date
-  func: bond_composite_index_cbond
-  params:
-    indicator: 全价
-    period: 总值
+  func: agent
+  command: python3 /home/ubuntu/fmdata/store/scripts/fetch_gfclaw_macro.py bond_composite_full_price
+  timeout: 120

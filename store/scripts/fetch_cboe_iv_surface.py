@@ -28,6 +28,15 @@
 observed_at: Cboe payload timestamp 原样保留 (UTC, 快照生成时刻);
 snapshot_date: 归属美股交易日 (UTC<12 点归前一天), 周六收盘后抓档=周五, 见 us_trade_date()。
 
+替代源 (2026-12-03, 台账 SZ3-081): Cboe 的链归属日落后于期望交易日时, 改用 Nasdaq 网站的公开期权链
+(全市场合并报价, 有买卖价、没有 IV) —— 远期取不贴现的看跌看涨平价、利率取 0, 用虚值那一边的买卖中间价
+反解 IV, 实值那一边沿用同一个 IV; delta = N(d1), 认沽是 N(d1)−1。这种口径和 Cboe 同一天的曲面对过账:
+18 只还在更新的标的 540 格, 逐格差中位 0.4 个波动率点。替代源的行 source / iv_type 标 nasdaq_*、iv30 为空,
+observed_at 是取数时刻, 归属日取 Nasdaq info 接口的最近交易日。
+
+cron: 周二~周六 06:07 CST (= 美股周一~五收盘后约 1 小时)。
+没点名标的、日历可用且最近已收盘交易日的日汇总不少于上一交易日时直接跳过，不调上游（休市日/重复运行）。
+
 退出码: 失败标的 >20% → exit 1 (cron 飞书告警); 单标的失败不影响其余归档。
 """
 from __future__ import annotations
@@ -36,11 +45,42 @@ import csv
 import datetime as dt
 import gzip
 import json
+import math
 import os
 import sys
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I 模式下脚本目录不在 sys.path
+try:
+    import trade_calendar
+except ImportError:
+    trade_calendar = None  # 日历模块缺失时退回原逻辑（回滚日历后脚本仍可用）
+
+_CAL_NOTICE_PRINTED = False  # 日历不可用的 stderr 提示每进程最多打一次
+
+
+def calendar_expected_us_trade_date(now_utc=None):
+    """日历可用时返回最近一个已收盘的美股交易日 ('YYYYMMDD')；不可用返回 None（stderr 提示一次）。"""
+    global _CAL_NOTICE_PRINTED
+    session = None
+    if trade_calendar is not None and trade_calendar.available():
+        now = now_utc or dt.datetime.now(dt.timezone.utc)
+        if now.tzinfo is None:          # 兼容传 naive 时间：按 UTC 处理
+            now = now.replace(tzinfo=dt.timezone.utc)
+        try:
+            session = trade_calendar.last_closed_session("US", now)
+        except Exception:              # 日历出任何问题都退回原逻辑，不能因此不抓数
+            session = None
+    if session is None:
+        if not _CAL_NOTICE_PRINTED:
+            print("[calendar] 交易日历不可用，按原逻辑执行", file=sys.stderr)
+            _CAL_NOTICE_PRINTED = True
+        return None
+    return trade_calendar.to_yyyymmdd(session)
+
 
 STORE = Path("/home/ubuntu/fmdata/store/market/cboe_iv_surface")
 BASE_URL = "https://cdn-api.cboe.com/api/global/delayed_quotes/options/{}.json"
@@ -49,6 +89,20 @@ HEADERS = {
     "Referer": "https://www.cboe.com/",  # 🔴无此头一律 403 (cdn-api Cloudflare, 2026-11-21)
     "Accept": "application/json",
 }
+# ---- 替代源: Nasdaq 公开期权链 (2026-12-03 立, 台账 SZ3-081) ----
+# Cboe 的延迟报价文件对部分标的会停更 (12 月初有 16 只停在 11-20~11-30: 请求都成功, 内容不动)。
+NASDAQ_CHAIN_URL = "https://api.nasdaq.com/api/quote/{}/option-chain"
+NASDAQ_INFO_URL = "https://api.nasdaq.com/api/quote/{}/info"
+NASDAQ_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+NASDAQ_ASSET_CLASS = {"SPY": "etf", "QQQ": "etf", "IWM": "etf", "SOXQ": "etf", "SMH": "etf", "XLK": "etf"}
+                                # ETF 按 etf, 其余按 stocks; 指数类 (RUT) Nasdaq 没有这条链, 仍只靠 Cboe
+NASDAQ_SOURCE = "nasdaq_option_chain"
+NASDAQ_IV_TYPE = "nasdaq_mid_iv_bandmean"
+NASDAQ_CHAIN_DAYS = 400          # 链取到 400 天后的到期日 (曲面最长用到 365 天)
 DEFAULT_TICKERS = [
     # 6 ETF
     "SPY", "QQQ", "IWM", "SOXQ", "SMH", "XLK",
@@ -73,9 +127,16 @@ FIELDS = [
 ]
 
 
+INDEX_TICKERS = {"RUT"}  # 指数类: '_' 前缀才是正名 (2026-11-24)
+
+
 def fetch_chain(ticker: str, timeout: int = 60, retries: int = 2) -> dict:
-    """抓单标的延迟链 JSON; 指数类 (RUT) 自动试 '_' 前缀。"""
-    for sym in (ticker, f"_{ticker}" if not ticker.startswith("_") else ticker[1:]):
+    """抓单标的延迟链 JSON; 指数类 (RUT) 优先试 '_' 前缀, 失败再退回裸名。"""
+    variants = (ticker, f"_{ticker}" if not ticker.startswith("_") else ticker[1:])
+    if ticker in INDEX_TICKERS:
+        # 2026-11-24: 裸名 RUT 在 cdn-api 恒 403 (11-13~11-24 每批白费 2 次请求 + 6s), '_RUT' 才是正名
+        variants = variants[::-1]
+    for sym in variants:
         last_err = None
         for attempt in range(retries):
             try:
@@ -93,6 +154,144 @@ def fetch_chain(ticker: str, timeout: int = 60, retries: int = 2) -> dict:
     raise RuntimeError(f"all variants failed for {ticker}: {last_err}")
 
 
+def _nasdaq_get(url: str, params: dict, timeout: int = 40, retries: int = 2) -> dict:
+    """Nasdaq 接口: 带浏览器请求头取 JSON, 只返回 data。data 为空 (不认识的代码、下线) 按失败处理。"""
+    last_err = None
+    for attempt in range(retries):
+        try:
+            req = urllib.request.Request(url + "?" + urllib.parse.urlencode(params), headers=NASDAQ_HEADERS)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            if not isinstance(payload.get("data"), dict):
+                raise RuntimeError(f"data 为空: {str(payload.get('status') or payload)[:120]}")
+            return payload["data"]
+        except Exception as exc:  # noqa: BLE001 - 网络错误逐次隔离
+            last_err = f"{type(exc).__name__}: {exc}"
+            time.sleep(2 * (attempt + 1))
+    raise RuntimeError(f"Nasdaq {url.rsplit('/', 2)[-2]} 失败: {last_err}")
+
+
+def _num(value):
+    """'"12.5"' / '"--"' / None → 12.5 / None / None。"""
+    try:
+        return float(str(value).replace(",", "").replace("$", ""))
+    except (TypeError, ValueError):
+        return None
+
+
+def nasdaq_underlying(ticker: str) -> tuple[str, float]:
+    """最近一个美股交易日的日期 (YYYYMMDD) 和收盘价。info 接口给的是常规时段最后一笔, 隔夜盘不影响。"""
+    primary = _nasdaq_get(NASDAQ_INFO_URL.format(ticker),
+                          {"assetclass": NASDAQ_ASSET_CLASS.get(ticker, "stocks")})["primaryData"]
+    session = dt.datetime.strptime(primary["lastTradeTimestamp"], "%b %d, %Y").date().strftime("%Y%m%d")
+    close = _num(primary.get("lastSalePrice"))
+    if close is None or close <= 0:
+        raise RuntimeError(f"{ticker} info 没有最新价: {primary.get('lastSalePrice')!r}")
+    return session, close
+
+
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def _black76(cp: str, forward: float, strike: float, years: float, vol: float) -> float:
+    """利率取 0 的 Black-76 (不贴现)。"""
+    d1 = (math.log(forward / strike) + 0.5 * vol * vol * years) / (vol * math.sqrt(years))
+    d2 = d1 - vol * math.sqrt(years)
+    if cp == "C":
+        return forward * _norm_cdf(d1) - strike * _norm_cdf(d2)
+    return strike * _norm_cdf(-d2) - forward * _norm_cdf(-d1)
+
+
+def _implied_vol(cp: str, price, forward: float, strike: float, years: float):
+    """中间价反解 IV (二分)。中间价不比内在价值高 (贴现后) 就不算, 返回 None。"""
+    intrinsic = max(0.0, forward - strike if cp == "C" else strike - forward)
+    if price is None or price <= intrinsic * 1.0005:
+        return None
+    lo, hi = 0.01, 5.0
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if _black76(cp, forward, strike, years, mid) > price:
+            hi = mid
+        else:
+            lo = mid
+    return 0.5 * (lo + hi)
+
+
+def _parity_forward(strikes: dict):
+    """不贴现的看跌看涨平价给的远期: 认购中间价 − 认沽中间价 由正变负的两档行权价之间线性插值。
+    贴现、带利率的写法反而和 Cboe 的 IV 对不上 (利率 4% 时半年期的曲面低 1~2 个波动率点)。
+    两边都要有买价 (>0) 和卖价; 能用的不到两档、或差值不变号 → 取差值绝对值最小的那档。"""
+    pts = []
+    for k, sides in strikes.items():
+        c_bid, c_ask = sides["C"][0], sides["C"][1]
+        p_bid, p_ask = sides["P"][0], sides["P"][1]
+        if None in (c_bid, c_ask, p_bid, p_ask) or c_bid <= 0 or p_bid <= 0:
+            continue
+        pts.append((k, 0.5 * (c_bid + c_ask) - 0.5 * (p_bid + p_ask)))
+    if len(pts) < 2:
+        return None
+    pts.sort()
+    for (k0, d0), (k1, d1) in zip(pts, pts[1:]):
+        if d0 >= 0 >= d1 and d0 != d1:
+            return k0 + (k1 - k0) * d0 / (d0 - d1)
+    return min(pts, key=lambda p: abs(p[1]))[0]
+
+
+def nasdaq_chain(ticker: str) -> dict:
+    """Nasdaq 期权链 → 和 Cboe 同形的链 (options 里每个合约有 iv / delta / open_interest / volume)。
+    每个到期日: 远期取平价; 每档行权价的 IV 只用虚值那一边的中间价算, 实值那一边沿用同一个 IV。"""
+    session, close = nasdaq_underlying(ticker)
+    snap = dt.datetime.strptime(session, "%Y%m%d").date()
+    chain = _nasdaq_get(NASDAQ_CHAIN_URL.format(ticker), {
+        "assetclass": NASDAQ_ASSET_CLASS.get(ticker, "stocks"), "fromdate": snap.isoformat(),
+        "todate": (snap + dt.timedelta(days=NASDAQ_CHAIN_DAYS)).isoformat(),
+        "excode": "oprac", "callput": "callput", "money": "all", "type": "all", "limit": "20000"})
+    by_expiry, group = {}, None
+    for r in (chain.get("table") or {}).get("rows") or []:
+        if r.get("expirygroup"):            # 每个到期日先来一行表头
+            group = dt.datetime.strptime(r["expirygroup"], "%B %d, %Y").date()
+            continue
+        strike = _num(r.get("strike"))
+        if group is None or strike is None:
+            continue
+        by_expiry.setdefault(group, {})[strike] = {
+            "C": (_num(r.get("c_Bid")), _num(r.get("c_Ask")), int(_num(r.get("c_Openinterest")) or 0),
+                  int(_num(r.get("c_Volume")) or 0)),
+            "P": (_num(r.get("p_Bid")), _num(r.get("p_Ask")), int(_num(r.get("p_Openinterest")) or 0),
+                  int(_num(r.get("p_Volume")) or 0)),
+        }
+    options = []
+    for expiry, strikes in sorted(by_expiry.items()):
+        days = (expiry - snap).days
+        if days <= 0:
+            continue
+        forward = _parity_forward(strikes)
+        if forward is None:
+            continue
+        years = days / 365.0
+        vols = {}
+        for k, sides in strikes.items():
+            cp = "C" if k >= forward else "P"       # 虚值的那一边
+            bid, ask = sides[cp][0], sides[cp][1]
+            if bid and ask is not None:
+                vol = _implied_vol(cp, 0.5 * (bid + ask), forward, k, years)
+                if vol is not None:
+                    vols[k] = vol
+        for k, vol in sorted(vols.items()):
+            d1 = (math.log(forward / k) + 0.5 * vol * vol * years) / (vol * math.sqrt(years))
+            for cp, delta in (("C", _norm_cdf(d1)), ("P", _norm_cdf(d1) - 1.0)):
+                bid, ask, open_interest, volume = strikes[k][cp]
+                options.append({"option": f"{ticker:<6}{expiry:%y%m%d}{cp}{int(round(k * 1000)):08d}",
+                                "iv": round(vol, 6), "delta": round(delta, 4),
+                                "bid": bid, "ask": ask, "open_interest": open_interest, "volume": volume})
+    if not options:
+        raise RuntimeError(f"{ticker} Nasdaq 期权链算不出任何合约 (到期日 {len(by_expiry)} 个)")
+    return {"timestamp": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+            "data": {"close": close, "iv30": None, "options": options},
+            "_origin": {"source": NASDAQ_SOURCE, "iv_type": NASDAQ_IV_TYPE, "session_date": session}}
+
+
 def parse_option_symbol(sym: str):
     """AAPL270219P00035000 → (root, date(2027,2,19), 'P', 350.0)。自右向左: 8位行权/1000 + C/P + YYMMDD。"""
     strike = int(sym[-8:]) / 1000.0
@@ -105,15 +304,48 @@ def parse_option_symbol(sym: str):
 def us_trade_date(observed_at: str) -> str:
     """observed_at (UTC) → 归属的美股交易日 YYYYMMDD: UTC<12 点归前一天
     (美股收盘后晚间抓档 22:xx UTC 保留当日; 深夜/次日凌晨 01:xx UTC 归前一交易日)。
-    固定周六 06:07 CST cron 恒为收盘后, 手动补抓也基本覆盖; observed_at 原样保留为权威。"""
+    cron 周二~周六 06:07 CST (美股周一~五收盘后约 1 小时) 恒为收盘后, 手动补抓也基本覆盖; observed_at 原样保留为权威。"""
     d = dt.datetime.strptime(observed_at[:10], "%Y-%m-%d")
     if dt.time.fromisoformat(observed_at[11:19]) < dt.time(12, 0):
         d -= dt.timedelta(days=1)
     return d.strftime("%Y%m%d")
 
 
+def expected_us_trade_date(now_utc: dt.datetime | None = None) -> str:
+    """本次运行期望的归属日: 先问交易日历 (最近一个已收盘的美股交易日, 休市日不再
+    被自然日规则当成「该有的交易日」); 日历不可用时退回原自然日规则 — 对一个时戳
+    等于当前 UTC 时间的 payload 调 us_trade_date。
+    用于 stale 检测: CBOE 侧 payload 冻结在旧日期时, 归属日会落后于此 (2026-11-23~25
+    17 只标的假绿教训: 请求全成功但 payload 停更, tickers_ok=37/37 无任何提示)。"""
+    cal = calendar_expected_us_trade_date(now_utc)
+    if cal is not None:
+        return cal
+    ts = (now_utc or dt.datetime.now(dt.timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return us_trade_date(ts)
+
+
+def print_run_header() -> tuple[str, str]:
+    """打印运行头 (run_start + expected 归属日)。此前日志无任何时间戳, 排障只能靠推断。"""
+    run_start = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    expected = expected_us_trade_date()
+    print(f"=== run_start={run_start} expected_us_trade_date={expected} ===")
+    return run_start, expected
+
+
+def check_stale(ticker: str, observed_at: str, snapshot_date: str, expected_date: str) -> bool:
+    """payload 归属日落后于期望归属日 → stale (只提示, 不改退出码; 退出码仍只由
+    「聚合行数为 0」决定, 部分 stale 的告警由每日数据巡检负责, 此处不重复)。"""
+    if snapshot_date < expected_date:
+        print(f"[stale] {ticker}: observed_at={observed_at} 归属 {snapshot_date}（落后于 {expected_date}）")
+        return True
+    return False
+
+
 def aggregate(payload: dict, ticker: str, observed_at: str, snapshot_date: str) -> list[dict]:
     data = payload.get("data", {})
+    # 行的 source / iv_type: Cboe 的链用默认值, 替代源的链自带 _origin
+    origin = payload.get("_origin") or {"iv_type": "cboe_delayed_iv_bandmean",
+                                        "source": "cboe_global_delayed_quotes"}
     close = data.get("close")
     # payload 顶层 iv30 为百分数点 (如 25.386 = 25.386%), 统一为 annualized_decimal
     iv30_raw = data.get("iv30")
@@ -149,7 +381,7 @@ def aggregate(payload: dict, ticker: str, observed_at: str, snapshot_date: str) 
                 continue
             for target in DELTA_TARGETS:
                 band = [c for c in pool if abs(c[4] - target) <= DELTA_BAND]
-                iv_type = "cboe_delayed_iv_bandmean"
+                iv_type = origin["iv_type"]
                 if band:
                     use = band
                 else:  # 带内空 → 最近 |delta| 单合约退化
@@ -178,7 +410,7 @@ def aggregate(payload: dict, ticker: str, observed_at: str, snapshot_date: str) 
                     "volume_sum": sum(c[6] for c in use),
                     "iv_type": iv_type,
                     "unit": "annualized_decimal",
-                    "source": "cboe_global_delayed_quotes",
+                    "source": origin["source"],
                 })
     return rows
 
@@ -202,6 +434,70 @@ def append_cumulative(rows: list[dict], path: Path) -> None:
     tmp.rename(path)
 
 
+def existing_day_rows(path: Path) -> int:
+    """日档现有数据行数 (不含表头); 文件不存在算 0。"""
+    if not path.exists():
+        return 0
+    with open(path, newline="", encoding="utf-8") as fh:
+        return max(sum(1 for _ in csv.reader(fh)) - 1, 0)
+
+
+def day_summary_tickers(path: Path) -> set:
+    """日档里出现过的标的集合；文件不存在算空集。读不了/解析坏也按空集处理
+    (宁可多抓一次上游，也不因闸门异常漏抓)。"""
+    if not path.exists():
+        return set()
+    try:
+        with open(path, newline="", encoding="utf-8") as fh:
+            return {r["ticker"] for r in csv.DictReader(fh) if r.get("ticker")}
+    except (OSError, csv.Error):
+        return set()
+
+
+def write_day_summary(day_rows: list[dict], out: Path) -> int:
+    """写日档 summary_<日>.csv, 现有数据行更多则不覆盖; 返回写完后日档里的数据行数。
+    历史教训: 无条件覆盖曾被后续运行用 stale 标的的少量行冲掉完整日档
+    (summary_20261123.csv 1026→426 行, 20261117/18 也被冲成 18 行)。"""
+    n_existing = existing_day_rows(out)
+    if n_existing > len(day_rows):
+        print(f"[keep] {out.name} 现有 {n_existing} 行 > 本次 {len(day_rows)} 行，不覆盖")
+        return n_existing
+    with open(out, "w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=FIELDS)
+        writer.writeheader()
+        writer.writerows(day_rows)
+    return len(day_rows)
+
+
+def write_raw_if_absent(payload: dict, raw_path: Path) -> bool:
+    """写 raw 原始档: 已存在不覆盖 (PIT 原正本优先; 后来的 payload 多为 stale 冻结档)。
+    返回是否写入。本次聚合用的是内存中的 payload, 与 raw 文件无关, 不覆盖不影响聚合。"""
+    if raw_path.exists():
+        print(f"[keep-raw] {raw_path.name}")
+        return False
+    with gzip.open(raw_path, "wt", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False)
+    return True
+
+
+def use_fallback(ticker: str, cboe_payload: dict, expected_date: str) -> dict:
+    """Cboe 的链归属日落后 → 取 Nasdaq 期权链, 只在它的归属日正好是期望的交易日时才换;
+    取不到、归属日不是这一天 (也停更, 或已经跨到隔夜盘的第二天) 都留 Cboe 的。"""
+    cboe_date = us_trade_date(cboe_payload.get("timestamp", ""))
+    try:
+        alt = nasdaq_chain(ticker)
+    except Exception as exc:  # noqa: BLE001 - 替代源出任何问题都不影响主流程
+        print(f"  [fallback] {ticker}: Nasdaq 没取到, 留 Cboe 的 ({exc})", file=sys.stderr)
+        return cboe_payload
+    alt_date = alt["_origin"]["session_date"]
+    if alt_date != expected_date:
+        print(f"  [fallback] {ticker}: Nasdaq 归属 {alt_date}, 期望 {expected_date} (Cboe 停在 {cboe_date}), 不换",
+              file=sys.stderr)
+        return cboe_payload
+    print(f"  [fallback] {ticker}: Cboe 停在 {cboe_date}, 改用 Nasdaq 期权链 ({alt_date})", flush=True)
+    return alt
+
+
 def main() -> int:
     params = {}
     if os.environ.get("FMDATA_PARAMS"):
@@ -213,10 +509,24 @@ def main() -> int:
     if params.get("tickers"):
         print(f"FMDATA_PARAMS tickers override: {len(tickers)} names")
 
+    run_start, expected_date = print_run_header()
+    cal_date = calendar_expected_us_trade_date()
+    # 日历闸门: 只在没点名 tickers 时生效 (点名要标的的调用方是要数据的, 必须真抓)
+    if cal_date is not None and not params.get("tickers"):
+        covered = day_summary_tickers(STORE / f"summary_{cal_date}.csv")
+        prev = trade_calendar.prev_trading_day("US", cal_date)   # 可能是 None
+        prev_covered = day_summary_tickers(STORE / f"summary_{trade_calendar.to_yyyymmdd(prev)}.csv") if prev else set()
+        if covered and covered >= prev_covered:
+            print(f"[calendar] 美股最近一个已收盘交易日 {cal_date} 的日汇总已存在"
+                  f"（{len(covered)} 只，不少于上一交易日的 {len(prev_covered)} 只），"
+                  f"本轮不调上游（休市日或重复运行）")
+            return 0
     raw_dir = STORE / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
     all_rows: list[dict] = []
     failed: list[str] = []
+    fresh = stale = 0
+    fell_back: list[str] = []       # 用了替代源的标的
     for i, ticker in enumerate(tickers, 1):
         try:
             payload = fetch_chain(ticker)
@@ -226,15 +536,25 @@ def main() -> int:
             continue
         observed_at = payload.get("timestamp", "")
         snapshot_date = us_trade_date(observed_at)
+        if snapshot_date < expected_date:      # Cboe 停更 → 试替代源
+            payload = use_fallback(ticker, payload, expected_date)
+            observed_at = payload["timestamp"]
+            snapshot_date = payload.get("_origin", {}).get("session_date") or us_trade_date(observed_at)
+            if "_origin" in payload:
+                fell_back.append(ticker)
+        if check_stale(ticker, observed_at, snapshot_date, expected_date):
+            stale += 1
+        else:
+            fresh += 1
         raw_path = raw_dir / f"{ticker}_{snapshot_date}.json.gz"
-        with gzip.open(raw_path, "wt", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False)
+        write_raw_if_absent(payload, raw_path)
         rows = aggregate(payload, ticker, observed_at, snapshot_date)
         all_rows.extend(rows)
         n_exp = len({r["expiry"] for r in rows})
         print(f"[{i}/{len(tickers)}] {ticker}: close={payload['data'].get('close')} "
               f"iv30={payload['data'].get('iv30')} expiries_used={n_exp} rows={len(rows)} "
-              f"raw={raw_path.name} ({raw_path.stat().st_size // 1024}KB)")
+              f"raw={raw_path.name} ({raw_path.stat().st_size // 1024}KB) "
+              f"src={payload.get('_origin', {}).get('source', 'cboe')}")
         time.sleep(1.5)  # 2026-11-21: cdn-api 走 Cloudflare, 放缓节奏 (11-19/11-20 渐进式限流的教训)
 
     if not all_rows:
@@ -244,14 +564,11 @@ def main() -> int:
     for od in sorted(observed_dates):
         day_rows = [r for r in all_rows if r["snapshot_date"] == od]
         out = STORE / f"summary_{od}.csv"
-        with open(out, "w", newline="", encoding="utf-8") as fh:
-            writer = csv.DictWriter(fh, fieldnames=FIELDS)
-            writer.writeheader()
-            writer.writerows(day_rows)
-        print(f"summary: {out} rows={len(day_rows)}")
+        print(f"summary: {out} rows={write_day_summary(day_rows, out)}")
     append_cumulative(all_rows, STORE / "iv_surface_summary.csv")
     print(f"cumulative: {STORE / 'iv_surface_summary.csv'} "
-          f"(+{len(all_rows)} this run) tickers_ok={len(tickers) - len(failed)}/{len(tickers)}")
+          f"(+{len(all_rows)} this run) tickers_ok={len(tickers) - len(failed)}/{len(tickers)} "
+          f"fresh={fresh} stale={stale} fallback={len(fell_back)}")
     if failed:
         print(f"failed tickers: {', '.join(failed)}", file=sys.stderr)
         if len(failed) / len(tickers) > 0.2:

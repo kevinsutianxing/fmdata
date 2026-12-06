@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<PCFFile xmlns="http://ts.szse.cn/Fund">
+<Version>1.0</Version>
+<SecurityID>159915</SecurityID>
+<SecurityIDSource>102</SecurityIDSource>
+<Symbol>创业板ETF易方达</Symbol>
+<FundManagementCompany>易方达基金管理有限公司</FundManagementCompany>
+<UnderlyingSecurityID>399006</UnderlyingSecurityID>
+<UnderlyingSecurityIDSource>102</UnderlyingSecurityIDSource>
+<CreationRedemptionUnit>1000000.00</CreationRedemptionUnit>
+<EstimateCashComponent>-2284.39</EstimateCashComponent>
+<MaxCashRatio>0.50000</MaxCashRatio>
+<Publish>Y</Publish>
+<Creation>Y</Creation>
+<Redemption>Y</Redemption>
+<RecordNum>100</RecordNum>
+<TotalRecordNum>100</TotalRecordNum>
+<TradingDay>20261127</TradingDay>
+<PreTradingDay>20261126</PreTradingDay>
+<CashComponent>-2284.39</CashComponent>
+<NAVperCU>2204836.61</NAVperCU>
+<NAV>2.2048</NAV>
+  <Components>
+<Component>
+      <UnderlyingSecurityID>300001</UnderlyingSecurityID>
+      <UnderlyingSecurityIDSource>102</UnderlyingSecurityIDSource>
+      <UnderlyingSymbol>特锐德</UnderlyingSymbol>
+      <ComponentShare>400.00</ComponentShare>
+      <SubstituteFlag>1</SubstituteFlag>
+      <PremiumRatio>0.73000</PremiumRatio>
+      <CreationCashSubstitute>0.0000</CreationCashSubstitute>
+      <RedemptionCashSubstitute>0.0000</RedemptionCashSubstitute>
+    </Component>
+<Component>
+      <UnderlyingSecurityID>300002</UnderlyingSecurityID>
+      <UnderlyingSecurityIDSource>102</UnderlyingSecurityIDSource>
+      <UnderlyingSymbol>神州泰岳</UnderlyingSymbol>
+      <ComponentShare>1100.00</ComponentShare>
+      <SubstituteFlag>1</SubstituteFlag>
+      <PremiumRatio>0.73000</PremiumRatio>
+      <CreationCashSubstitute>0.0000</CreationCashSubstitute>
+      <RedemptionCashSubstitute>0.0000</RedemptionCashSubstitute>
+    </Component>
+  </Components>
+</PCFFile>

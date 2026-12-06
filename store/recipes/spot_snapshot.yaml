@@ -1,10 +1,11 @@
 name: spot_snapshot
 category: market
-description: "盘中实时行情快照(latest only): 全市场 spot 经 QG 代理每 ~2min 刷新, 消费者读缓存秒回。RISK-1 解决方案。盘外/抓取失败时保留上次好快照(stale 兜底)。"
+description: "全市场盘中快照（A 股实时行情，只留最新一份）：约 5500 只股票的最新价、涨跌幅、成交量（手）、成交额。2026-11-28 起用腾讯自选股 westock 的 data_quote 取；cron 交易日 09:25–15:05 每 5 分钟刷一次，由 store/scripts/fetch_spot_snapshot_westock.py 原子覆盖写，非交易时段不更新。capture_ts 是抓取时刻（北京时间），quote_time 是行情源给的时间。夜班不刷它。🔴实时快照语义，禁回测 / PIT"
 file: market/spot_snapshot.csv
 source: agent
+_auto_fetch: false
 update_freq: realtime
 fetch:
   func: agent
-  command: "python3 /home/ubuntu/fmdata/scripts/refresh_spot_snapshot.py"
-  timeout: 90
+  command: python3 /home/ubuntu/fmdata/store/scripts/fetch_spot_snapshot_westock.py
+  timeout: 120

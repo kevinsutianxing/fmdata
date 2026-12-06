@@ -22,6 +22,14 @@ sys.path.insert(0, "/data/fmdata")
 sys.path.insert(0, "/data/fmdata/scripts")
 from fmdata.recipe_fetcher import _SwMcpClient, SW_MCP_URL, SW_MCP_CODE  # noqa: E402
 
+sys.path.insert(0, "/home/ubuntu/fmdata/store/scripts")  # 统一交易日历模块（只用标准库）
+try:
+    import trade_calendar
+except ImportError:
+    trade_calendar = None  # 日历模块缺失时退回原逻辑（回滚日历后脚本仍可用）
+
+_CAL_NOTICE_PRINTED = False  # 日历不可用的提示每进程最多打一次
+
 CST = timezone(timedelta(hours=8))
 STORE = Path("/data/fmdata/store/data/sw")
 LIMIT = 100  # 服务端单次上限内; 票池总量历史 ~40-120 只
@@ -56,7 +64,30 @@ ROW_COLS = ["rank", "ts_code", "name", "industry", "close", "ma_alignment", "ret
             "buy_point", "divergence", "wave_position", "school_chan", "school_pattern"]
 
 
+def calendar_last_closed_session(now=None):
+    """SZ3-039: 最近一个已收盘的 A 股交易日（'YYYY-MM-DD'，与表内 data_date 同格式）。
+    日历模块缺失 / 不可用 / 出任何问题 → None（提示一次），调用方按「不跳过」处理。"""
+    global _CAL_NOTICE_PRINTED
+    session = None
+    if trade_calendar is not None and trade_calendar.available():
+        try:
+            session = trade_calendar.last_closed_session("A_SHARE", now or datetime.now(CST))
+        except Exception:
+            session = None
+    if session is None:
+        if not _CAL_NOTICE_PRINTED:
+            log("[calendar] 统一交易日历不可用，按原逻辑执行")
+            _CAL_NOTICE_PRINTED = True
+        return None
+    return session
+
+
 def main():
+    # SZ3-039: 截面跟着 A 股交易日走（收盘后预计算）。最近一个已收盘的交易日已在本地 → 不调上游；--force 跳过此判断
+    last = None if "--force" in sys.argv else calendar_last_closed_session()
+    if last and last in existing_dates("sw_tech_screen.csv"):
+        log(f"[calendar] {last} 已是最近一个已收盘的 A 股交易日且本地已有截面, 不调上游")
+        return
     cli = _SwMcpClient(SW_MCP_URL, SW_MCP_CODE)
     r = cli.call("screen_technical", {"bullish_consensus": True, "limit": LIMIT}, timeout=120)
     data_date = str(r.get("data_date", ""))

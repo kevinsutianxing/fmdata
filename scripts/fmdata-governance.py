@@ -908,16 +908,18 @@ def audit_factor_library(send_alert=True):
                 log(f"  ❌ {fid} @{ym_probe}: {str(e)[:80]}", "WARN")
                 issues.append(f"{fid} 查询失败: {str(e)[:80]}")
 
-        # ③ PIT 围栏负向测试：cjpy/htsc 不带 allow_nonpit 必须拒绝
-        fence_fid = picks.get("cjpy") or picks.get("htsc")
-        if fence_fid:
-            try:
-                fs.cross_section_any(fence_fid, ym_probe)
-                issues.append(f"PIT围栏失效: {fence_fid} 未带 allow_nonpit 竟放行")
-            except PermissionError:
-                log(f"  ✅ PIT围栏: {fence_fid} 默认拒绝(预期)")
-            except Exception:
-                pass  # 其他异常（如该月无数据）不判定围栏本身
+        # ③ cjpy/htsc 默认直读校验（2026-11-26 围栏已按确认放开）
+        for _open_src in ("cjpy", "htsc"):
+            fence_fid = picks.get(_open_src)
+            if fence_fid:
+                try:
+                    _odf = fs.cross_section_any(fence_fid, ym_probe)
+                    if _odf is not None and len(_odf) > 0:
+                        log(f"  ✅ {_open_src} 放开直读: {fence_fid} @{ym_probe} ({len(_odf)} 行)")
+                    else:
+                        issues.append(f"{_open_src} 放开直读空结果: {fence_fid}")
+                except Exception as e:
+                    issues.append(f"{_open_src} 放开直读异常: {fence_fid}: {str(e)[:80]}")
     except Exception as e:
         issues.append(f"FactorStore 不可用: {str(e)[:80]}")
 
