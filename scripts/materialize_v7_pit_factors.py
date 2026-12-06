@@ -253,6 +253,21 @@ def scan_completed_biweekly_dates(end_ym_limit: str | None = None, start_ym_limi
     return completed, mids_all
 
 
+def cross_section_universe(td: str) -> list[str]:
+    """截面股票池 = 当月 eq_quote_daily 分区里出现过的全部股票（含北交所，含当月内上市 / 退市的）。
+    研究线物化的 213 期用的就是这个口径（2026-12-06 逐期对账：可比的 212 期里 211 期完全相等，另一期差 1 只）。
+    原先这里放的是沪深 300 + 中证 500 + 中证 1000 的在役成员（恒为 1,800 只），cron 第一次真追加新的一期
+    （2026-12-02 追加 11-30）就只写出 1,800 行、缺 3,782 只（SZ3-099）。分区读不到就报错，不退回 1,800。"""
+    ym = f"{td[:4]}-{td[4:6]}"
+    codes: set[str] = set()
+    for p in sorted((GF_ROOT / "eq_quote_daily").glob(f"period={ym}/part-*.parquet")):
+        codes.update(pq.read_table(p, columns=["ticker_id"]).column(0).to_pylist())
+    codes.discard(None)
+    if not codes:
+        raise RuntimeError(f"{td}: eq_quote_daily period={ym} 里一个股票都没有，截面股票池无从确定")
+    return sorted(codes)
+
+
 def load_pit_universes(target_tds: list[str]) -> tuple[dict[str, list[str]], dict[str, set[str]], set[str]]:
     """Build exact active CSI1800 union & CSI300 constituent sets from idx_member_event."""
     df = pq.read_table(
@@ -269,11 +284,10 @@ def load_pit_universes(target_tds: list[str]) -> tuple[dict[str, list[str]], dic
     for td in target_tds:
         d = datetime.strptime(td, "%Y%m%d").date()
         act = df[(df["af"] <= d) & (df["at"].isna() | (df["at"] > d))]
-        c1800 = sorted(act["ticker_id"].unique().tolist())
         c300 = set(act.loc[act["bench_id"] == "000300.SH", "ticker_id"].tolist())
-        univ_1800[td] = c1800
+        univ_1800[td] = cross_section_universe(td)
         csi300_set[td] = c300
-        all_codes.update(c1800)
+        all_codes.update(univ_1800[td])
     del df
     release_mem()
     return univ_1800, csi300_set, all_codes
@@ -1071,7 +1085,7 @@ def main() -> None:
 
     todo_tds = [x["td"] for x in todo_items]
     univ_1800, csi300_set, todo_codes = load_pit_universes(todo_tds)
-    log(f"Loaded active CSI1800 universes for {len(todo_tds)} todo date(s), union={len(todo_codes)} stocks")
+    log(f"Loaded cross-section universes (all A, monthly quote partition) for {len(todo_tds)} todo date(s), union={len(todo_codes)} stocks")
 
     rebal_panel = compute_csi300_rebal_tilt(todo_items, univ_1800, csi300_set, mids_all)
     raw_close_by_td, gap_d = stream_quote_and_gap(todo_items, univ_1800, todo_codes)
