@@ -13,6 +13,12 @@ using 100% live gfclaw market/fundamental/membership data with zero static CSV d
   - pit.aog_pead_event         : Earnings announcement overnight excess open gap (event window)
   - pit.sue_ded_np             : Causal single-quarter split deducted net profit SUE (Stage 1 eliminated control)
 
+Cross-sectional standardisation scope (2026-12-06, SZ3-104): the two z-scored factors, pit.sue_ded_np and
+pit.shareholder_yield_gov, are standardised the way the research line defined them - CSI1800 members within the
+CSI1800 cross-section, every other stock on the full all-A cross-section. Widening the cross-section from the
+1,800 index members to all A (SZ3-099) silently turned both into "all-A z-scores", which is not the factor the
+V7..V12 research validated (CSI300 monthly IC 0.0235 -> 0.0142).
+
 Strictly excludes repurchase_raw_flag (snapshot table with look-ahead risk).
 Supports --full (rebuild all completed dates from 2021-01) and default incremental mode
 (computes only newly completed M15/ME dates with keep="first" immutable history freeze).
@@ -189,6 +195,27 @@ def zscore_vec(x: np.ndarray) -> np.ndarray:
     return np.clip(out, -3.5, 3.5)
 
 
+def csi1800_mask(codes: list[str], members: set[str]) -> np.ndarray:
+    """哪些股票是（当天的）中证 1800 成分股。"""
+    return np.fromiter((c in members for c in codes), dtype=bool, count=len(codes))
+
+
+def zscore_scoped(x: np.ndarray, in_scope: np.ndarray) -> np.ndarray:
+    """带截面标准化的因子按研究线的口径做：指数成分股（中证 1800）自己成一个截面，截面里其余股票用全截面的标准化值。
+
+    研究线（V7 第一阶段审计、V7～V12 各版回测）用的股票池是中证 1800 成分股；因子库 2026-11-30 以前的历史值也是
+    成分股在成分股里标准化、其余股票在全 A 里标准化（2026-12-06 抽 6 个锚点逐格对过，再拿 140 个锚点和研究线信号
+    逐期对过，排序完全一致）。2026-12-06 上午截面股票池从 1,800 只成分股扩成全 A 以后，sue_ded_np、
+    shareholder_yield_gov 这两条带截面标准化的因子被连带改成了「全 A 里标准化」，和研究线验证过的不是同一个因子
+    （中证 300 里月度 IC 0.0235 掉到 0.0142；台账 SZ3-104）。x 是全截面上的原值，in_scope 标出哪些是成分股。"""
+    arr = np.asarray(x, dtype=float)
+    m = np.asarray(in_scope, dtype=bool)
+    out = zscore_vec(arr)
+    if m.any() and not m.all():
+        out[m] = zscore_vec(arr[m])
+    return out
+
+
 def scan_completed_biweekly_dates(end_ym_limit: str | None = None, start_ym_limit: str = "2021-01") -> tuple[list[dict], dict[str, str]]:
     """Scan eq_quote_daily partitions for all A-share trading days and completed M15/ME anchors."""
     td_set: set[str] = set()
@@ -268,8 +295,11 @@ def cross_section_universe(td: str) -> list[str]:
     return sorted(codes)
 
 
-def load_pit_universes(target_tds: list[str]) -> tuple[dict[str, list[str]], dict[str, set[str]], set[str]]:
-    """Build exact active CSI1800 union & CSI300 constituent sets from idx_member_event."""
+def load_pit_universes(
+    target_tds: list[str],
+) -> tuple[dict[str, list[str]], dict[str, set[str]], set[str], dict[str, set[str]]]:
+    """截面股票池（每天：当月行情分区里出现过的全部股票）、当天的沪深 300 成分、股票并集、当天的中证 1800 成分，
+    后两样读 idx_member_event 的在役区间。中证 1800 成分只用来给带截面标准化的两条因子定截面（zscore_scoped）。"""
     df = pq.read_table(
         GF_ROOT / "idx_member_event/snapshot/part-current.parquet",
         columns=["bench_id", "ticker_id", "active_from", "active_to"],
@@ -280,17 +310,19 @@ def load_pit_universes(target_tds: list[str]) -> tuple[dict[str, list[str]], dic
 
     univ_1800: dict[str, list[str]] = {}
     csi300_set: dict[str, set[str]] = {}
+    csi1800_set: dict[str, set[str]] = {}
     all_codes: set[str] = set()
     for td in target_tds:
         d = datetime.strptime(td, "%Y%m%d").date()
         act = df[(df["af"] <= d) & (df["at"].isna() | (df["at"] > d))]
         c300 = set(act.loc[act["bench_id"] == "000300.SH", "ticker_id"].tolist())
+        csi1800_set[td] = set(act["ticker_id"].tolist())
         univ_1800[td] = cross_section_universe(td)
         csi300_set[td] = c300
         all_codes.update(univ_1800[td])
     del df
     release_mem()
-    return univ_1800, csi300_set, all_codes
+    return univ_1800, csi300_set, all_codes, csi1800_set
 
 
 def compute_csi300_rebal_tilt(
@@ -589,14 +621,26 @@ def compute_sue_and_aog_event(
     univ_1800: dict[str, list[str]],
     code_set: set[str],
     gap_d: pd.DataFrame,
+    csi1800_set: dict[str, set[str]],
 ) -> tuple[dict[str, pd.Series], dict[str, pd.Series]]:
     """Compute pure-PIT SUE (single-quarter split) and AOG event signal."""
     min_td = min(x["td"] for x in todo_items)
     max_td = max(x["td"] for x in todo_items)
     min_dt = pd.Timestamp(f"{min_td[:4]}-{min_td[4:6]}-{min_td[6:8]}")
     end_ym = f"{max_td[:4]}-{max_td[4:6]}"
-    ind_start_ym = f"{min_dt.year - 4}-01"
-    fb_start_ym = (min_dt - pd.Timedelta(days=460)).strftime("%Y-%m")
+    # 2020-12 及以后的锚点，取数窗口照研究线原稿（stage1_signal_audit.py：指标表从 2017-01 起、快报和预告从 2020-01 起，
+    # 不读 2020 年以前的分区）。原先按「最早锚点所在年往前 4 年 / 往前 460 天」取，窗口比研究线窄（或读进了 2020 年
+    # 以前的分区）时，少数报表稀疏的股票 SUE 原值会不一样，整条截面标准化后跟着偏一点。2026-12-06 实测：照研究线取，
+    # 修好的脚本算出来的 SUE 和研究线原稿今天重跑的信号逐格相等（台账 SZ3-104）。更早的锚点库里是另一段物化、
+    # cron 也不会再碰，这里不动它们的窗口。快报 / 预告的起点不能改成「锚点往前 460 天」：表里有少数带远期截止日的
+    # 预告（如 601399.SH 2020-05-30 发布、截止日 2022-12-31），研究线的窗口读得到、窄窗口读不到，2022～2023 年
+    # 二到四月的 8 个锚点上 SUE 就会跟着差一点（库里历史值和研究线一致）。
+    if min_td >= "20201201":
+        ind_start_ym = "2017-01"
+        fb_start_ym = "2020-01"     # 必须和研究线一样从 2020-01 读到底，见上
+    else:
+        ind_start_ym = f"{min_dt.year - 4}-01"
+        fb_start_ym = (min_dt - pd.Timedelta(days=460)).strftime("%Y-%m")
     ann_min_cut = (min_dt - pd.Timedelta(days=60)).strftime("%Y%m%d")
 
     log(f"Loading SUE/AOG fundamentals (ind {ind_start_ym}..{end_ym}, fb {fb_start_ym}..{end_ym})...")
@@ -699,6 +743,7 @@ def compute_sue_and_aog_event(
     for x in todo_items:
         td = x["td"]
         codes = univ_1800[td]
+        in_scope = csi1800_mask(codes, csi1800_set.get(td, set()))
         td_dt = pd.Timestamp(f"{td[:4]}-{td[4:6]}-{td[6:8]}")
         stale_cut = (td_dt - pd.Timedelta(days=420)).strftime("%Y%m%d")
 
@@ -760,8 +805,8 @@ def compute_sue_and_aog_event(
                 fb_arr[i] = sq_fb_s[c]
                 use_fb[i] = True
 
-        z_prim = zscore_vec(prim_arr)
-        z_fb = zscore_vec(fb_arr)
+        z_prim = zscore_scoped(prim_arr, in_scope)      # 成分股在成分股里标准化（研究线口径，SZ3-104）
+        z_fb = zscore_scoped(fb_arr, in_scope)
         merged = np.where(use_fb, z_fb, np.where(np.isfinite(prim_arr), z_prim, np.nan))
         sue_panel[td] = pd.Series(merged, index=codes, dtype="float64")
 
@@ -851,6 +896,7 @@ def compute_governance(
     full_mv_by_td: dict[str, pd.Series],
     raw_close_by_td: dict[str, pd.Series],
     share_shrink_by_td: dict[str, pd.Series],
+    csi1800_set: dict[str, set[str]],
 ) -> tuple[dict[str, pd.Series], dict[str, pd.Series], dict[str, pd.Series], dict[str, pd.Series]]:
     """Compute pure-PIT shareholder_yield_gov and all 3 sub-components + net_buyback_yield."""
     min_td = min(x["td"] for x in todo_items)
@@ -893,6 +939,7 @@ def compute_governance(
     for x in todo_items:
         td = x["td"]
         codes = univ_1800[td]
+        in_scope = csi1800_mask(codes, csi1800_set.get(td, set()))
         td_dt = pd.Timestamp(f"{td[:4]}-{td[4:6]}-{td[6:8]}")
 
         sub_b = bal[bal["pday"] <= td].drop_duplicates(["ticker_id", "cday"], keep="last")
@@ -925,8 +972,8 @@ def compute_governance(
         net_bb_panel[td] = pd.Series(net_bb, index=codes, dtype="float64")
 
         has_any = np.isfinite(net_bb) | dy_chg.notna().to_numpy()
-        z_nb = zscore_vec(net_bb)
-        z_dy = zscore_vec(dy_chg.to_numpy(dtype=float))
+        z_nb = zscore_scoped(net_bb, in_scope)                # 成分股在成分股里标准化（研究线口径，SZ3-104）
+        z_dy = zscore_scoped(dy_chg.to_numpy(dtype=float), in_scope)
         comp_gov = np.where(has_any, 0.65 * z_nb + 0.35 * z_dy, np.nan)
         gov_panel[td] = pd.Series(comp_gov, index=codes, dtype="float64")
 
@@ -1088,18 +1135,24 @@ def main() -> None:
         return
 
     todo_tds = [x["td"] for x in todo_items]
-    univ_1800, csi300_set, todo_codes = load_pit_universes(todo_tds)
+    univ_1800, csi300_set, todo_codes, csi1800_set = load_pit_universes(todo_tds)
     log(f"Loaded cross-section universes (all A, monthly quote partition) for {len(todo_tds)} todo date(s), union={len(todo_codes)} stocks")
+    # 成分股名单读不到或明显不对时，带截面标准化的两条因子（sue_ded_np、shareholder_yield_gov）的截面就错了；
+    # 宁可这一班失败，也不写出另一种口径的值（SZ3-104）
+    bad_members = {td: len(csi1800_set[td]) for td in todo_tds if not 1500 <= len(csi1800_set[td]) <= 1900}
+    if bad_members:
+        raise SystemExit(f"CSI1800 成分股数不对（应在 1500～1900 之间）：{bad_members}；不往下跑")
+    log(f"CSI1800 members per date: min={min(len(csi1800_set[td]) for td in todo_tds)}, max={max(len(csi1800_set[td]) for td in todo_tds)}")
 
     rebal_panel = compute_csi300_rebal_tilt(todo_items, univ_1800, csi300_set, mids_all)
     raw_close_by_td, gap_d = stream_quote_and_gap(todo_items, univ_1800, todo_codes)
-    sue_panel, aog_ev_panel = compute_sue_and_aog_event(todo_items, univ_1800, todo_codes, gap_d)
+    sue_panel, aog_ev_panel = compute_sue_and_aog_event(todo_items, univ_1800, todo_codes, gap_d, csi1800_set)
     del gap_d
     release_mem()
 
     full_mv_by_td, share_shrink_by_td = compute_share_shrink_and_mv(todo_items, univ_1800, todo_codes)
     tb_panel, dy_panel, net_bb_panel, gov_panel = compute_governance(
-        todo_items, univ_1800, todo_codes, full_mv_by_td, raw_close_by_td, share_shrink_by_td
+        todo_items, univ_1800, todo_codes, full_mv_by_td, raw_close_by_td, share_shrink_by_td, csi1800_set
     )
     del full_mv_by_td, raw_close_by_td
     release_mem()

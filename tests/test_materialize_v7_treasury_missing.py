@@ -38,7 +38,7 @@ def _run(monkeypatch, treasury_values):
     full_mv = {TD: pd.Series([2e10, 3e10], index=CODES)}                 # 万元：200 亿、300 亿
     raw_close = {TD: pd.Series([10.0, 20.0], index=CODES)}
     shrink = {TD: pd.Series([np.nan, np.nan], index=CODES)}
-    return m.compute_governance(items, univ, set(CODES), full_mv, raw_close, shrink)
+    return m.compute_governance(items, univ, set(CODES), full_mv, raw_close, shrink, {TD: set(CODES)})   # 全是成分股：不分支
 
 
 def test_no_treasury_column_in_whole_window_is_zero_not_keyerror(monkeypatch):
