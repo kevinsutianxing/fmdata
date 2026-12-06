@@ -137,7 +137,7 @@ def test_chip_prev_month_published_takes_calendar_day(shop, monkeypatch):
     df = pd.read_csv(out, dtype={"ts_code": str})
     iso = f"{PREV_DAY[:4]}-{PREV_DAY[4:6]}-{PREV_DAY[6:]}"
     assert len(df) == 60 and set(df["date"]) == {iso}                             # 筹码的日期就是取数那一天
-    assert df["CHIP"].eq(1.5).all()
+    assert df["CN_ASHARE_CHIP"].eq(1.5).all()                       # 筹码脚本不改服务端的列名
 
 
 def test_chip_older_month_keeps_walk_back(shop, monkeypatch):
