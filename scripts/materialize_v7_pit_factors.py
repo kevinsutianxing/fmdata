@@ -869,6 +869,10 @@ def compute_governance(
     )
     bal["pday"] = pd.to_datetime(bal["post_day"], errors="coerce").dt.strftime("%Y%m%d")
     bal["cday"] = pd.to_datetime(bal["cutoff_day"], errors="coerce").dt.strftime("%Y%m%d")
+    # fdm_balance_core 2020 年以前的分区没有 treasury_share_deduction_amt 这一列。窗口里的分区全都没有时（2018、2019 年的锚点）
+    # 拼出来的表就没有它，原先到这里 KeyError；现在当空值、下面照旧记 0，和对 2020 年及以后的锚点里缺列的老分区是同一条规矩（SZ3-102）
+    if "treasury_share_deduction_amt" not in bal.columns:
+        bal["treasury_share_deduction_amt"] = np.nan
     bal["ts_amt"] = pd.to_numeric(bal["treasury_share_deduction_amt"], errors="coerce").fillna(0.0)
     bal = bal.dropna(subset=["pday", "cday"]).copy()
     bal["qtag"] = bal["cday"].str[4:8]
