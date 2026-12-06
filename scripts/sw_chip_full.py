@@ -12,8 +12,11 @@ from datetime import datetime
 import pandas as pd
 
 sys.path.insert(0, "/home/ubuntu/fmdata")
+sys.path.insert(0, "/home/ubuntu/fmdata/store/scripts")
 from fmdata.config import STORE_DIR
 from fmdata.recipe_fetcher import _SwMcpClient, SW_MCP_URL, SW_MCP_CODE
+
+import trade_calendar as tcal
 
 OUT = STORE_DIR / "factors/sw_chip_monthend_v2.csv"
 UNI = STORE_DIR / "factors/sw_universe.csv"
@@ -44,6 +47,21 @@ def append(df):
     return len(df)
 
 
+def publish_guarded(m):
+    """这个月要不要按「只认统一日历的月末交易日」取：只管上一个完整月——只有它可能还没发完（台账 SZ3-065）。
+    更早的月份早已发齐，保持原来的逐日回走（2020-01 的筹码在服务端记在 01-31，不是交易日）。"""
+    return m == pd.Period.now(freq="M") - 1
+
+
+def month_end_trading_day(m):
+    """统一交易日历里这个月最后一个交易日（'YYYYMMDD'）；日历读不到或没覆盖到返回 None。"""
+    try:
+        d = tcal.last_trading_day("A_SHARE", m.end_time.date())
+    except Exception:
+        d = None
+    return tcal.to_yyyymmdd(d) if d else None
+
+
 def main():
     cli = _SwMcpClient(SW_MCP_URL, SW_MCP_CODE)
     codes = pd.read_csv(UNI)["ts_code"].tolist()
@@ -59,11 +77,13 @@ def main():
     log(f"universe={len(codes)} 已有对={len(have)}")
 
     # 1) 全部走日频表 CN_ASHARE_CHIP(2016-01 起月度采样; 月度表 CHIP_MONTHLY 已实测为空壳, 弃用)
-    #    逐日回走: 从日历月末往前逐日单日查询, 首个非空日=月末实际交易日(单日×半宇宙≈2950行<5000)
+    #    上个完整月只查统一日历的月末交易日（没数=还没发布，整月跳过）；其余月份从日历月末往前逐日单日查询,
+    #    首个非空日=月末实际交易日(单日×半宇宙≈2950行<5000)
     for m in pd.period_range("2016-01", pd.Period.now(freq="M") - 1, freq="M"):
+        cal_day = month_end_trading_day(m) if publish_guarded(m) else None
         got = None
-        for day_off in range(7):
-            d = (m.end_time - pd.Timedelta(days=day_off)).strftime("%Y%m%d")
+        days = [cal_day] if cal_day else [(m.end_time - pd.Timedelta(days=o)).strftime("%Y%m%d") for o in range(7)]
+        for d in days:
             rows = []
             fail = False
             for h in halves:
@@ -79,6 +99,8 @@ def main():
                 got = rows
                 break
         if got is None:
+            if cal_day:
+                log(f"{m}: 月末交易日 {cal_day} 没取到数（服务端还没发布，或拉取失败），跳过")
             continue
         df = pd.DataFrame(got)
         df = df.rename(columns={"TRADE_DATE": "date", "CODE": "ts_code"})

@@ -5,7 +5,7 @@
 放弃服务端z口径, 统一原始值(研究层 RankIC/池内z 都不依赖服务端z; R26 实战即值上再z)。
 筹码 7 列已有 sw_chip_monthend_v2.csv; 行业轮动走行业层测试, 不在本表。
 用法: setsid nohup python3 sw_raw_monthend_pull.py >> ~/fmdata/logs/sw_raw_monthend_pull.log 2>&1 &
-逐日回走取月末实际交易日; codes 对半; 断点续跑按 (date,ts_code)。
+月末交易日: 上个完整月按统一交易日历取(没数=服务端还没发布, 整月跳过); 更早的月份逐日回走。codes 对半; 断点续跑按 (date,ts_code)。
 """
 import sys
 import time
@@ -14,10 +14,13 @@ from datetime import datetime
 import pandas as pd
 
 sys.path.insert(0, "/home/ubuntu/fmdata")
+sys.path.insert(0, "/home/ubuntu/fmdata/store/scripts")
 from fmdata.config import STORE_DIR
 from fmdata.recipe_fetcher import _SwMcpClient, SW_MCP_URL, SW_MCP_CODE
 
 import os
+import trade_calendar as tcal
+
 OUT = STORE_DIR / os.environ.get("SW_OUT", "factors/sw_raw_monthend_v2.csv")
 UNI = STORE_DIR / "factors/sw_universe.csv"
 SLEEP = 0.15
@@ -69,6 +72,24 @@ def fetch(cli, table, d, codes):
     return None
 
 
+SIZE_TABLE = "CN_ASHARE_STYLE/CN_ASHARE_STYLE_SIZE"
+
+
+def publish_guarded(m):
+    """这个月要不要按「只认统一日历的月末交易日」取：只管上一个完整月——只有它可能还没发完（台账 SZ3-065）。
+    更早的月份早已发齐，保持原来的逐日回走（2020-01 的筹码在服务端记在 01-31，不是交易日）。"""
+    return m == pd.Period.now(freq="M") - 1
+
+
+def month_end_trading_day(m):
+    """统一交易日历里这个月最后一个交易日（'YYYYMMDD'）；日历读不到或没覆盖到返回 None。"""
+    try:
+        d = tcal.last_trading_day("A_SHARE", m.end_time.date())
+    except Exception:
+        d = None
+    return tcal.to_yyyymmdd(d) if d else None
+
+
 def main():
     cli = _SwMcpClient(SW_MCP_URL, SW_MCP_CODE)
     codes = pd.read_csv(UNI)["ts_code"].tolist()
@@ -90,20 +111,33 @@ def main():
         if sum(1 for c in codes[:50] if (date_str, c) in have) >= 30:
             log(f"{m}: 已有,跳过")
             continue
-        # 逐日回走找月末实际交易日
-        month_day = None
-        for day_off in range(10):
-            d = (m.end_time - pd.Timedelta(days=day_off)).strftime("%Y%m%d")
-            probe = fetch(cli, "CN_ASHARE_STYLE/CN_ASHARE_STYLE_SIZE", d, codes[:50])
-            if probe:
-                month_day = d
-                break
+        # 上个完整月只认统一日历的月末交易日：没数就是服务端还没发布，整月跳过，不往前找
+        # （往前找会把前一个交易日的值记成月末，台账 SZ3-065）。日历读不到、或不是上个完整月，才逐日回走。
+        cal_day = month_end_trading_day(m) if publish_guarded(m) else None
+        month_day = cal_day
+        if cal_day is not None:
+            probe = fetch(cli, SIZE_TABLE, cal_day, codes[:50])
             if probe is None:
-                break
-        if month_day is None:
-            log(f"{m}: 找不到月末交易日,跳过")
-            continue
+                log(f"{m}: 月末交易日 {cal_day} 探测失败,跳过")
+                continue
+            if not probe:
+                log(f"{m}: 月末交易日 {cal_day} 服务端还没出,跳过")
+                continue
+        else:
+            # 逐日回走找月末实际交易日
+            for day_off in range(10):
+                d = (m.end_time - pd.Timedelta(days=day_off)).strftime("%Y%m%d")
+                probe = fetch(cli, SIZE_TABLE, d, codes[:50])
+                if probe:
+                    month_day = d
+                    break
+                if probe is None:
+                    break
+            if month_day is None:
+                log(f"{m}: 找不到月末交易日,跳过")
+                continue
         cells = {}  # ts_code -> {col: val}
+        not_ready = []  # 这一天没取到数的表（只对上个完整月设防）
         for table, colmap in TABLES.items():
             rows = []
             for h in halves:
@@ -114,6 +148,11 @@ def main():
                 rows += r
             if rows is None:
                 log(f"WARN {m} {table}: 失败留待续跑")
+                not_ready.append(table)
+                continue
+            if cal_day is not None and not rows:
+                log(f"WARN {m} {table}: 月末交易日 {cal_day} 没数")
+                not_ready.append(table)
                 continue
             tname = table.split("/")[-1]
             for x in rows:
@@ -122,6 +161,10 @@ def main():
                     cells[key] = {}
                 for suf, short in colmap.items():
                     cells[key][short] = x.get(tname + suf)
+        if not_ready and cal_day is not None:
+            # 有表没发齐就整月先不写：写了一半，之后按 (date,ts_code) 跳过，空列永远补不上
+            log(f"{m}: 有 {len(not_ready)}/{len(TABLES)} 张表在 {cal_day} 没取到数,整月先不写")
+            continue
         recs = [{"date": date_str, "ts_code": k, **v} for k, v in cells.items()
                 if (date_str, k) not in have]
         if recs:
