@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 UTC = dt.timezone.utc
+_SANDBOXES = []   # 临时目录留到进程退出时自动删（第一版用了 mkdtemp 不回收，每跑一遍在 /tmp 留两个目录）
 
 
 def _load(name: str, env: str):
@@ -24,7 +25,9 @@ def _load(name: str, env: str):
     spec = importlib.util.spec_from_file_location(name, script)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)  # 顶层只有常量与函数定义, __main__ 保护, 无副作用
-    module.STORE = Path(tempfile.mkdtemp(prefix=f"{name}-aligned-test-"))
+    box = tempfile.TemporaryDirectory(prefix=f"{name}-aligned-test-")
+    _SANDBOXES.append(box)
+    module.STORE = Path(box.name)
     return module
 
 
