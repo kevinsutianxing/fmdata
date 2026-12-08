@@ -11,8 +11,9 @@
     当天收盘的棒当晚才出 (实测 17:09 还没有、19:10 有 3 个出了、另 3 个还没出; 这里按
     20:00 算), 周五的棒要到周六晚上才稳 (周六上午 09:33 取过 3 次, 2 次回的是非 JSON:
     11-28、12-05; 12-05 周六 20:10 出的文件六个指数都齐了)
-  - 🔴 原样保留假日幻影 bar/坏 bar (raw 忠实), NYSE 日历/坏 bar 注册表/
-    拆股调整由消费端 GVRM 清洗层处理 (risk_monitor/providers/cboe.py)
+  - 2026-12-08 起写表时按统一交易日历丢掉不在美股交易日上的行 (上游文件里带过假日的幻影 bar,
+    2026-12-06 周日多过一根 _SPX); 日历判不了的日期 (2000 年以前、日历不可用) 照留。
+    拆股调整等别的坏 bar 仍由消费端 GVRM 清洗层处理 (risk_monitor/providers/cboe.py)
 
 产出 (STORE/market/cboe_historical/):
   cboe_historical_summary.csv  累计长表 (幂等, 按 (symbol,date) upsert,
@@ -39,17 +40,18 @@ cron: 06:09 (周二~六) / 22:33 (周二~五) / 13:33 (周日):
   个股 / ETF 的上周五 bar; 周日 13:33 那班只取 6 个指数的上周五 bar (原先是周六 22:33
   那班, 那时指数文件多半还没生成好, 连着两个周六报了警)。
 
-限流 (2026-12-08): 429 / 5xx / 空文件按 15 / 30 / 60 / 60 秒退避重试 (响应头带
-  Retry-After 就至少等那么久), 全班的等待合计不超过 RETRY_BUDGET_S 秒 (22:33 那班
-  要赶 GVRM 22:40 的槽)。起因: 12-05、12-08 两天都是 06:09 那班被 CBOE 连着 429
-  (同一时段 06:07 起跑的 IV 曲面脚本也在打 CBOE); 周三~周六的 06:09 那班拿到的其实是
-  7 个半小时前 22:33 那班已经取过的同一份文件。相邻两次请求至少隔 MIN_SPACING_S 秒
-  (网络慢的时候本来就慢, 不再额外等——22:33 那班要赶 GVRM 22:40 的槽)。
+限流 / 拖慢 (2026-12-08): 和 IV 曲面脚本共用 cboe_fetch.py, 规矩只写那一份 (退避节奏、单次
+  时限、全班的等待额度、请求间隔、交易日过滤; 起因和实测见那个文件的文件头)。班次上的取舍:
+  全班的退避等待合计不超过 240 秒 (22:33 那班要赶 GVRM 22:40 的槽); 连续 2 只都因 Cboe
+  拖慢没下完就整班停下、剩下的等下一班 (退出 1), 不在慢网络里干等。起因: 12-05、12-08 两天
+  都是 06:09 那班被 CBOE 连着 429; 周三~周六的 06:09 那班拿到的其实是 7 个半小时前 22:33
+  那班已经取过的同一份文件。
 
 日志: 全部写 stdout、逐行 flush (原来 FAIL 行走 stderr、排在成功行前面, cron 告警
   只截日志末 5 行, 看不到原因); 末行列出失败的标的和原因。
 
-退出码: 该取的标的里有取失败的 → exit 1 (cron 飞书告警); 单标的失败不影响其余。
+退出码: 该取的标的里有取失败的、或者整班因 Cboe 拖慢停下 → exit 1 (cron 飞书告警);
+单标的失败不影响其余。
 取到了但上游还没出到那一天不算失败 (数据落不落后由 08:40 / 08:50 的看门狗判)。
 """
 from __future__ import annotations
@@ -60,16 +62,15 @@ import json
 import os
 import sys
 import time
-import urllib.error
-import urllib.request
 import zoneinfo
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I 模式下脚本目录不在 sys.path
-try:
-    import trade_calendar
-except ImportError:
-    trade_calendar = None  # 日历模块缺失时退回原逻辑（回滚日历后脚本仍可用）
+import cboe_fetch as cf  # noqa: E402 - 两个 Cboe 脚本共用的一层：退避、拖慢、交易日过滤
+
+trade_calendar = cf.trade_calendar   # 日历模块缺失时是 None，各处退回原逻辑（回滚日历后脚本仍可用）
+RetryBudget = cf.RetryBudget         # 下面几个名字留给读这个脚本的地方；数值只在 cboe_fetch.py 里定
+pause_left = cf.pause_left
 
 STORE = Path("/home/ubuntu/fmdata/store/market/cboe_historical")
 SUMMARY_PATH = STORE / "cboe_historical_summary.csv"
@@ -138,10 +139,10 @@ DEFAULT_TICKERS = [
 FIELDS = ["symbol", "date", "open", "high", "low", "close", "volume", "fetched_at"]
 FILE_READY_ET = dt.time(8, 0)         # 个股 / ETF 的文件美东 7 点多出；8 点以后才把当天算作「文件已出」
 INDEX_READY_ET = dt.time(20, 0)       # 指数的文件每小时出，当天收盘的棒 19:10 起陆续有，按 20:00 算
-BACKOFF_TRANSIENT = (15, 30, 60, 60)  # 限流(429) / 5xx / 空文件或非 JSON：上游在限流或正在重新生成，等一等再取
-BACKOFF_OTHER = (2, 4)                # 其它错误（超时、连接被断、403…）：照原来的节奏快试两次
-RETRY_BUDGET_S = 240                  # 全班的退避等待合计上限（22:33 那班要赶 GVRM 22:40 的同步槽）
-MIN_SPACING_S = 3.5                    # 相邻两次请求至少隔这么久（原来是不管快慢都睡 1 秒）
+BACKOFF_TRANSIENT = cf.BACKOFF_TRANSIENT
+BACKOFF_OTHER = cf.BACKOFF_OTHER
+RETRY_BUDGET_S = cf.RETRY_BUDGET_S
+MIN_SPACING_S = cf.MIN_SPACING_S
 
 
 def _num(value):
@@ -153,72 +154,34 @@ def _num(value):
     return int(f) if f == int(f) else f
 
 
-class RetryBudget:
-    """全班共用的退避等待额度（秒）：领多少等多少；额度用完领到 0，调用方据此不再重试。"""
-
-    def __init__(self, seconds: float = RETRY_BUDGET_S):
-        self.left = float(seconds)
-
-    def take(self, want: float) -> float:
-        got = min(float(want), max(self.left, 0.0))
-        self.left -= got
-        return got
+def _thin_history(payload: dict):
+    """合格的全史 payload 回 None，否则回不合格的原因（按空文件那一类重试）。"""
+    rows = payload.get("data") or []
+    if rows and "date" in rows[0] and "close" in rows[0]:
+        return None
+    return f"empty/thin data ({len(rows)} rows)"
 
 
-def pause_left(started: float) -> float:
-    """这一只从开始取到现在过了多久；不到 MIN_SPACING_S 的部分睡掉（网络慢的时候本来就慢，不再额外等）。"""
-    return max(0.0, MIN_SPACING_S - (time.monotonic() - started))
-
-
-def fetch_history(ticker: str, timeout: int = 60, budget: RetryBudget | None = None) -> dict:
-    """取一个标的的全史 payload。失败按错误类型退避重试（BACKOFF_TRANSIENT / BACKOFF_OTHER），
-    退避次数用完、或全班的等待额度（budget）用完才放弃。"""
-    budget = budget if budget is not None else RetryBudget()
-    attempt = 0
-    while True:
-        retry_after = None
-        try:
-            req = urllib.request.Request(BASE_URL.format(ticker), headers=HEADERS)
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-            rows = payload.get("data") or []
-            if rows and "date" in rows[0] and "close" in rows[0]:
-                return payload
-            err, transient = f"empty/thin data ({len(rows)} rows)", True
-        except urllib.error.HTTPError as exc:
-            retry_after = exc.headers.get("Retry-After") if exc.headers else None
-            err = f"{type(exc).__name__}: {exc}"
-            if retry_after:
-                err += f" (Retry-After: {retry_after})"
-            transient = exc.code == 429 or exc.code >= 500
-        except json.JSONDecodeError as exc:  # 回了空文件或非 JSON（指数文件重新生成时出现过）
-            err, transient = f"{type(exc).__name__}: {exc}", True
-        except Exception as exc:  # noqa: BLE001 - 网络错误逐标的隔离
-            err, transient = f"{type(exc).__name__}: {exc}", False
-        waits = BACKOFF_TRANSIENT if transient else BACKOFF_OTHER
-        if attempt >= len(waits):
-            raise RuntimeError(f"fetch failed for {ticker}: {err}")
-        want = float(waits[attempt])
-        if retry_after:
-            try:
-                want = max(want, min(float(retry_after), 120.0))
-            except ValueError:
-                pass  # Retry-After 是日期写法：不认，按原节奏等
-        got = budget.take(want)
-        if got <= 0:
-            raise RuntimeError(f"fetch failed for {ticker}: {err} (全班的退避等待额度已用完)")
-        log(f"  {ticker} 第 {attempt + 1} 次失败：{err}；等 {got:g} 秒再试")
-        time.sleep(got)
-        attempt += 1
+def fetch_history(ticker: str, timeout: int = 60, budget: RetryBudget | None = None,
+                  fetcher: cf.Fetcher | None = None) -> dict:
+    """取一个标的的全史 payload。退避、拖慢、全班的等待额度见 cboe_fetch；同一个班次传同一个 fetcher
+    （连续几只都因拖慢失败时整班停下）。"""
+    fetcher = fetcher if fetcher is not None else cf.Fetcher(budget, log=log)
+    return fetcher.get_json(ticker, BASE_URL.format(ticker), HEADERS, _thin_history, timeout)
 
 
 def parse_rows(payload: dict, ticker: str, fetched_at: str) -> list[dict]:
-    """payload → FIELDS 行; 去重 keep-first (防御性, CBOE 正常无重复日期)."""
+    """payload → FIELDS 行; 去重 keep-first (防御性, CBOE 正常无重复日期);
+    不在美股交易日上的行丢掉 (上游文件里带过的假日幻影 bar; 日历判不了的日期照留)."""
     seen: set[str] = set()
     rows: list[dict] = []
+    dropped: list[str] = []
     for item in payload.get("data", []):
         date = str(item.get("date", ""))
         if not date or date in seen:
+            continue
+        if cf.off_trading_day(date):
+            dropped.append(date)
             continue
         seen.add(date)
         rows.append({
@@ -231,19 +194,32 @@ def parse_rows(payload: dict, ticker: str, fetched_at: str) -> list[dict]:
             "volume": _num(item.get("volume")),
             "fetched_at": fetched_at,
         })
+    if dropped:
+        log(f"[calendar] {ticker}: 丢掉 {len(dropped)} 行不在美股交易日上的（{dropped[0]}…{dropped[-1]}）")
     return rows
 
 
 def upsert_cumulative(new_rows: list[dict], path: Path) -> None:
-    """追加累计长表, 按 (symbol,date) upsert (后抓覆盖 → 修正传播)。"""
+    """追加累计长表, 按 (symbol,date) upsert (后抓覆盖 → 修正传播)。
+    每次重写都把不在美股交易日上的行丢掉：表里原有的和新取的一起查 (日历判不了的日期照留)。"""
     key_cols = ("symbol", "date")
     existing: dict[tuple, dict] = {}
+    dropped: list[str] = []
     if path.exists():
         with open(path, newline="", encoding="utf-8") as fh:
             for r in csv.DictReader(fh):
+                if cf.off_trading_day(r["date"]):
+                    dropped.append(f"{r['symbol']} {r['date']}")
+                    continue
                 existing[tuple(r[k] for k in key_cols)] = r
     for r in new_rows:
+        if cf.off_trading_day(r["date"]):
+            dropped.append(f"{r['symbol']} {r['date']}")
+            continue
         existing[tuple(str(r[k]) for k in key_cols)] = {k: r[k] for k in FIELDS}
+    if dropped:
+        shown = "、".join(dropped[:6]) + ("…" if len(dropped) > 6 else "")
+        log(f"[calendar] 汇总表丢掉 {len(dropped)} 行不在美股交易日上的：{shown}")
     tmp = path.with_suffix(".csv.tmp")
     with open(tmp, "w", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=FIELDS)
@@ -310,13 +286,23 @@ def main() -> int:
 
     STORE.mkdir(parents=True, exist_ok=True)
     budget = RetryBudget()
+    fetcher = cf.Fetcher(budget, log=log)   # 全班共用：退避额度、连续几只因拖慢失败
     all_rows: list[dict] = []
     failed: list[str] = []
     why: dict[str, int] = {}
+    not_tried = 0                          # 整班停下时没轮到的只数
     for i, ticker in enumerate(tickers, 1):
         started = time.monotonic()
         try:
-            payload = fetch_history(ticker, budget=budget)
+            payload = fetch_history(ticker, budget=budget, fetcher=fetcher)
+        except cf.AbortRun as exc:
+            reason = str(exc).replace(f"fetch aborted for {ticker}: ", "", 1)
+            failed.append(ticker)
+            why[reason] = why.get(reason, 0) + 1
+            not_tried = len(tickers) - i
+            log(f"[{i}/{len(tickers)}] {ticker} FAIL: {reason}")
+            log(f"[abort] Cboe 在拖慢，本班停在这里，没轮到的 {not_tried} 只等下一班")
+            break
         except RuntimeError as exc:
             reason = str(exc).replace(f"fetch failed for {ticker}: ", "", 1)
             failed.append(ticker)
@@ -340,10 +326,12 @@ def main() -> int:
         return 1
     upsert_cumulative(all_rows, SUMMARY_PATH)
     log(f"cumulative: {SUMMARY_PATH} "
-        f"(+{len(all_rows)} this run) tickers_ok={len(tickers) - len(failed)}/{len(tickers)}")
+        f"(+{len(all_rows)} this run) tickers_ok={len(tickers) - len(failed) - not_tried}/{len(tickers)}"
+        + (f" not_tried={not_tried}" if not_tried else ""))
     if failed:
         reasons = "；".join(f"{k} ×{v}" for k, v in why.items())
-        log(f"failed tickers ({len(failed)}): {', '.join(failed)}｜{reasons}")
+        log(f"failed tickers ({len(failed)}): {', '.join(failed)}｜{reasons}"
+            + (f"｜整班停下，另有 {not_tried} 只没轮到" if not_tried else ""))
         return 1
     return 0
 

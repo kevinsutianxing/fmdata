@@ -5,6 +5,8 @@
 expected_available_date 助手、
 fetch_history 的退避重试（429 / Retry-After / 5xx / 非 JSON / 空数据 / 其它错误 / 额度用完）、
 latest_date_by_symbol、部分失败时保留成功的、末行列出失败的标的和原因。
+2026-12-08 对齐（和 IV 曲面脚本共用 cboe_fetch.py）：被拖慢时不干等、连续两只就整班停下、
+源站一时拒掉的 403 按限流等、写表时丢掉不在美股交易日上的行（表里原有的和新取的一起查）。
 全离线: urlopen 和 fetch_history 一律打桩，不发网络请求，STORE/SUMMARY_PATH 全指临时目录。
 
 🔴 这个文件碰不到生产数据，靠下面两道闸（2026-12-08 立：当天一版测试把生产汇总表覆盖成了
@@ -21,6 +23,7 @@ import email.message
 import importlib.util
 import io
 import os
+import sys
 import tempfile
 import time
 import urllib.error
@@ -128,7 +131,7 @@ def _setup_main(monkeypatch, tmp_path, expected, fail=(), last_date="2026-11-26"
     monkeypatch.setattr(mod.time, "sleep", sleeps.append)
     monkeypatch.delenv("FMDATA_PARAMS", raising=False)
 
-    def stub_fetch_history(ticker, budget=None):
+    def stub_fetch_history(ticker, budget=None, fetcher=None):
         calls.append(ticker)
         if ticker in fail:
             raise RuntimeError(f"fetch failed for {ticker}: HTTPError: HTTP Error 429: Too Many Requests")
@@ -307,14 +310,16 @@ def test_pause_left_fills_up_to_min_spacing(monkeypatch):
 # ---------- fetch_history 退避重试（urlopen 打桩） ----------
 
 GOOD = b'{"timestamp": "2026-12-08 12:18:27", "data": [{"date": "2026-12-08", "open": "1", "high": "1", "low": "1", "close": "1", "volume": "10"}]}'
+cf = sys.modules["cboe_fetch"]   # 脚本加载时 import 进来的那一份（和脚本同一个目录）
 
 
 class _Resp:
     def __init__(self, body: bytes):
         self._body = body
 
-    def read(self):
-        return self._body
+    def read(self, n=None):                # 共用那一层是分块读的（边收边看速度）；不分块的读法也留着
+        out, self._body = (self._body, b"") if n is None else (self._body[:n], self._body[n:])
+        return out
 
     def __enter__(self):
         return self
@@ -342,7 +347,7 @@ def _stub_upstream(monkeypatch, outcomes):
             raise outcome
         return _Resp(outcome)
 
-    monkeypatch.setattr(mod.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(cf.urllib.request, "urlopen", fake_urlopen)
     return calls
 
 
@@ -446,3 +451,183 @@ def test_partial_failure_returns_error_but_keeps_successes(tmp_path, monkeypatch
     lines = captured.out.strip().split("\n")
     assert lines[-2].endswith("tickers_ok=1/3")
     assert lines[-1] == "failed tickers (2): AAPL, MSFT｜HTTPError: HTTP Error 429: Too Many Requests ×2"
+
+
+# ---------- 和 IV 曲面脚本共用的一层 (cboe_fetch, 2026-12-08 对齐) ----------
+# 拖慢、源站一时拒掉的 403、交易日过滤、整班停下。cf 是脚本加载时 import 进来的那一份 (和脚本同一个目录)。
+
+cf = sys.modules["cboe_fetch"]
+
+
+class _Trickle(_Resp):
+    """把一份文件拖慢了给：每读一块给 piece 字节、假时钟往前走 1 秒 (piece=1024 就是 1 KB/s)。"""
+
+    def __init__(self, body: bytes, piece: int, clock: dict):
+        super().__init__(body)
+        self._piece, self._clock = piece, clock
+
+    def read(self, n=None):
+        self._clock["now"] += 1.0
+        out, self._body = self._body[:self._piece], self._body[self._piece:]
+        return out
+
+
+def _fake_clock(monkeypatch, start=1000.0):
+    clock = {"now": start}
+    monkeypatch.setattr(time, "monotonic", lambda: clock["now"])
+    return clock
+
+
+def _big_json(n_rows):
+    row = b'{"date": "2026-12-08", "open": "1", "high": "1", "low": "1", "close": "1", "volume": "10"},'
+    return b'{"timestamp": "x", "data": [' + row * n_rows + b'{"date": "2026-12-08", "close": "1"}]}'
+
+
+def _quiet_fetcher():
+    return cf.Fetcher(mod.RetryBudget(1000), log=lambda *a, **k: None)
+
+
+def test_fetch_history_gives_up_when_cboe_trickles(monkeypatch):
+    # 1 KB/s 地给（限流时的样子）：第一个字节到了以后收了 15 秒、平均还不到 4 KB/s → 这一次不要了；只再试一次
+    clock = _fake_clock(monkeypatch)
+    body = b"x" * (200 * 1024) + GOOD          # 够大，15 秒内下不完
+    calls = []
+
+    def fake_urlopen(req, timeout=None):
+        calls.append(req.full_url)
+        return _Trickle(body, 1024, clock)
+
+    monkeypatch.setattr(cf.urllib.request, "urlopen", fake_urlopen)
+    sleeps = _no_sleep(monkeypatch)
+    with pytest.raises(RuntimeError, match="Cboe 在拖慢"):
+        mod.fetch_history("SPY", budget=mod.RetryBudget(1000))
+    assert len(calls) == 2 and calls[0].endswith("/SPY.json")
+    assert sleeps == [15]
+
+
+def test_fetch_history_gives_up_at_the_deadline_without_retrying(monkeypatch):
+    # 8 KB/s（过了 4 KB/s 那条线，不算被限流拖着）下一份 3 MB 的文件：300 秒还没下完就放弃，不再试
+    # （速度正常、只是文件大，重试一遍还得这么久），也不算进「连续几只被拖慢」
+    clock = _fake_clock(monkeypatch)
+    calls = []
+    def trickle(req, timeout=None):
+        calls.append(req.full_url)
+        return _Trickle(_big_json(35000), 8192, clock)
+    monkeypatch.setattr(cf.urllib.request, "urlopen", trickle)
+    sleeps = _no_sleep(monkeypatch)
+    fetcher = _quiet_fetcher()
+    with pytest.raises(RuntimeError, match="300 秒还没下完"):
+        mod.fetch_history("SPY", fetcher=fetcher)
+    assert len(calls) == 1 and sleeps == [] and fetcher.slow_streak == 0
+
+
+def test_fetch_history_waits_for_a_slow_but_finite_download(monkeypatch):
+    # 20 KB/s（偶尔出现的慢）：600 KB 要 30 秒，时限内下得完 → 照旧等它下完，不算失败
+    clock = _fake_clock(monkeypatch)
+    monkeypatch.setattr(cf.urllib.request, "urlopen", lambda req, timeout=None: _Trickle(_big_json(7000), 20480, clock))
+    sleeps = _no_sleep(monkeypatch)
+    assert len(mod.fetch_history("SPY", budget=mod.RetryBudget(1000))["data"]) == 7001
+    assert sleeps == []
+
+
+def test_run_aborts_when_two_tickers_in_a_row_are_trickled(monkeypatch):
+    clock = _fake_clock(monkeypatch)
+    body = b"x" * (200 * 1024) + GOOD
+    monkeypatch.setattr(cf.urllib.request, "urlopen", lambda req, timeout=None: _Trickle(body, 1024, clock))
+    _no_sleep(monkeypatch)
+    fetcher = _quiet_fetcher()
+    with pytest.raises(RuntimeError, match="拖慢"):
+        mod.fetch_history("SPY", fetcher=fetcher)          # 第一只：只算这一只失败
+    with pytest.raises(cf.AbortRun, match="整班停下"):
+        mod.fetch_history("QQQ", fetcher=fetcher)          # 连着第二只：整班停下
+
+
+def test_slow_streak_is_broken_by_a_ticker_that_succeeds(monkeypatch):
+    clock = _fake_clock(monkeypatch)
+    body = b"x" * (200 * 1024) + GOOD
+    outcomes = iter([_Trickle(body, 1024, clock), _Trickle(body, 1024, clock), _Resp(GOOD),
+                     _Trickle(body, 1024, clock), _Trickle(body, 1024, clock)])
+    monkeypatch.setattr(cf.urllib.request, "urlopen", lambda req, timeout=None: next(outcomes))
+    _no_sleep(monkeypatch)
+    fetcher = _quiet_fetcher()
+    with pytest.raises(RuntimeError, match="拖慢"):
+        mod.fetch_history("SPY", fetcher=fetcher)
+    assert mod.fetch_history("QQQ", fetcher=fetcher)["data"]            # 中间有一只取到了
+    with pytest.raises(RuntimeError, match="拖慢"):                      # 下一只不算「连着第二只」
+        mod.fetch_history("NVDA", fetcher=fetcher)
+    assert fetcher.slow_streak == 1
+
+
+def test_fetch_history_waits_out_a_403_from_the_origin(monkeypatch):
+    # 2026-12-08 实测：同一份文件前后几十秒内一会儿 403、正文是 XML 的 AccessDenied，一会儿 200。
+    # 这种按限流那一类等 15 秒再试（没带 Referer 的 403 正文不一样，照旧快试两次就放弃，见上一节）。
+    denied = urllib.error.HTTPError("https://example.invalid/x.json", 403, "Forbidden",
+                                    email.message.Message(), io.BytesIO(b"<?xml?><Error><Code>AccessDenied</Code></Error>"))
+    calls = _stub_upstream(monkeypatch, [denied, GOOD])
+    sleeps = _no_sleep(monkeypatch)
+    assert mod.fetch_history("SPY", budget=mod.RetryBudget(1000))["data"]
+    assert len(calls) == 2 and sleeps == [15]
+
+
+def test_upsert_drops_off_trading_day_rows_already_in_table(tmp_path, monkeypatch, capsys):
+    # 日历关着时（autouse）先把表写出来：_VIX 停在周日、_SPX 有一根周日的行、另有一行 1999 年的（日历范围外）
+    p = tmp_path / "summary.csv"
+    _write_summary(p, {"_SPX": "2026-12-04", "_VIX": "2026-12-06"})
+    with open(p, "a", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["_SPX", "2026-12-06", 1, 1, 1, 1, 0, "x"])
+        w.writerow(["_SPX", "1999-12-31", 1, 1, 1, 1, 1, "x"])
+    cal = tmp_path / "cal.csv"
+    _write_calendar(cal, ["2026-12-04", "2026-12-07"])
+    monkeypatch.setenv("TRADING_CALENDAR_CSV", str(cal))
+    mod.upsert_cumulative([], p)                       # 没新数也重写一遍（和「全部已到」那班一样）
+    with open(p, newline="", encoding="utf-8") as fh:
+        kept = sorted((r["symbol"], r["date"]) for r in csv.DictReader(fh))
+    assert kept == [("_SPX", "1999-12-31"), ("_SPX", "2026-12-04")]   # 两行周日的丢掉；范围外的那行照留
+    out = capsys.readouterr().out
+    assert "汇总表丢掉 2 行不在美股交易日上的：_VIX 2026-12-06、_SPX 2026-12-06" in out
+
+
+def test_upsert_never_drops_a_row_when_calendar_cannot_tell(tmp_path, monkeypatch, capsys):
+    # autouse fixture 已把日历指到不存在的路径 → 不丢任何一行，也不打「丢掉」的日志
+    p = tmp_path / "summary.csv"
+    _write_summary(p, {"_SPX": "2026-12-06"})
+    mod.upsert_cumulative([{"symbol": "_VIX", "date": "2026-12-06", "open": 1, "high": 1, "low": 1,
+                            "close": 1, "volume": 0, "fetched_at": "x"}], p)
+    assert mod.latest_date_by_symbol(p) == {"_SPX": "2026-12-06", "_VIX": "2026-12-06"}
+    assert "丢掉" not in capsys.readouterr().out
+
+
+def test_parse_rows_drops_bars_on_non_trading_days(tmp_path, monkeypatch, capsys):
+    cal = tmp_path / "cal.csv"
+    _write_calendar(cal, ["2026-12-04", "2026-12-07"])             # 12-06 是周日
+    monkeypatch.setenv("TRADING_CALENDAR_CSV", str(cal))
+    payload = {"timestamp": "x", "data": [{"date": "2026-12-04", "close": "1"},
+                                          {"date": "2026-12-06", "close": "7297.07"},
+                                          {"date": "2026-12-07", "close": "2"}]}
+    assert [r["date"] for r in mod.parse_rows(payload, "_SPX", "x")] == ["2026-12-04", "2026-12-07"]
+    assert "[calendar] _SPX: 丢掉 1 行不在美股交易日上的（2026-12-06…2026-12-06）" in capsys.readouterr().out
+
+
+def test_main_returns_error_and_lists_what_was_not_tried_when_run_aborts(tmp_path, monkeypatch, capsys):
+    calls, _ = _setup_main(monkeypatch, tmp_path, "2026-11-25")
+    monkeypatch.setenv("FMDATA_PARAMS", '{"tickers": ["SPY", "QQQ", "IWM", "SOXQ"]}')   # 布置里会清掉它，所以放在后面
+    seen = []
+
+    def abort_on_second(ticker, budget=None, fetcher=None):
+        seen.append(ticker)
+        if ticker == "QQQ":
+            raise cf.AbortRun("fetch aborted for QQQ: 收了 15 秒只到 16 KB（连续 2 只都这样，整班停下）")
+        return _payload("2026-11-26")
+
+    monkeypatch.setattr(mod, "fetch_history", abort_on_second)
+    rc = mod.main()
+    assert rc == 1 and seen == ["SPY", "QQQ"]                 # 点名的要真抓；第二只之后不再调上游
+    assert mod.latest_date_by_symbol(mod.SUMMARY_PATH) == {"SPY": "2026-11-26"}   # 取到的那只照旧落盘
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    lines = captured.out.strip().split("\n")
+    assert "没轮到的 2 只等下一班" in captured.out
+    assert lines[-2].endswith("tickers_ok=1/4 not_tried=2")
+    assert lines[-1] == ("failed tickers (1): QQQ｜收了 15 秒只到 16 KB（连续 2 只都这样，整班停下） ×1"
+                         "｜整班停下，另有 2 只没轮到")

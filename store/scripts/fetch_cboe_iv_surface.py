@@ -27,6 +27,8 @@
 
 observed_at: Cboe payload timestamp 原样保留 (UTC, 快照生成时刻);
 snapshot_date: 归属美股交易日 (UTC<12 点归前一天), 周六收盘后抓档=周五, 见 us_trade_date()。
+按自然日算出来落在周末 / 假日的 (Cboe 周末会把文件重新生成一遍) 往前挪到最近一个交易日; 表里只留
+交易日上的快照 (2026-12-08 起; 此前 11-07 周六、11-22 周日各被记成过一期, 和日线脚本一个规矩)。
 
 替代源 (2026-12-03, 台账 SZ3-081): Cboe 的链归属日落后于期望交易日时, 改用 Nasdaq 网站的公开期权链
 (全市场合并报价, 有买卖价、没有 IV) —— 远期取不贴现的看跌看涨平价、利率取 0, 用虚值那一边的买卖中间价
@@ -37,7 +39,14 @@ observed_at 是取数时刻, 归属日取 Nasdaq info 接口的最近交易日�
 cron: 周二~周六 06:07 CST (= 美股周一~五收盘后约 1 小时)。
 没点名标的、日历可用且最近已收盘交易日的日汇总不少于上一交易日时直接跳过，不调上游（休市日/重复运行）。
 
-退出码: 失败标的 >20% → exit 1 (cron 飞书告警); 单标的失败不影响其余归档。
+对 Cboe 的规矩 (2026-12-08): 和日线脚本 fetch_cboe_historical.py 共用 cboe_fetch.py, 只写那一份 ——
+限流退避 (429 / 5xx / 空文件 / 源站一时拒掉的 403)、被拖慢时不干等 (限流时不回 429, 把文件拖成 1~2 KB/s 地给)、
+全班的等待额度、相邻请求的间隔。连续 2 只都因拖慢失败就整班停下, 剩下的等下一班。
+日志全部写 stdout、逐行 flush (cron 告警截的是日志末 5 行)。
+
+退出码 (2026-12-08 改): 日历可用时, 期望交易日没有取到的标的 (请求失败、Cboe 停更又换不了源、整班停下)
+有一只就 exit 1 (cron 飞书告警) —— 这种缺口只有当天到次日美股开盘前补得回来, 得早点知道; 原先
+「失败超过 20% 才告警」让 12-04、12-07 的缺口悄悄过去。日历不可用时照旧按请求失败的比例算。
 """
 from __future__ import annotations
 
@@ -55,12 +64,20 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I 模式下脚本目录不在 sys.path
-try:
-    import trade_calendar
-except ImportError:
-    trade_calendar = None  # 日历模块缺失时退回原逻辑（回滚日历后脚本仍可用）
+import cboe_fetch as cf  # noqa: E402 - 两个 Cboe 脚本共用的一层：退避、拖慢、交易日过滤
 
-_CAL_NOTICE_PRINTED = False  # 日历不可用的 stderr 提示每进程最多打一次
+trade_calendar = cf.trade_calendar   # 日历模块缺失时是 None，各处退回原逻辑（回滚日历后脚本仍可用）
+RETRY_BUDGET_S = cf.RETRY_BUDGET_S   # 全班的退避等待合计上限（和日线脚本一样）
+MIN_SPACING_S = cf.MIN_SPACING_S     # 相邻两次请求至少隔这么久（和日线脚本一样；原先是固定睡 1.5 秒）
+pause_left = cf.pause_left
+
+_CAL_NOTICE_PRINTED = False  # 日历不可用的提示每进程最多打一次
+
+
+def log(message: str = "") -> None:
+    """写一行到 stdout 并立刻 flush。cron 把 stdout 和 stderr 并进同一份日志：不 flush 的话
+    前面的行会排到最后、末尾的清单反而不在日志末尾，告警截日志末 5 行时看不到。"""
+    print(message, flush=True)
 
 
 def calendar_expected_us_trade_date(now_utc=None):
@@ -77,7 +94,7 @@ def calendar_expected_us_trade_date(now_utc=None):
             session = None
     if session is None:
         if not _CAL_NOTICE_PRINTED:
-            print("[calendar] 交易日历不可用，按原逻辑执行", file=sys.stderr)
+            log("[calendar] 交易日历不可用，按原逻辑执行")
             _CAL_NOTICE_PRINTED = True
         return None
     return trade_calendar.to_yyyymmdd(session)
@@ -131,27 +148,33 @@ FIELDS = [
 INDEX_TICKERS = {"RUT"}  # 指数类: '_' 前缀才是正名 (2026-11-24)
 
 
-def fetch_chain(ticker: str, timeout: int = 60, retries: int = 2) -> dict:
-    """抓单标的延迟链 JSON; 指数类 (RUT) 优先试 '_' 前缀, 失败再退回裸名。"""
+def _has_options(payload: dict):
+    """合格的链回 None，否则回不合格的原因（按空文件那一类重试）。"""
+    data = payload.get("data")
+    opts = data.get("options", []) if isinstance(data, dict) else []
+    return None if opts else f"empty options ({len(opts)})"
+
+
+def fetch_chain(ticker: str, timeout: int = 60, fetcher: cf.Fetcher | None = None) -> dict:
+    """抓单标的延迟链 JSON; 指数类 (RUT) 优先试 '_' 前缀, 失败再退回裸名。
+    退避、拖慢、全班的等待额度见 cboe_fetch; 同一个班次传同一个 fetcher (连续几只都因拖慢失败时整班停下)。"""
     variants = (ticker, f"_{ticker}" if not ticker.startswith("_") else ticker[1:])
     if ticker in INDEX_TICKERS:
         # 2026-11-24: 裸名 RUT 在 cdn-api 恒 403 (11-13~11-24 每批白费 2 次请求 + 6s), '_RUT' 才是正名
         variants = variants[::-1]
+    fetcher = fetcher if fetcher is not None else cf.Fetcher(log=log)
+    last_err = None
     for sym in variants:
-        last_err = None
-        for attempt in range(retries):
-            try:
-                req = urllib.request.Request(BASE_URL.format(sym), headers=HEADERS)
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    payload = json.loads(resp.read().decode("utf-8"))
-                opts = payload.get("data", {}).get("options", [])
-                if opts:
-                    return payload
-                last_err = f"empty options for {sym}"
-            except Exception as exc:  # noqa: BLE001 - 网络错误逐标的隔离
-                last_err = f"{type(exc).__name__}: {exc}"
-            time.sleep(2 * (attempt + 1))
-        print(f"  [warn] {sym}: {last_err}", file=sys.stderr)
+        try:
+            return fetcher.get_json(sym, BASE_URL.format(sym), HEADERS, _has_options, timeout)
+        except cf.AbortRun:
+            raise                       # 整班停下的信号原样往上传，不再试别的写法
+        except cf.SlowFailure as exc:   # 被拖慢：换一个写法也是被拖慢，不白等（连击按「只」数，不按写法数）
+            raise RuntimeError(f"all variants failed for {ticker}: "
+                               f"{str(exc).replace(f'fetch failed for {sym}: ', '', 1)}") from None
+        except RuntimeError as exc:
+            last_err = str(exc).replace(f"fetch failed for {sym}: ", "", 1)
+            log(f"  [warn] {sym}: {last_err}")
     raise RuntimeError(f"all variants failed for {ticker}: {last_err}")
 
 
@@ -372,11 +395,13 @@ def parse_option_symbol(sym: str):
 def us_trade_date(observed_at: str) -> str:
     """observed_at (UTC) → 归属的美股交易日 YYYYMMDD: UTC<12 点归前一天
     (美股收盘后晚间抓档 22:xx UTC 保留当日; 深夜/次日凌晨 01:xx UTC 归前一交易日)。
-    cron 周二~周六 06:07 CST (美股周一~五收盘后约 1 小时) 恒为收盘后, 手动补抓也基本覆盖; observed_at 原样保留为权威。"""
+    cron 周二~周六 06:07 CST (美股周一~五收盘后约 1 小时) 恒为收盘后, 手动补抓也基本覆盖; observed_at 原样保留为权威。
+    这样算出来落在周末 / 假日的, 往前挪到最近一个交易日 (Cboe 周末会把文件重新生成一遍, 时间戳落在周末,
+    内容还是上一个交易日收盘的: 11-07 周六、11-22 周日各被记成过一期); 日历不可用时照自然日规则。"""
     d = dt.datetime.strptime(observed_at[:10], "%Y-%m-%d")
     if dt.time.fromisoformat(observed_at[11:19]) < dt.time(12, 0):
         d -= dt.timedelta(days=1)
-    return d.strftime("%Y%m%d")
+    return cf.trading_day_on_or_before(d).replace("-", "")
 
 
 def expected_us_trade_date(now_utc: dt.datetime | None = None) -> str:
@@ -396,7 +421,7 @@ def print_run_header() -> tuple[str, str]:
     """打印运行头 (run_start + expected 归属日)。此前日志无任何时间戳, 排障只能靠推断。"""
     run_start = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     expected = expected_us_trade_date()
-    print(f"=== run_start={run_start} expected_us_trade_date={expected} ===")
+    log(f"=== run_start={run_start} expected_us_trade_date={expected} ===")
     return run_start, expected
 
 
@@ -404,7 +429,7 @@ def check_stale(ticker: str, observed_at: str, snapshot_date: str, expected_date
     """payload 归属日落后于期望归属日 → stale (只提示, 不改退出码; 退出码仍只由
     「聚合行数为 0」决定, 部分 stale 的告警由每日数据巡检负责, 此处不重复)。"""
     if snapshot_date < expected_date:
-        print(f"[stale] {ticker}: observed_at={observed_at} 归属 {snapshot_date}（落后于 {expected_date}）")
+        log(f"[stale] {ticker}: observed_at={observed_at} 归属 {snapshot_date}（落后于 {expected_date}）")
         return True
     return False
 
@@ -484,15 +509,26 @@ def aggregate(payload: dict, ticker: str, observed_at: str, snapshot_date: str) 
 
 
 def append_cumulative(rows: list[dict], path: Path) -> None:
-    """追加累计长表, 按 (snapshot_date,ticker,tenor_bucket,option_type,delta_target) 去重 (幂等重跑)。"""
+    """追加累计长表, 按 (snapshot_date,ticker,tenor_bucket,option_type,delta_target) 去重 (幂等重跑)。
+    每次重写都把不在美股交易日上的快照丢掉：表里原有的和这次写的一起查 (日历判不了的日期照留)。"""
     key_cols = ("snapshot_date", "ticker", "tenor_bucket", "option_type", "delta_target")
     existing: dict[tuple, dict] = {}
+    dropped: list[str] = []
     if path.exists():
         with open(path, newline="", encoding="utf-8") as fh:
             for r in csv.DictReader(fh):
+                if cf.off_trading_day(r["snapshot_date"]):
+                    dropped.append(f"{r['ticker']} {r['snapshot_date']}")
+                    continue
                 existing[tuple(r[k] for k in key_cols)] = r
     for r in rows:
+        if cf.off_trading_day(r["snapshot_date"]):
+            dropped.append(f"{r['ticker']} {r['snapshot_date']}")
+            continue
         existing[tuple(str(r[k]) for k in key_cols)] = {k: r[k] for k in FIELDS}
+    if dropped:
+        shown = "、".join(dropped[:6]) + ("…" if len(dropped) > 6 else "")
+        log(f"[calendar] 累计表丢掉 {len(dropped)} 行不在美股交易日上的快照：{shown}")
     tmp = path.with_suffix(".csv.tmp")
     with open(tmp, "w", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=FIELDS)
@@ -528,7 +564,7 @@ def write_day_summary(day_rows: list[dict], out: Path) -> int:
     (summary_20261123.csv 1026→426 行, 20261117/18 也被冲成 18 行)。"""
     n_existing = existing_day_rows(out)
     if n_existing > len(day_rows):
-        print(f"[keep] {out.name} 现有 {n_existing} 行 > 本次 {len(day_rows)} 行，不覆盖")
+        log(f"[keep] {out.name} 现有 {n_existing} 行 > 本次 {len(day_rows)} 行，不覆盖")
         return n_existing
     with open(out, "w", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=FIELDS)
@@ -541,7 +577,7 @@ def write_raw_if_absent(payload: dict, raw_path: Path) -> bool:
     """写 raw 原始档: 已存在不覆盖 (PIT 原正本优先; 后来的 payload 多为 stale 冻结档)。
     返回是否写入。本次聚合用的是内存中的 payload, 与 raw 文件无关, 不覆盖不影响聚合。"""
     if raw_path.exists():
-        print(f"[keep-raw] {raw_path.name}")
+        log(f"[keep-raw] {raw_path.name}")
         return False
     with gzip.open(raw_path, "wt", encoding="utf-8") as fh:
         json.dump(payload, fh, ensure_ascii=False)
@@ -555,14 +591,13 @@ def use_fallback(ticker: str, cboe_payload: dict, expected_date: str) -> dict:
     try:
         alt = nasdaq_chain(ticker)
     except Exception as exc:  # noqa: BLE001 - 替代源出任何问题都不影响主流程
-        print(f"  [fallback] {ticker}: Nasdaq 没取到, 留 Cboe 的 ({exc})", flush=True)
+        log(f"  [fallback] {ticker}: Nasdaq 没取到, 留 Cboe 的 ({exc})")
         return cboe_payload
     alt_date = alt["_origin"]["session_date"]
     if alt_date != expected_date:
-        print(f"  [fallback] {ticker}: Nasdaq 归属 {alt_date}, 期望 {expected_date} (Cboe 停在 {cboe_date}), 不换",
-              flush=True)
+        log(f"  [fallback] {ticker}: Nasdaq 归属 {alt_date}, 期望 {expected_date} (Cboe 停在 {cboe_date}), 不换")
         return cboe_payload
-    print(f"  [fallback] {ticker}: Cboe 停在 {cboe_date}, 改用 Nasdaq 期权链 ({alt_date})", flush=True)
+    log(f"  [fallback] {ticker}: Cboe 停在 {cboe_date}, 改用 Nasdaq 期权链 ({alt_date})")
     return alt
 
 
@@ -572,10 +607,10 @@ def main() -> int:
         try:
             params = json.loads(os.environ["FMDATA_PARAMS"]) or {}
         except json.JSONDecodeError:
-            print("FMDATA_PARAMS not valid JSON, ignoring", file=sys.stderr)
+            log("FMDATA_PARAMS not valid JSON, ignoring")
     tickers = [t.upper() for t in params.get("tickers", DEFAULT_TICKERS)]
     if params.get("tickers"):
-        print(f"FMDATA_PARAMS tickers override: {len(tickers)} names")
+        log(f"FMDATA_PARAMS tickers override: {len(tickers)} names")
 
     run_start, expected_date = print_run_header()
     cal_date = calendar_expected_us_trade_date()
@@ -585,21 +620,31 @@ def main() -> int:
         prev = trade_calendar.prev_trading_day("US", cal_date)   # 可能是 None
         prev_covered = day_summary_tickers(STORE / f"summary_{trade_calendar.to_yyyymmdd(prev)}.csv") if prev else set()
         if covered and covered >= prev_covered:
-            print(f"[calendar] 美股最近一个已收盘交易日 {cal_date} 的日汇总已存在"
-                  f"（{len(covered)} 只，不少于上一交易日的 {len(prev_covered)} 只），"
-                  f"本轮不调上游（休市日或重复运行）")
+            log(f"[calendar] 美股最近一个已收盘交易日 {cal_date} 的日汇总已存在"
+                f"（{len(covered)} 只，不少于上一交易日的 {len(prev_covered)} 只），"
+                f"本轮不调上游（休市日或重复运行）")
             return 0
     raw_dir = STORE / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
+    fetcher = cf.Fetcher(log=log)    # 全班共用：退避额度、连续几只因拖慢失败
     all_rows: list[dict] = []
-    failed: list[str] = []
+    failed: list[str] = []           # 请求就失败的
+    behind: dict[str, str] = {}      # 取到了、但不是期望交易日的（Cboe 停更又换不了源）：标的 → 停在哪一天
     fresh = stale = 0
-    fell_back: list[str] = []       # 用了替代源的标的
+    fell_back: list[str] = []        # 用了替代源的标的
+    not_tried: list[str] = []        # 整班停下时没轮到的
     for i, ticker in enumerate(tickers, 1):
+        started = time.monotonic()
         try:
-            payload = fetch_chain(ticker)
+            payload = fetch_chain(ticker, fetcher=fetcher)
+        except cf.AbortRun as exc:
+            failed.append(ticker)
+            not_tried = tickers[i:]
+            log(f"[{i}/{len(tickers)}] {ticker} FAIL: {exc}")
+            log(f"[abort] Cboe 在拖慢，本班停在这里，没轮到的 {len(not_tried)} 只等下一班")
+            break
         except RuntimeError as exc:
-            print(f"[{i}/{len(tickers)}] {ticker} FAIL: {exc}", file=sys.stderr)
+            log(f"[{i}/{len(tickers)}] {ticker} FAIL: {exc}")
             failed.append(ticker)
             continue
         observed_at = payload.get("timestamp", "")
@@ -612,6 +657,7 @@ def main() -> int:
                 fell_back.append(ticker)
         if check_stale(ticker, observed_at, snapshot_date, expected_date):
             stale += 1
+            behind[ticker] = snapshot_date
         else:
             fresh += 1
         raw_path = raw_dir / f"{ticker}_{snapshot_date}.json.gz"
@@ -619,28 +665,36 @@ def main() -> int:
         rows = aggregate(payload, ticker, observed_at, snapshot_date)
         all_rows.extend(rows)
         n_exp = len({r["expiry"] for r in rows})
-        print(f"[{i}/{len(tickers)}] {ticker}: close={payload['data'].get('close')} "
-              f"iv30={payload['data'].get('iv30')} expiries_used={n_exp} rows={len(rows)} "
-              f"raw={raw_path.name} ({raw_path.stat().st_size // 1024}KB) "
-              f"src={payload.get('_origin', {}).get('source', 'cboe')}")
-        time.sleep(1.5)  # 2026-11-21: cdn-api 走 Cloudflare, 放缓节奏 (11-19/11-20 渐进式限流的教训)
+        log(f"[{i}/{len(tickers)}] {ticker}: close={payload['data'].get('close')} "
+            f"iv30={payload['data'].get('iv30')} expiries_used={n_exp} rows={len(rows)} "
+            f"raw={raw_path.name} ({raw_path.stat().st_size // 1024}KB) "
+            f"src={payload.get('_origin', {}).get('source', 'cboe')}")
+        # 2026-11-21: cdn-api 走 Cloudflare, 放缓节奏 (11-19/11-20 渐进式限流的教训);
+        # 2026-12-08 起和日线脚本一样：相邻两次请求至少隔 MIN_SPACING_S 秒 (原先是固定睡 1.5 秒)
+        time.sleep(pause_left(started))
 
     if not all_rows:
-        print("ERROR: zero rows aggregated", file=sys.stderr)
+        log("ERROR: zero rows aggregated")
         return 1
     observed_dates = {r["snapshot_date"] for r in all_rows}
     for od in sorted(observed_dates):
         day_rows = [r for r in all_rows if r["snapshot_date"] == od]
         out = STORE / f"summary_{od}.csv"
-        print(f"summary: {out} rows={write_day_summary(day_rows, out)}")
+        log(f"summary: {out} rows={write_day_summary(day_rows, out)}")
     append_cumulative(all_rows, STORE / "iv_surface_summary.csv")
-    print(f"cumulative: {STORE / 'iv_surface_summary.csv'} "
-          f"(+{len(all_rows)} this run) tickers_ok={len(tickers) - len(failed)}/{len(tickers)} "
-          f"fresh={fresh} stale={stale} fallback={len(fell_back)}")
-    if failed:
-        print(f"failed tickers: {', '.join(failed)}", file=sys.stderr)
-        if len(failed) / len(tickers) > 0.2:
-            return 1
+    log(f"cumulative: {STORE / 'iv_surface_summary.csv'} "
+        f"(+{len(all_rows)} this run) tickers_ok={len(tickers) - len(failed) - len(not_tried)}/{len(tickers)} "
+        f"fresh={fresh} stale={stale} fallback={len(fell_back)}"
+        + (f" not_tried={len(not_tried)}" if not_tried else ""))
+    missing = failed + not_tried + sorted(behind)
+    if missing:
+        why = "；".join(f"{t} 停在 {d}" for t, d in sorted(behind.items()))
+        log(f"missing tickers ({len(missing)}): {', '.join(missing)}｜{why or '请求失败'}"
+            + (f"｜整班停下，另有 {len(not_tried)} 只没轮到" if not_tried else ""))
+    if cal_date is not None:      # 日历可用：期望交易日缺一只就算没干完
+        return 1 if missing else 0
+    if failed and len(failed) / len(tickers) > 0.2:   # 日历不可用：照旧只看请求失败的比例
+        return 1
     return 0
 
 

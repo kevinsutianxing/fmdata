@@ -5,13 +5,27 @@ raw 防冲 (已存在不覆盖 / 不存在才写)、运行头一行。
 全离线: 不触 fetch_chain / main, 不发网络请求, 不写生产数据目录。
 2026-11-27 增: 交易日历跳过 — expected 归属日优先取日历 (含提前收盘/naive/不可用
 回退), main() 闸门按「当日日汇总 ⊇ 上一交易日」跳过休市日与重复运行, 不调上游。
+2026-12-08 增: 替代源的标的价 (E 节)；和日线脚本对齐 (F / G 节) —— 共用 cboe_fetch.py 的限流退避、
+拖慢时限、交易日过滤；期望交易日缺一只就告警、整班停下。
+
+🔴 这个文件原先碰不到生产数据只是「约定」：2026-12-08 起和日线脚本的测试一样加两道闸
+（当天另一份测试把生产汇总表覆盖过，SZ3-105）：
+  1. 脚本一加载完，就把它的 STORE 换成临时目录；
+  2. 每个用例期间，往 /data/fmdata/store 下写文件的调用 (open / os.open / rename / replace) 一律报错。
 """
+import builtins
 import csv
 import datetime as dt
+import email.message
 import gzip
 import importlib.util
+import io
 import json
 import os
+import sys
+import tempfile
+import time
+import urllib.error
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -22,6 +36,70 @@ SCRIPT = Path(os.environ.get("CBOE_IV_SCRIPT") or "/data/fmdata/store/scripts/fe
 _spec = importlib.util.spec_from_file_location("fetch_cboe_iv_surface", SCRIPT)
 mod = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(mod)  # 顶层只有常量与函数定义, __main__ 保护, 无副作用
+_SANDBOX = tempfile.TemporaryDirectory(prefix="fetch_cboe_iv_surface-test-")
+mod.STORE = Path(_SANDBOX.name)                                # 闸 1：从这一行起 main() 只会写临时目录
+PROD_STORE = "/data/fmdata/store/"          # ~/fmdata 是它的符号链接，路径先 resolve 再比
+
+
+def _in_prod_store(path) -> bool:
+    try:
+        return os.path.realpath(os.fsdecode(path)).startswith(PROD_STORE)
+    except TypeError:                                    # 文件描述符之类：不是路径
+        return False
+
+
+@pytest.fixture(autouse=True)
+def _no_writes_into_production_store(monkeypatch):
+    """闸 2：用例期间往生产 store 里写（含改名进去）一律报错。"""
+    real_open, real_os_open = builtins.open, os.open
+    real_rename, real_replace = os.rename, os.replace
+
+    def guarded_open(file, mode="r", *args, **kwargs):
+        if any(ch in mode for ch in "wax+") and _in_prod_store(file):
+            raise RuntimeError(f"测试里不许写生产 store：{file}")
+        return real_open(file, mode, *args, **kwargs)
+
+    def guarded_os_open(path, flags, *args, **kwargs):
+        if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND) and _in_prod_store(path):
+            raise RuntimeError(f"测试里不许写生产 store：{path}")
+        return real_os_open(path, flags, *args, **kwargs)
+
+    def guarded_rename(src, dst, *args, **kwargs):
+        if _in_prod_store(src) or _in_prod_store(dst):
+            raise RuntimeError(f"测试里不许改名生产 store 里的文件：{src} → {dst}")
+        return real_rename(src, dst, *args, **kwargs)
+
+    def guarded_replace(src, dst, *args, **kwargs):
+        if _in_prod_store(src) or _in_prod_store(dst):
+            raise RuntimeError(f"测试里不许覆盖生产 store 里的文件：{src} → {dst}")
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", guarded_open)
+    monkeypatch.setattr(io, "open", guarded_open)
+    monkeypatch.setattr(os, "open", guarded_os_open)
+    monkeypatch.setattr(os, "rename", guarded_rename)
+    monkeypatch.setattr(os, "replace", guarded_replace)
+
+
+def test_guard_script_is_sandboxed_on_load(tmp_path):
+    # 闸 1：没经过任何布置，脚本的数据目录就不在生产 store
+    assert not _in_prod_store(mod.STORE)
+    assert _in_prod_store("/home/ubuntu/fmdata/store/market/cboe_iv_surface/iv_surface_summary.csv")
+
+
+def test_guard_writes_into_production_store_are_refused(tmp_path):
+    target = PROD_STORE + "market/cboe_iv_surface/iv_surface_summary.csv"
+    with pytest.raises(RuntimeError, match="不许写生产 store"):
+        open(target, "w")
+    with pytest.raises(RuntimeError, match="不许写生产 store"):
+        Path(target).write_text("x")              # io.open 那条路
+    with pytest.raises(RuntimeError, match="不许改名"):
+        os.rename(tmp_path / "a.csv", target)
+    with pytest.raises(RuntimeError, match="不许覆盖"):
+        os.replace(tmp_path / "a.csv", target)
+    with pytest.raises(RuntimeError, match="不许写生产 store"):
+        os.open(target, os.O_WRONLY | os.O_TRUNC)
+    assert not Path(target).exists() or Path(target).stat().st_size > 1000000   # 没被写小
 
 
 @pytest.fixture(autouse=True)
@@ -83,14 +161,15 @@ def test_stale_frozen_payload_flagged(capsys):
 
 def test_run_header_single_line(capsys):
     run_start, expected = mod.print_run_header()
-    out = capsys.readouterr().out.strip()
+    lines = capsys.readouterr().out.strip().split("\n")
+    out = lines[-1]                        # 日历不可用的提示（如果有）排在前面，运行头是最后这一行
+    assert len(lines) == 1 or lines[0].startswith("[calendar]")
     assert out.startswith("=== run_start=")
     assert out.endswith(" ===")
     assert f"expected_us_trade_date={expected}" in out
     # run_start 为 UTC ISO 形态, 且与 expected 同源 (us_trade_date 能解析)
     assert "T" in run_start
     assert mod.us_trade_date(run_start) == expected
-    assert out.count("\n") == 0
 
 
 # ---------- B. 日档防冲 ----------
@@ -220,13 +299,14 @@ def test_cal_expected_unavailable_falls_back_to_old_rule(tmp_path, monkeypatch):
     assert mod.expected_us_trade_date(dt.datetime(2026, 11, 26, 14, 0, tzinfo=dt.timezone.utc)) == "20261126"
 
 
-def test_cal_unavailable_notice_once_on_stderr(tmp_path, monkeypatch, capsys):
+def test_cal_unavailable_notice_once_on_stdout(tmp_path, monkeypatch, capsys):
+    # 2026-12-08 起脚本的全部输出都走 stdout（cron 告警截的是合并日志的末尾，stderr 的行会排在前面）
     now = dt.datetime(2026, 11, 26, 14, 0, tzinfo=dt.timezone.utc)
     assert mod.calendar_expected_us_trade_date(now) is None
     assert mod.calendar_expected_us_trade_date(now) is None
     captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err.count("[calendar] 交易日历不可用，按原逻辑执行") == 1
+    assert captured.err == ""
+    assert captured.out.count("[calendar] 交易日历不可用，按原逻辑执行") == 1
 
 
 # ---------- E. main() 日历闸门 ----------
@@ -250,7 +330,7 @@ def _gate_setup(monkeypatch, tmp_path, cal_value, refuse="runtime"):
     monkeypatch.delenv("FMDATA_PARAMS", raising=False)
     calls = []
 
-    def stub_fetch_chain(ticker, timeout=60, retries=2):
+    def stub_fetch_chain(ticker, timeout=60, fetcher=None):
         calls.append(ticker)
         if refuse == "assert":
             raise AssertionError("不应调上游")
@@ -493,3 +573,244 @@ def test_use_fallback_keeps_cboe_when_nasdaq_fails(monkeypatch, capsys):
     _stub_nasdaq(monkeypatch, _info("Mar 9, 2027 6:40 PM ET", "$145.20", None), _chain_rows())   # 没有常规收盘
     assert mod.use_fallback("KLAC", _CBOE, "20270309") is _CBOE
     assert "Nasdaq 没取到" in capsys.readouterr().out
+
+
+# ---------- F. 和日线脚本共用的那一层 (cboe_fetch, 2026-12-08 对齐) ----------
+# 以前日线脚本有的规矩这里没有：限流退避、被拖慢时不干等、交易日过滤。现在两边共用 cboe_fetch.py。
+# cf 是脚本加载时 import 进来的那一份（和脚本同一个目录）。
+
+cf = sys.modules["cboe_fetch"]
+IV_GOOD = b'{"timestamp": "2026-11-25 22:10:00", "data": {"close": 1.0, "options": [{"option": "x"}]}}'
+
+
+class _Resp:
+    def __init__(self, body: bytes):
+        self._body = body
+
+    def read(self, n=None):                # 共用那一层是分块读的（边收边看速度）；不分块的读法也留着
+        out, self._body = (self._body, b"") if n is None else (self._body[:n], self._body[n:])
+        return out
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class _Trickle(_Resp):
+    """把一份文件拖慢了给：每读一块给 piece 字节、假时钟往前走 1 秒（piece=1024 就是 1 KB/s）。"""
+
+    def __init__(self, body: bytes, piece: int, clock: dict):
+        super().__init__(body)
+        self._piece, self._clock = piece, clock
+
+    def read(self, n=None):
+        self._clock["now"] += 1.0
+        out, self._body = self._body[:self._piece], self._body[self._piece:]
+        return out
+
+
+def _http_error(code, retry_after=None):
+    hdrs = email.message.Message()
+    if retry_after:
+        hdrs["Retry-After"] = retry_after
+    return urllib.error.HTTPError("https://example.invalid/x.json", code, "x", hdrs, None)
+
+
+def _stub_upstream(monkeypatch, outcomes):
+    """outcomes 依次是每次请求的结果：bytes = 响应体，异常 = 抛出；用完后重复最后一个。返回请求过的地址。"""
+    calls = []
+
+    def fake_urlopen(req, timeout=None):
+        calls.append(req.full_url)
+        outcome = outcomes[min(len(calls) - 1, len(outcomes) - 1)]
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome if isinstance(outcome, _Resp) else _Resp(outcome)   # _Trickle 也是响应
+
+    monkeypatch.setattr(cf.urllib.request, "urlopen", fake_urlopen)
+    return calls
+
+
+def _no_sleep(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+    return sleeps
+
+
+def _fetcher():
+    return cf.Fetcher(cf.RetryBudget(1000), log=lambda *a, **k: None)
+
+
+def _fake_clock(monkeypatch, start=1000.0):
+    clock = {"now": start}
+    monkeypatch.setattr(time, "monotonic", lambda: clock["now"])
+    return clock
+
+
+def test_fetch_chain_retries_429_with_backoff(monkeypatch):
+    # 12-04、12-07 两天的 06:07 班次 RUT 都被 429：原先隔 2 秒重试一次就放弃，现在等 15 / 30 / 60 / 60 秒
+    calls = _stub_upstream(monkeypatch, [_http_error(429), _http_error(429), IV_GOOD])
+    sleeps = _no_sleep(monkeypatch)
+    assert mod.fetch_chain("RUT", fetcher=_fetcher())["data"]["options"]
+    assert [c.rsplit("/", 1)[-1] for c in calls] == ["_RUT.json"] * 3   # 指数先试带下划线的正名
+    assert sleeps == [15, 30]
+
+
+def test_fetch_chain_waits_out_origin_403_and_then_bare_name_fails_fast(monkeypatch):
+    # 源站一时拒掉的 403（正文 AccessDenied）按限流等 15 秒；别的 403 还是快试两次就换下一个写法
+    denied = urllib.error.HTTPError("https://example.invalid/x.json", 403, "Forbidden",
+                                    email.message.Message(), io.BytesIO(b"<Error><Code>AccessDenied</Code></Error>"))
+    calls = _stub_upstream(monkeypatch, [denied, _http_error(403), _http_error(403), _http_error(403), IV_GOOD])
+    sleeps = _no_sleep(monkeypatch)
+    assert mod.fetch_chain("RUT", fetcher=_fetcher())["data"]["options"]
+    assert [c.rsplit("/", 1)[-1] for c in calls] == ["_RUT.json"] * 3 + ["RUT.json"] * 2
+    assert sleeps == [15, 4, 2]           # _RUT：等 15 秒后换成了别的 403，已是第 2 次尝试、再等 4 秒就放弃 → 改试裸名：2 秒后取到
+
+
+def test_fetch_chain_gives_up_when_cboe_trickles(monkeypatch):
+    # 1 KB/s 地给（限流时的样子，白天点名重跑就是这样卡住的）：收了 15 秒平均还不到 4 KB/s → 这一次不要了，只再试一次
+    clock = _fake_clock(monkeypatch)
+    calls = _stub_upstream(monkeypatch, [_Trickle(b"x" * (200 * 1024) + IV_GOOD, 1024, clock)])
+    sleeps = _no_sleep(monkeypatch)
+    with pytest.raises(RuntimeError, match="all variants failed for NVDA: 第一个字节到了以后收了 15 秒.*Cboe 在拖慢"):
+        mod.fetch_chain("NVDA", fetcher=_fetcher())
+    assert len(calls) == 2 and sleeps == [15]
+
+
+def test_fetch_chain_passes_the_abort_signal_to_the_caller(monkeypatch):
+    # 连着第二只都因拖慢失败：整班停下的信号原样往上传，指数也不再试别的写法
+    clock = _fake_clock(monkeypatch)
+    calls = _stub_upstream(monkeypatch, [_Trickle(b"x" * (200 * 1024) + IV_GOOD, 1024, clock)])
+    _no_sleep(monkeypatch)
+    fetcher = _fetcher()
+    with pytest.raises(RuntimeError, match="拖慢"):
+        mod.fetch_chain("SPY", fetcher=fetcher)
+    with pytest.raises(cf.AbortRun, match="fetch aborted for _RUT: .*整班停下"):
+        mod.fetch_chain("RUT", fetcher=fetcher)
+    assert [c.rsplit("/", 1)[-1] for c in calls] == ["SPY.json"] * 2 + ["_RUT.json"] * 2
+
+
+def test_fetch_chain_empty_options_is_retried(monkeypatch):
+    calls = _stub_upstream(monkeypatch, [b'{"timestamp": "x", "data": {"options": []}}', IV_GOOD])
+    sleeps = _no_sleep(monkeypatch)
+    assert mod.fetch_chain("SPY", fetcher=_fetcher())["data"]["options"]
+    assert len(calls) == 2 and sleeps == [15]
+
+
+def test_us_trade_date_moves_weekend_and_holiday_dates_to_the_prior_session(tmp_path, monkeypatch):
+    # 日历：11-20、11-23～11-25、11-27 开市（11-26 感恩节、周末休市）
+    _use_calendar(monkeypatch, tmp_path, *THANKSGIVING_CAL)
+    assert mod.us_trade_date("2026-11-23 02:53:17") == "20261120"    # UTC 周一凌晨 → 自然日规则是周日 11-22 → 周五
+    assert mod.us_trade_date("2026-11-21 23:02:00") == "20261120"    # UTC 周六晚 → 周六 → 周五（11-07 周六那期就是这么来的）
+    assert mod.us_trade_date("2026-11-27 01:04:00") == "20261125"    # 凌晨 → 感恩节 11-26 → 前一个交易日
+    assert mod.us_trade_date("2026-11-27 22:10:00") == "20261127"    # 交易日照旧
+    assert mod.us_trade_date("1999-12-31 22:00:00") == "19991231"    # 日历范围外的日子原样保留
+
+
+def test_us_trade_date_keeps_the_natural_rule_when_calendar_unavailable():
+    # autouse fixture 已把日历指到不存在路径
+    assert mod.us_trade_date("2026-11-22 23:00:00") == "20261122"
+
+
+def _cum_rows(path):
+    with open(path, newline="", encoding="utf-8") as fh:
+        return list(csv.DictReader(fh))
+
+
+def test_append_cumulative_drops_snapshots_dated_on_non_trading_days(tmp_path, monkeypatch, capsys):
+    p = tmp_path / "cum.csv"
+    mod.append_cumulative([_row(snapshot_date="20261120", ticker="A"), _row(snapshot_date="20261120", ticker="B", tenor_bucket="60"),
+                           _row(snapshot_date="20261122", ticker="A")], p)       # 日历关着时先写进去（改前的脚本就是这么写的）
+    assert len(_cum_rows(p)) == 3
+    _use_calendar(monkeypatch, tmp_path, *THANKSGIVING_CAL)
+    mod.append_cumulative([_row(snapshot_date="20261123", ticker="A"), _row(snapshot_date="20261121", ticker="C")], p)
+    assert sorted(r["snapshot_date"] + r["ticker"] for r in _cum_rows(p)) == ["20261120A", "20261120B", "20261123A"]
+    assert "累计表丢掉 2 行不在美股交易日上的快照" in capsys.readouterr().out   # 表里原有的一行 + 这次的一行
+
+
+def test_append_cumulative_keeps_everything_when_calendar_cannot_tell(tmp_path, capsys):
+    p = tmp_path / "cum.csv"
+    mod.append_cumulative([_row(snapshot_date="20261122", ticker="A")], p)
+    assert len(_cum_rows(p)) == 1
+    assert "丢掉" not in capsys.readouterr().out
+
+
+# ---------- G. main()：期望交易日缺一只就告警、整班停下 (2026-12-08) ----------
+
+def _opt(ticker, cp):
+    return {"option": f"{ticker:<6}270219{cp}00035000", "iv": 0.3, "delta": 0.5 if cp == "C" else -0.5,
+            "open_interest": 10, "volume": 1}
+
+
+def _chain(ticker, ts):
+    return {"timestamp": ts, "data": {"close": 100.0, "iv30": 25.0, "options": [_opt(ticker, "C"), _opt(ticker, "P")]}}
+
+
+def _main_setup(monkeypatch, tmp_path, cal_value, stale=(), fail=(), abort_at=None):
+    """main() 公共布置：STORE、日历助手、sleep、点名三只；fetch_chain 换成桩 —— stale 里的回 11-20 的旧链，
+    fail 里的请求失败，abort_at 那一只抛整班停下的信号。替代源另有一节测，这里不换。"""
+    monkeypatch.setattr(mod, "STORE", tmp_path)
+    monkeypatch.setattr(mod, "calendar_expected_us_trade_date",
+                        (lambda *a, **k: cal_value) if cal_value else (lambda *a, **k: None))
+    monkeypatch.setattr(mod, "use_fallback", lambda ticker, payload, expected: payload)
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    monkeypatch.setattr(mod, "print_run_header", lambda: ("2026-11-25T22:07:00Z", "20261125"))   # 期望交易日钉死，不看跑测试的时刻
+    monkeypatch.setenv("FMDATA_PARAMS", '{"tickers": ["SPY", "QQQ", "RUT"]}')
+
+    def stub(ticker, timeout=60, fetcher=None):
+        if ticker == abort_at:
+            raise cf.AbortRun(f"fetch aborted for {ticker}: 收了 15 秒只到 16 KB（连续 2 只都这样，整班停下）")
+        if ticker in fail:
+            raise RuntimeError(f"all variants failed for {ticker}: HTTPError: HTTP Error 403: Forbidden")
+        if ticker in stale:
+            return _chain(ticker, "2026-11-20 22:10:00")
+        return _chain(ticker, "2026-11-25 22:10:00")
+
+    monkeypatch.setattr(mod, "fetch_chain", stub)
+
+
+def test_main_exits_zero_when_every_ticker_has_the_expected_session(tmp_path, monkeypatch, capsys):
+    _main_setup(monkeypatch, tmp_path, "20261125")
+    assert mod.main() == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""                                   # 全在 stdout（cron 告警截的是合并日志的末尾）
+    assert "tickers_ok=3/3 fresh=3 stale=0 fallback=0" in captured.out
+    assert "missing tickers" not in captured.out
+    assert (tmp_path / "summary_20261125.csv").exists() and (tmp_path / "iv_surface_summary.csv").exists()
+    assert (tmp_path / "raw" / "SPY_20261125.json.gz").exists()
+
+
+def test_main_alerts_when_one_ticker_is_stale(tmp_path, monkeypatch, capsys):
+    # 原先「失败超过 20% 才告警」：Cboe 停更又换不了源的那一只不吭声，12-04、12-07 的缺口就这样悄悄过去
+    _main_setup(monkeypatch, tmp_path, "20261125", stale={"RUT"})
+    assert mod.main() == 1
+    lines = capsys.readouterr().out.strip().split("\n")
+    assert "tickers_ok=3/3 fresh=2 stale=1 fallback=0" in lines[-2]
+    assert lines[-1] == "missing tickers (1): RUT｜RUT 停在 20261120"
+
+
+def test_main_counts_request_failures_as_missing(tmp_path, monkeypatch, capsys):
+    _main_setup(monkeypatch, tmp_path, "20261125", fail={"QQQ"})
+    assert mod.main() == 1
+    assert capsys.readouterr().out.strip().split("\n")[-1] == "missing tickers (1): QQQ｜请求失败"
+
+
+def test_main_keeps_the_old_rule_when_calendar_unavailable(tmp_path, monkeypatch, capsys):
+    # 日历不可用：期望日本身就算不准，照旧只看请求失败的比例（一只停更不告警）
+    _main_setup(monkeypatch, tmp_path, None, stale={"RUT"})
+    assert mod.main() == 0
+    out = capsys.readouterr().out
+    assert "missing tickers (1): RUT｜RUT 停在 20261120" in out        # 日志里照样列出来，只是不告警
+
+
+def test_main_returns_error_when_the_run_is_aborted(tmp_path, monkeypatch, capsys):
+    _main_setup(monkeypatch, tmp_path, "20261125", abort_at="QQQ")
+    assert mod.main() == 1
+    out = capsys.readouterr().out
+    lines = out.strip().split("\n")
+    assert "没轮到的 1 只等下一班" in out
+    assert "tickers_ok=1/3 fresh=1 stale=0 fallback=0 not_tried=1" in lines[-2]
+    assert lines[-1] == "missing tickers (2): QQQ, RUT｜请求失败｜整班停下，另有 1 只没轮到"
+    assert (tmp_path / "raw" / "RUT_20261125.json.gz").exists() is False   # 没轮到的不写
