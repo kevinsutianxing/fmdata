@@ -1,23 +1,88 @@
-"""fetch_cboe_historical 日历跳过逻辑离线单元测试 (2026-11-27)。
+"""fetch_cboe_historical 离线单元测试（2026-11-27 立；2026-12-08 改增量闸门、加限流退避时重写）。
 
-覆盖: main() 日历闸门 (全部默认标的到最近已收盘交易日 → 跳过不调上游;
-落后/表不存在/日历不可用/点名标的 → 照抓)、latest_date_by_symbol、
-calendar_expected_us_trade_date 助手 (含日历不可用回退)。
-全离线: fetch_history 一律打桩, 不发网络请求, STORE/SUMMARY_PATH 全指临时目录。
+覆盖: 增量闸门（只取本地还没到「上游应已有」那个交易日的标的，个股 / ETF 和指数各算各的；
+全部已到 → 不调上游、汇总表内容不变但重写一遍；点名 / 日历不可用 → 全部照取）、
+expected_available_date 助手、
+fetch_history 的退避重试（429 / Retry-After / 5xx / 非 JSON / 空数据 / 其它错误 / 额度用完）、
+latest_date_by_symbol、部分失败时保留成功的、末行列出失败的标的和原因。
+全离线: urlopen 和 fetch_history 一律打桩，不发网络请求，STORE/SUMMARY_PATH 全指临时目录。
+
+🔴 这个文件碰不到生产数据，靠下面两道闸（2026-12-08 立：当天一版测试把生产汇总表覆盖成了
+42 行假数据，19 分钟后重取全史才恢复）：
+  1. 脚本一加载完，就把它的 STORE / SUMMARY_PATH 换成临时目录——后面的用例不管先写什么，
+     写的都是临时目录；
+  2. 每个用例期间，往 /data/fmdata/store 下写文件的调用（open / os.open / rename / replace）
+     一律报错。别的测试文件要套用，把这两段原样抄过去，或等仓库级的 conftest 护栏。
 """
+import builtins
 import csv
 import datetime as dt
+import email.message
 import importlib.util
+import io
 import os
+import tempfile
+import time
+import urllib.error
 from pathlib import Path
 
 import pytest
 
 SCRIPT = Path(os.environ.get("CBOE_HIST_SCRIPT") or "/data/fmdata/store/scripts/fetch_cboe_historical.py")
+PROD_STORE = "/data/fmdata/store/"          # ~/fmdata 是它的符号链接，路径先 resolve 再比
 
 _spec = importlib.util.spec_from_file_location("fetch_cboe_historical", SCRIPT)
 mod = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(mod)  # 顶层只有常量与函数定义, __main__ 保护, 无副作用
+
+_SANDBOX = tempfile.TemporaryDirectory(prefix="fetch_cboe_historical-test-")
+mod.STORE = Path(_SANDBOX.name)                              # 闸 1：从这一行起只能写临时目录
+mod.SUMMARY_PATH = Path(_SANDBOX.name) / "cboe_historical_summary.csv"
+
+
+def _in_prod_store(path) -> bool:
+    try:
+        return os.path.realpath(os.fsdecode(path)).startswith(PROD_STORE)
+    except TypeError:                                    # 文件描述符之类：不是路径
+        return False
+
+
+@pytest.fixture(autouse=True)
+def _no_writes_into_production_store(monkeypatch):
+    """闸 2：用例期间往生产 store 里写（含改名进去）一律报错。"""
+    real_open, real_os_open = builtins.open, os.open
+    real_rename, real_replace = os.rename, os.replace
+
+    def guarded_open(file, mode="r", *args, **kwargs):
+        if any(ch in mode for ch in "wax+") and _in_prod_store(file):
+            raise RuntimeError(f"测试里不许写生产 store：{file}")
+        return real_open(file, mode, *args, **kwargs)
+
+    def guarded_os_open(path, flags, *args, **kwargs):
+        if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND) and _in_prod_store(path):
+            raise RuntimeError(f"测试里不许写生产 store：{path}")
+        return real_os_open(path, flags, *args, **kwargs)
+
+    def guarded_rename(src, dst, *args, **kwargs):
+        if _in_prod_store(src) or _in_prod_store(dst):
+            raise RuntimeError(f"测试里不许改名生产 store 里的文件：{src} → {dst}")
+        return real_rename(src, dst, *args, **kwargs)
+
+    def guarded_replace(src, dst, *args, **kwargs):
+        if _in_prod_store(src) or _in_prod_store(dst):
+            raise RuntimeError(f"测试里不许覆盖生产 store 里的文件：{src} → {dst}")
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", guarded_open)
+    monkeypatch.setattr(io, "open", guarded_open)
+    monkeypatch.setattr(os, "open", guarded_os_open)
+    monkeypatch.setattr(os, "rename", guarded_rename)
+    monkeypatch.setattr(os, "replace", guarded_replace)
+
+# 11-23 周一 ～ 12-02 周三，缺 11-26（感恩节休市）；11-27 提前收盘
+CAL_DAYS = ["2026-11-23", "2026-11-24", "2026-11-25", "2026-11-27",
+            "2026-11-30", "2026-12-01", "2026-12-02"]
+UTC = dt.timezone.utc
 
 
 @pytest.fixture(autouse=True)
@@ -41,84 +106,315 @@ def _write_summary(path: Path, dates_by_symbol: dict) -> None:
             w.writerow([sym, d, 1, 1, 1, 1, 1000, "2026-11-25T22:00:00Z"])
 
 
-def _full_summary(path: Path, date="2026-11-25") -> None:
-    _write_summary(path, {t: date for t in mod.DEFAULT_TICKERS})
+def _all_at(date: str) -> dict:
+    return {t: date for t in mod.DEFAULT_TICKERS}
 
 
-def _setup_main(monkeypatch, tmp_path, cal_value, refuse="runtime"):
-    """main() 闸门公共布置: STORE/SUMMARY_PATH/助手/sleep/FMDATA_PARAMS + 记录调用的桩。"""
+def _payload(date="2026-11-26"):
+    return {"timestamp": f"{date} 12:18:27",
+            "data": [{"date": date, "open": "1", "high": "1", "low": "1", "close": "1", "volume": "10"}]}
+
+
+def _setup_main(monkeypatch, tmp_path, expected, fail=(), last_date="2026-11-26"):
+    """main() 公共布置: STORE/SUMMARY_PATH/闸门助手/sleep/FMDATA_PARAMS + 记录调用的桩。
+    expected 是 expected_available_date 的返回值 (None = 日历不可用)；写成 {"stock": …, "index": …}
+    时两类各用各的。fail 里的标的取失败，其余回一行 last_date 的数据。
+    返回 (取了哪些标的, 每次等了几秒)。"""
     monkeypatch.setattr(mod, "STORE", tmp_path)
-    monkeypatch.setattr(mod, "calendar_expected_us_trade_date",
-                        (lambda *a, **k: cal_value) if cal_value else (lambda *a, **k: None))
-    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    monkeypatch.setattr(mod, "SUMMARY_PATH", tmp_path / "summary.csv")
+    monkeypatch.setattr(mod, "expected_available_date",
+                        lambda kind, *a, **k: expected[kind] if isinstance(expected, dict) else expected)
+    calls, sleeps = [], []
+    monkeypatch.setattr(mod.time, "sleep", sleeps.append)
     monkeypatch.delenv("FMDATA_PARAMS", raising=False)
-    calls = []
 
-    def stub_fetch_history(ticker, timeout=60, retries=2):
+    def stub_fetch_history(ticker, budget=None):
         calls.append(ticker)
-        if refuse == "assert":
-            raise AssertionError("不应调上游")
-        raise RuntimeError("stub")
+        if ticker in fail:
+            raise RuntimeError(f"fetch failed for {ticker}: HTTPError: HTTP Error 429: Too Many Requests")
+        return _payload(last_date)
 
     monkeypatch.setattr(mod, "fetch_history", stub_fetch_history)
+    return calls, sleeps
+
+
+# ---------- 两道闸各自管用 ----------
+
+def test_guard_script_is_sandboxed_on_load():
+    # 没经过任何布置就读写 mod.SUMMARY_PATH：落点必须在临时目录，不在生产 store
+    assert not _in_prod_store(mod.SUMMARY_PATH)
+    _write_summary(mod.SUMMARY_PATH, {"SPY": "2026-11-25"})
+    assert mod.latest_date_by_symbol(mod.SUMMARY_PATH) == {"SPY": "2026-11-25"}
+
+
+def test_guard_writes_into_production_store_are_refused(tmp_path):
+    target = PROD_STORE + "market/cboe_historical/cboe_historical_summary.csv"
+    assert _in_prod_store("/home/ubuntu/fmdata/store/market/x.csv")      # 经符号链接写的也认得
+    assert not _in_prod_store(str(tmp_path / "x.csv"))
+    with pytest.raises(RuntimeError, match="不许写生产 store"):
+        open(target, "w")
+    with pytest.raises(RuntimeError, match="不许写生产 store"):
+        open("/home/ubuntu/fmdata/store/market/cboe_historical/cboe_historical_summary.csv", "w")
+    with pytest.raises(RuntimeError, match="不许写生产 store"):
+        Path(target).write_text("x")              # io.open 那条路
+    with pytest.raises(RuntimeError, match="不许改名"):
+        os.rename(tmp_path / "a.csv", target)
+    with pytest.raises(RuntimeError, match="不许覆盖"):
+        os.replace(tmp_path / "a.csv", target)
+    with pytest.raises(RuntimeError, match="不许写生产 store"):
+        os.open(target, os.O_WRONLY | os.O_TRUNC)
+    assert not Path(target).exists() or Path(target).stat().st_size > 1000000   # 没被写小
+
+
+# ---------- main() 增量闸门 ----------
+
+def test_main_skips_when_all_defaults_already_there(tmp_path, monkeypatch, capsys):
+    calls, sleeps = _setup_main(monkeypatch, tmp_path, "2026-11-25")
+    summary = mod.SUMMARY_PATH
+    _write_summary(summary, _all_at("2026-11-25"))
+    mod.upsert_cumulative([], summary)               # 和生产一样：文件由 upsert 写出（已排序）
+    before = summary.read_bytes()
+    old = time.time() - 3600
+    os.utime(summary, (old, old))
+    rc = mod.main()
+    assert rc == 0
+    assert calls == [] and sleeps == []
+    assert summary.read_bytes() == before            # 内容不变
+    assert os.path.getmtime(summary) > old           # 但重写了一遍（治理按修改时间看这班跑没跑）
+    out = capsys.readouterr().out
+    assert "[calendar]" in out and "42/42" in out
+
+
+def test_main_fetches_only_the_symbols_behind(tmp_path, monkeypatch, capsys):
+    dates = dict(_all_at("2026-11-25"), AAPL="2026-11-24", MSFT="2026-11-23")
+    calls, sleeps = _setup_main(monkeypatch, tmp_path, "2026-11-25", fail={"AAPL"})
+    _write_summary(mod.SUMMARY_PATH, dates)
+    rc = mod.main()
+    assert calls == ["MSFT", "AAPL"]                 # 只取落后的两只，按 DEFAULT_TICKERS 的顺序
+    assert len(sleeps) == 1 and 3.0 < sleeps[0] <= 3.5   # 只有取成功的那只后面停一下，补足「至少隔 3.5 秒」
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert "40 只已到、跳过，只取 2 只" in out
+    assert mod.latest_date_by_symbol(mod.SUMMARY_PATH)["MSFT"] == "2026-11-26"
+    assert mod.latest_date_by_symbol(mod.SUMMARY_PATH)["SPY"] == "2026-11-25"   # 没动的原样保留
+
+
+def test_main_stock_and_index_have_their_own_dates(tmp_path, monkeypatch, capsys):
+    # 指数比个股早一天出：只有 6 个指数该取
+    calls, _ = _setup_main(monkeypatch, tmp_path, {"stock": "2026-11-25", "index": "2026-11-26"})
+    _write_summary(mod.SUMMARY_PATH, _all_at("2026-11-25"))
+    assert mod.main() == 0
+    assert calls == [t for t in mod.DEFAULT_TICKERS if t.startswith("_")]      # 6 个指数
+    out = capsys.readouterr().out
+    assert "个股 / ETF 2026-11-25、指数 2026-11-26" in out
+    assert "36 只已到、跳过，只取 6 只" in out
+    assert mod.latest_date_by_symbol(mod.SUMMARY_PATH)["_VIX"] == "2026-11-26"
+    assert mod.latest_date_by_symbol(mod.SUMMARY_PATH)["SPY"] == "2026-11-25"
+
+
+def test_main_fetches_all_when_either_date_unavailable(tmp_path, monkeypatch):
+    # 任何一类算不出「应该已经有」的日期，就退回全部照取
+    calls, _ = _setup_main(monkeypatch, tmp_path, {"stock": "2026-11-25", "index": None})
+    _write_summary(mod.SUMMARY_PATH, _all_at("2026-11-25"))
+    assert mod.main() == 0
+    assert calls == mod.DEFAULT_TICKERS
+
+
+def test_main_no_alert_when_upstream_still_behind(tmp_path, monkeypatch, capsys):
+    # 该取的取到了，但上游还没出到那一天：不算失败（数据落不落后由 08:40 / 08:50 的看门狗判）
+    calls, _ = _setup_main(monkeypatch, tmp_path, "2026-11-25", last_date="2026-11-24")
+    _write_summary(mod.SUMMARY_PATH, dict(_all_at("2026-11-25"), AAPL="2026-11-24"))
+    assert mod.main() == 0
+    assert calls == ["AAPL"]
+    assert "tickers_ok=1/1" in capsys.readouterr().out
+
+
+def test_main_fetches_when_summary_missing(tmp_path, monkeypatch):
+    calls, _ = _setup_main(monkeypatch, tmp_path, "2026-11-25")
+    assert mod.main() == 0
+    assert calls == mod.DEFAULT_TICKERS             # 表不存在：42 只全取
+
+
+def test_main_fetches_when_calendar_unavailable(tmp_path, monkeypatch):
+    # 助手返回 None → 行为与改前相同 (表齐全也照抓)
+    calls, _ = _setup_main(monkeypatch, tmp_path, None)
+    _write_summary(mod.SUMMARY_PATH, _all_at("2026-11-25"))
+    assert mod.main() == 0
+    assert calls == mod.DEFAULT_TICKERS
+
+
+def test_main_fetches_when_named_tickers_given(tmp_path, monkeypatch):
+    # 点名标的 = 调用方明确要数据, 闸门不生效 (表已经齐了也真抓)
+    calls, _ = _setup_main(monkeypatch, tmp_path, "2026-11-25")
+    _write_summary(mod.SUMMARY_PATH, _all_at("2026-11-25"))
+    monkeypatch.setenv("FMDATA_PARAMS", '{"tickers": ["aapl", "MSFT"]}')
+    assert mod.main() == 0
+    assert calls == ["AAPL", "MSFT"]
+
+
+# ---------- expected_available_date 助手 ----------
+
+def test_expected_available_date_follows_cboe_publish_schedule(tmp_path, monkeypatch):
+    cal = tmp_path / "cal.csv"
+    _write_calendar(cal, CAL_DAYS, early=("2026-11-27",))
+    monkeypatch.setenv("TRADING_CALENDAR_CSV", str(cal))
+    stock = lambda h, m, d=25: mod.expected_available_date("stock", dt.datetime(2026, 11, d, h, m, tzinfo=UTC))
+    index = lambda h, m, d=25: mod.expected_available_date("index", dt.datetime(2026, 11, d, h, m, tzinfo=UTC))
+    # 周三 09:33 / 17:09（美东）= 22:33 那班 / 次日 06:09 那班：两类都到周二
+    assert stock(14, 33) == stock(22, 9) == "2026-11-24"
+    assert index(14, 33) == index(22, 9) == "2026-11-24"
+    # 个股：周三 07:30（美东，当天的文件还没出）→ 算周二出的那份 → 周一
+    assert stock(12, 30) == "2026-11-23"
+    # 指数：周三 19:10（美东）还不算周三的；20:30 才算
+    assert index(0, 10, d=26) == "2026-11-24"           # 周二 19:10 美东
+    assert index(1, 30, d=26) == "2026-11-25"           # 周二 20:30 美东
+    # 周六 09:33（美东）: 个股 → 周五（提前收盘也是开市日）出的那份 → 周三（周四是感恩节）；指数 → 周五
+    assert stock(14, 33, d=28) == "2026-11-25"
+    assert index(14, 33, d=28) == "2026-11-27"
+    # 周六 21:33（美东，周日那班是周日 00:33 美东、同一个道理）: 个股还是周三，指数周五
+    assert stock(2, 33, d=29) == "2026-11-25"
+    assert index(2, 33, d=29) == "2026-11-27"
+    # 周一 17:09（美东）= 周二 06:09 那班 → 都是上周五
+    assert stock(22, 9, d=30) == "2026-11-27"
+    assert index(22, 9, d=30) == "2026-11-27"
+
+
+def test_expected_available_date_naive_now_is_utc(tmp_path, monkeypatch):
+    cal = tmp_path / "cal.csv"
+    _write_calendar(cal, CAL_DAYS)
+    monkeypatch.setenv("TRADING_CALENDAR_CSV", str(cal))
+    assert mod.expected_available_date("stock", dt.datetime(2026, 11, 25, 14, 33)) == "2026-11-24"
+
+
+def test_expected_available_date_unavailable_returns_none(tmp_path, monkeypatch):
+    # autouse fixture 已把日历指到不存在路径
+    assert mod.expected_available_date("stock", dt.datetime(2026, 11, 26, 22, 7, tzinfo=UTC)) is None
+    assert mod.expected_available_date("index", dt.datetime(2026, 11, 26, 22, 7, tzinfo=UTC)) is None
+
+
+# ---------- 相邻两次请求的间隔 ----------
+
+def test_pause_left_fills_up_to_min_spacing(monkeypatch):
+    clock = {"now": 100.0}
+    monkeypatch.setattr(mod.time, "monotonic", lambda: clock["now"])
+    clock["now"] = 101.0                                   # 取了 1 秒 → 再睡 2.5 秒
+    assert mod.pause_left(100.0) == 2.5
+    clock["now"] = 107.0                                   # 取了 7 秒（网络慢）→ 不再等
+    assert mod.pause_left(100.0) == 0.0
+    assert mod.MIN_SPACING_S == 3.5
+
+
+# ---------- fetch_history 退避重试（urlopen 打桩） ----------
+
+GOOD = b'{"timestamp": "2026-12-08 12:18:27", "data": [{"date": "2026-12-08", "open": "1", "high": "1", "low": "1", "close": "1", "volume": "10"}]}'
+
+
+class _Resp:
+    def __init__(self, body: bytes):
+        self._body = body
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _http_error(code, retry_after=None):
+    hdrs = email.message.Message()
+    if retry_after:
+        hdrs["Retry-After"] = retry_after
+    return urllib.error.HTTPError("https://example.invalid/x.json", code, "x", hdrs, None)
+
+
+def _stub_upstream(monkeypatch, outcomes):
+    """outcomes 依次是每次请求的结果: bytes = 响应体, 异常 = 抛出; 用完后重复最后一个。
+    返回记录请求次数的列表。"""
+    calls = []
+
+    def fake_urlopen(req, timeout=None):
+        calls.append(req.full_url)
+        outcome = outcomes[min(len(calls) - 1, len(outcomes) - 1)]
+        if isinstance(outcome, Exception):
+            raise outcome
+        return _Resp(outcome)
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", fake_urlopen)
     return calls
 
 
-# ---------- main() 日历闸门 ----------
-
-def test_main_skips_when_all_defaults_at_latest(tmp_path, monkeypatch, capsys):
-    summary = tmp_path / "summary.csv"
-    _full_summary(summary)
-    monkeypatch.setattr(mod, "SUMMARY_PATH", summary)
-    calls = _setup_main(monkeypatch, tmp_path, "2026-11-25", refuse="assert")
-    rc = mod.main()
-    assert rc == 0
-    assert calls == []
-    out = capsys.readouterr().out
-    assert "[calendar]" in out
-    assert "42/42" in out
+def _no_sleep(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(mod.time, "sleep", sleeps.append)
+    return sleeps
 
 
-def test_main_fetches_when_one_symbol_behind(tmp_path, monkeypatch, capsys):
-    summary = tmp_path / "summary.csv"
-    _full_summary(summary)
-    _write_summary(summary, dict({t: "2026-11-25" for t in mod.DEFAULT_TICKERS}, AAPL="2026-11-24"))
-    monkeypatch.setattr(mod, "SUMMARY_PATH", summary)
-    calls = _setup_main(monkeypatch, tmp_path, "2026-11-25")
-    rc = mod.main()
-    assert calls
-    assert rc == 1
+def test_fetch_history_retries_429_with_backoff(monkeypatch):
+    calls = _stub_upstream(monkeypatch, [_http_error(429), _http_error(429), GOOD])
+    sleeps = _no_sleep(monkeypatch)
+    payload = mod.fetch_history("SPY", budget=mod.RetryBudget(1000))
+    assert payload["timestamp"] == "2026-12-08 12:18:27"
+    assert len(calls) == 3 and calls[0].endswith("/SPY.json")
+    assert sleeps == [15, 30]
 
 
-def test_main_fetches_when_summary_missing(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(mod, "SUMMARY_PATH", tmp_path / "no-such-summary.csv")
-    calls = _setup_main(monkeypatch, tmp_path, "2026-11-25")
-    rc = mod.main()
-    assert calls
-    assert rc == 1
+def test_fetch_history_honours_retry_after(monkeypatch):
+    _stub_upstream(monkeypatch, [_http_error(429, retry_after="45"), GOOD])
+    sleeps = _no_sleep(monkeypatch)
+    assert mod.fetch_history("SPY", budget=mod.RetryBudget(1000))["data"]
+    assert sleeps == [45]
 
 
-def test_main_fetches_when_calendar_unavailable(tmp_path, monkeypatch, capsys):
-    # 助手返回 None → 行为与改前相同 (表齐全也照抓)
-    summary = tmp_path / "summary.csv"
-    _full_summary(summary)
-    monkeypatch.setattr(mod, "SUMMARY_PATH", summary)
-    calls = _setup_main(monkeypatch, tmp_path, None)
-    rc = mod.main()
-    assert calls
-    assert rc == 1
+def test_fetch_history_5xx_uses_long_backoff(monkeypatch):
+    _stub_upstream(monkeypatch, [_http_error(503), GOOD])
+    sleeps = _no_sleep(monkeypatch)
+    assert mod.fetch_history("SPY", budget=mod.RetryBudget(1000))["data"]
+    assert sleeps == [15]
 
 
-def test_main_fetches_when_named_tickers_given(tmp_path, monkeypatch, capsys):
-    # 点名标的 = 调用方明确要数据, 闸门不生效
-    summary = tmp_path / "summary.csv"
-    _full_summary(summary)
-    monkeypatch.setattr(mod, "SUMMARY_PATH", summary)
-    calls = _setup_main(monkeypatch, tmp_path, "2026-11-25")
-    monkeypatch.setenv("FMDATA_PARAMS", '{"tickers": ["AAPL"]}')
-    rc = mod.main()
-    assert calls
-    assert rc == 1
+def test_fetch_history_retries_non_json_body(monkeypatch):
+    _stub_upstream(monkeypatch, [b"", GOOD])         # 指数文件重新生成时回过空 / 非 JSON
+    sleeps = _no_sleep(monkeypatch)
+    assert mod.fetch_history("_RUT", budget=mod.RetryBudget(1000))["data"]
+    assert sleeps == [15]
+
+
+def test_fetch_history_retries_empty_data(monkeypatch):
+    _stub_upstream(monkeypatch, [b'{"timestamp": "x", "data": []}', GOOD])
+    sleeps = _no_sleep(monkeypatch)
+    assert mod.fetch_history("SPY", budget=mod.RetryBudget(1000))["data"]
+    assert sleeps == [15]
+
+
+def test_fetch_history_403_keeps_quick_retries(monkeypatch):
+    calls = _stub_upstream(monkeypatch, [_http_error(403)])
+    sleeps = _no_sleep(monkeypatch)
+    with pytest.raises(RuntimeError, match="HTTPError: HTTP Error 403"):
+        mod.fetch_history("SPY", budget=mod.RetryBudget(1000))
+    assert len(calls) == 3 and sleeps == [2, 4]      # 和改前一样：快试两次就放弃
+
+
+def test_fetch_history_network_error_keeps_quick_retries(monkeypatch):
+    calls = _stub_upstream(monkeypatch, [urllib.error.URLError("timed out")])
+    sleeps = _no_sleep(monkeypatch)
+    with pytest.raises(RuntimeError, match="URLError: <urlopen error timed out>"):
+        mod.fetch_history("SPY", budget=mod.RetryBudget(1000))
+    assert len(calls) == 3 and sleeps == [2, 4]
+
+
+def test_fetch_history_stops_when_budget_used_up(monkeypatch):
+    calls = _stub_upstream(monkeypatch, [_http_error(429)])
+    sleeps = _no_sleep(monkeypatch)
+    budget = mod.RetryBudget(20)
+    with pytest.raises(RuntimeError, match="额度已用完"):
+        mod.fetch_history("SPY", budget=budget)
+    assert len(calls) == 3 and sleeps == [15, 5]     # 第二次只领到剩下的 5 秒，第三次的 60 秒领不到就不试了
+    with pytest.raises(RuntimeError, match="额度已用完"):
+        mod.fetch_history("QQQ", budget=budget)
+    assert len(calls) == 4 and sleeps == [15, 5]     # 后面的标的不再长等
 
 
 # ---------- latest_date_by_symbol ----------
@@ -137,31 +433,16 @@ def test_latest_date_by_symbol_missing_file(tmp_path):
     assert mod.latest_date_by_symbol(tmp_path / "no-such.csv") == {}
 
 
-# ---------- calendar_expected_us_trade_date 助手 ----------
+# ---------- 失败时的产出 ----------
 
-def test_helper_returns_last_closed_session(tmp_path, monkeypatch):
-    cal = tmp_path / "cal.csv"
-    _write_calendar(cal, ["2026-11-23", "2026-11-24", "2026-11-25", "2026-11-27"],
-                    early=("2026-11-27",))
-    monkeypatch.setenv("TRADING_CALENDAR_CSV", str(cal))
-    now = dt.datetime(2026, 11, 26, 22, 7, tzinfo=dt.timezone.utc)  # 11-26 感恩节休市
-    assert mod.calendar_expected_us_trade_date(now) == "2026-11-25"
-
-
-def test_helper_unavailable_returns_none(tmp_path, monkeypatch):
-    # autouse fixture 已把日历指到不存在路径
-    now = dt.datetime(2026, 11, 26, 22, 7, tzinfo=dt.timezone.utc)
-    assert mod.calendar_expected_us_trade_date(now) is None
-
-
-def test_partial_failure_returns_error_but_keeps_successes(tmp_path, monkeypatch):
-    monkeypatch.setenv('FMDATA_PARAMS', '{"tickers": ["AAPL", "MSFT"]}')
-    monkeypatch.setattr(mod, 'STORE', tmp_path)
-    monkeypatch.setattr(mod, 'SUMMARY_PATH', tmp_path / 'summary.csv')
-    monkeypatch.setattr(mod.time, 'sleep', lambda _: None)
-    monkeypatch.setattr(mod, 'fetch_history', lambda ticker: {'ticker': ticker})
-    monkeypatch.setattr(mod, 'parse_rows', lambda payload, ticker, ts: [] if ticker == 'MSFT' else [{'date': '2026-11-27'}])
-    saved = []
-    monkeypatch.setattr(mod, 'upsert_cumulative', lambda rows, path: saved.extend(rows))
-    assert mod.main() == 1
-    assert len(saved) == 1
+def test_partial_failure_returns_error_but_keeps_successes(tmp_path, monkeypatch, capsys):
+    _setup_main(monkeypatch, tmp_path, "2026-11-25", fail={"AAPL", "MSFT"})
+    monkeypatch.setenv("FMDATA_PARAMS", '{"tickers": ["AAPL", "MSFT", "NVDA"]}')   # 布置里会清掉它，所以放在后面
+    rc = mod.main()
+    assert rc == 1
+    assert mod.latest_date_by_symbol(mod.SUMMARY_PATH) == {"NVDA": "2026-11-26"}   # 成功的落盘，失败的没写
+    captured = capsys.readouterr()
+    assert captured.err == ""                       # 全在 stdout（cron 告警截的是 stdout+stderr 合并的日志末尾）
+    lines = captured.out.strip().split("\n")
+    assert lines[-2].endswith("tickers_ok=1/3")
+    assert lines[-1] == "failed tickers (2): AAPL, MSFT｜HTTPError: HTTP Error 429: Too Many Requests ×2"

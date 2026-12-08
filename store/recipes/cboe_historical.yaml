@@ -1,6 +1,6 @@
 name: cboe_historical
 category: overseas
-description: "美股个股/ETF/指数日线全史 (Cboe delayed_quotes/charts/historical) — 42标的(36股/ETF + 指数_RUT/_SPX/_VIX/_VXN/_SKEW/_VVIX, 下划线=CBOE原生命名); 未复权OHLCV原始bar(🔴假日幻影/坏bar原样保留,NYSE日历/坏bar注册表/拆股由消费端GVRM清洗), 幂等累计表按(symbol,date)upsert(后抓覆盖,CBOE修正会传播); 2026-11-21起GVRM统一日线源(直连退役为手动补数); cron 06:09/22:33(周二~六)"
+description: "美股个股/ETF/指数日线全史 (Cboe delayed_quotes/charts/historical) — 42标的(36股/ETF + 指数_RUT/_SPX/_VIX/_VXN/_SKEW/_VVIX, 下划线=CBOE原生命名); 未复权OHLCV原始bar(🔴假日幻影/坏bar原样保留,NYSE日历/坏bar注册表/拆股由消费端GVRM清洗), 幂等累计表按(symbol,date)upsert(后抓覆盖,CBOE修正会传播); 2026-11-21起GVRM统一日线源(直连退役为手动补数); cron 06:09(周二~六)/22:33(周二~五)/13:33(周日); 2026-12-08 起按交易日历只取增量(只取上游应已有而本地还没到的标的, 被限流按 15/30/60/60 秒退避; SZ3-086)"
 file: market/cboe_historical/cboe_historical_summary.csv
 source: agent
 update_freq: daily
