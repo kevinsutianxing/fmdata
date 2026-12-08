@@ -51,6 +51,7 @@ from fmdata.config import STORE_DIR  # noqa: E402
 from fmdata.cb_benchmark import build_market_daily  # official CSI 000832; never equal-weight
 
 MARKET_DIR = STORE_DIR / "market"
+TUSHARE_ROW_CAP = 6000  # tushare 单次调用行数上限；全市场一天触到此值即可能截断，必须报错
 TUSHARE_DATE_FMT = "%Y%m%d"
 PAR = 100.0
 DEFAULT_REDEMPTION = 105.0
@@ -190,6 +191,8 @@ def fetch_stock_panel(fetcher: TushareFetcher, stock_codes: set[str], days: list
             continue
         if df is None or df.empty:
             continue
+        if len(df) >= TUSHARE_ROW_CAP:
+            raise RuntimeError(f"daily {day} 返回 {len(df)} 行，触到 tushare 单次上限 {TUSHARE_ROW_CAP}，可能截断")
         df = df[df["ts_code"].str[:6].isin(wanted)].copy()
         if not df.empty:
             df["stock_code"] = df["ts_code"].str[:6]

@@ -33,6 +33,7 @@ WINDOW_START = "2022-01-01"   # 和原来的 --start 默认值一致；新正股
 GAP_CHECK_DAYS = 120          # 表尾往前这么多自然日里查缺行
 MAX_LAG_DAYS = 30             # 表落后超过这么多交易日：直接整表重建
 MIN_DAY_RATIO = 0.5           # 某天的行数不到近期常态的一半：当上游没出全，不并入
+TUSHARE_ROW_CAP = 6000        # tushare 单次调用行数上限；触到上限说明全市场一天可能截断，必须报错
 CN_TZ = zoneinfo.ZoneInfo("Asia/Shanghai")
 
 
@@ -146,6 +147,8 @@ def fetch_days(fetcher, codes: set[str], days: list[str]) -> pd.DataFrame:
         df = fetcher._call("daily", None, trade_date=_ymd(day))
         if df is None or df.empty:
             continue
+        if len(df) >= TUSHARE_ROW_CAP:
+            raise RuntimeError(f"daily {day} 返回 {len(df)} 行，触到 tushare 单次上限 {TUSHARE_ROW_CAP}，可能截断")
         df = df[df["ts_code"].str[:6].isin(wanted)].copy()
         if not df.empty:
             rows.append(_rows(df))

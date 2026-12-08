@@ -27,7 +27,26 @@ STORE = os.environ.get("FMDATA_STORE", "/home/ubuntu/fmdata/store")
 sys.path.insert(0, "/home/ubuntu/fmdata/store/scripts")   # 统一交易日历 trade_calendar（纯标准库）
 import trade_calendar  # noqa: E402
 
-TOKEN = os.environ.get("TUSHARE_TOKEN", "")
+ENV_FILE = os.environ.get("FMDATA_ENV_FILE", "/home/ubuntu/fmdata/.env")
+
+
+def resolve_token(env_file: str | None = None) -> str:
+    """按顺序取 TUSHARE_TOKEN：先看环境变量，没有再读 fmdata/.env（不把令牌写进源码）。"""
+    tok = os.environ.get("TUSHARE_TOKEN", "").strip()
+    if tok:
+        return tok
+    path = env_file if env_file is not None else ENV_FILE
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                s = line.strip()
+                if s and not s.startswith("#") and "=" in s:
+                    k, _, v = s.partition("=")
+                    if k.strip() == "TUSHARE_TOKEN" and v.strip():
+                        return v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    raise RuntimeError(f"TUSHARE_TOKEN 未设置（环境变量与 {path} 均未找到）")
 
 WINDOW_DAYS = 520        # 窗口取多少个交易日的日线（约两年；见文件头的说明）
 MIN_DAY_RATIO = 0.9      # 某一天名单里的股票到得不足「到得最多的那天」的九成：当上游没出全
@@ -269,7 +288,7 @@ def main() -> int:
         rewrite(out_path)
         return 0
 
-    pro = ts.pro_api(TOKEN)
+    pro = ts.pro_api(resolve_token())
 
     ti_path = os.path.join(STORE, "market", "tech_indicators.csv")
     if not os.path.exists(ti_path):

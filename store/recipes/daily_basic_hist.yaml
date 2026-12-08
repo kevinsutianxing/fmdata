@@ -6,5 +6,7 @@ source: tushare
 update_freq: daily
 fetch:
   func: daily_basic
+  params:
+    trade_date: latest
   date_col: trade_date
   mode: append

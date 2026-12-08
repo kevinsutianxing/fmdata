@@ -167,6 +167,7 @@ def _store_list(*codes):
 
 def _run_main(monkeypatch, tmp_path, pro, *argv):
     """main() 的公共布置：假上游、缓存指到临时目录（绝不碰生产缓存）。"""
+    monkeypatch.setenv("TUSHARE_TOKEN", "dummy-test-token")   # SZ3-108：令牌走环境变量，绝不读真实 .env
     monkeypatch.setattr(mod.ts, "pro_api", lambda token: pro if pro else pytest.fail("不该调上游"))
     monkeypatch.setattr(sys, "argv", ["compute_tech_signals.py", "--cache", str(tmp_path / "bars.parquet"), *argv])
     return mod.main()
@@ -539,3 +540,41 @@ def test_main_without_list_exits_nonzero(tmp_path, monkeypatch):
     out = tmp_path / "t.csv"
     assert _run_main(monkeypatch, tmp_path, FakePro(_market()), "--out", str(out)) == 1
     assert not out.exists() and not (tmp_path / "bars.parquet").exists()
+
+
+# ── 令牌不写死在源码里（SZ3-108）───────────────────────────────────────────
+
+def test_source_has_no_hardcoded_token():
+    import re
+    src = SCRIPT.read_text(encoding="utf-8")
+    assert not re.search(r'^\s*TOKEN\s*=\s*["\']', src, re.M)
+    assert not re.search(r'["\'][0-9a-fA-F]{32,}["\']', src)
+
+
+def test_resolve_token_prefers_env_then_env_file_then_raises(tmp_path, monkeypatch):
+    env_file = tmp_path / "fake.env"
+    env_file.write_text("# comment\nOTHER=1\nTUSHARE_TOKEN=from-file-token\n", encoding="utf-8")
+    monkeypatch.setenv("TUSHARE_TOKEN", "from-env-token")
+    assert mod.resolve_token(str(env_file)) == "from-env-token"
+    monkeypatch.delenv("TUSHARE_TOKEN", raising=False)
+    assert mod.resolve_token(str(env_file)) == "from-file-token"
+    with pytest.raises(RuntimeError, match="TUSHARE_TOKEN 未设置"):
+        mod.resolve_token(str(tmp_path / "missing.env"))
+
+
+def test_main_raises_without_token_when_fetching_and_skips_when_current(tmp_path, monkeypatch):
+    _calendar_on(tmp_path, monkeypatch)
+    _store_list()
+    out = Path(mod.STORE) / "market" / "tech_signals.csv"
+    monkeypatch.delenv("TUSHARE_TOKEN", raising=False)
+    monkeypatch.setattr(mod, "ENV_FILE", str(tmp_path / "missing.env"))
+    monkeypatch.setattr(mod.ts, "pro_api", lambda token: pytest.fail("不该调上游"))
+    # 表已最新：不调上游，不需要令牌也退出 0
+    _table(out, END)
+    monkeypatch.setattr(sys, "argv", ["compute_tech_signals.py", "--cache", str(tmp_path / "bars.parquet"), "--now", TUE_EVENING.isoformat()])
+    assert mod.main() == 0
+    # 表落后：需要调上游，缺令牌报错
+    _table(out, "20261207")
+    monkeypatch.setattr(sys, "argv", ["compute_tech_signals.py", "--cache", str(tmp_path / "bars.parquet"), "--now", TUE_EVENING.isoformat()])
+    with pytest.raises(RuntimeError, match="TUSHARE_TOKEN 未设置"):
+        mod.main()

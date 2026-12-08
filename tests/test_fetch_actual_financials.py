@@ -262,3 +262,253 @@ def test_main_leaves_old_file_alone_on_failure(monkeypatch, tmp_path):
     with pytest.raises(af.FetchFailed):
         af.main(out=str(out), now=datetime(2026, 11, 28))
     assert out.read_text() == "old\n"
+
+
+# ============================================================================
+# 以下为 2026-12-08 治理对齐（SZ3-106：第 1 页探针复用本地 + 周日整取 + 原子写）新增。
+# 上面 17 条原测试保持原样；两道防写生产 store 闸门照样板 test_fetch_cboe_historical.py
+# 原样抄（SZ3-105：当天一版测试曾把生产汇总表覆盖成假数据）。
+# ============================================================================
+import builtins
+import io
+import tempfile
+
+_SANDBOX_AF = tempfile.TemporaryDirectory(prefix="fetch_actual_financials-test-")
+af.OUT = os.path.join(_SANDBOX_AF.name, "actual_financials.csv")   # 闸 1：加载即改指临时目录
+# （main 的默认参数在 def 时已绑原路径，默认路径真要写盘由闸 2 兜住）
+PROD_STORE = "/data/fmdata/store/"         # ~/fmdata 是它的符号链接，路径先 resolve 再比
+
+
+def _in_prod_store(path) -> bool:
+    try:
+        return os.path.realpath(os.fsdecode(path)).startswith(PROD_STORE)
+    except TypeError:                                    # 文件描述符之类：不是路径
+        return False
+
+
+@pytest.fixture(autouse=True)
+def _no_writes_into_production_store(monkeypatch):
+    """闸 2：用例期间往生产 store 里写（含改名进去）一律报错。"""
+    real_open, real_os_open = builtins.open, os.open
+    real_rename, real_replace = os.rename, os.replace
+
+    def guarded_open(file, mode="r", *args, **kwargs):
+        if any(ch in mode for ch in "wax+") and _in_prod_store(file):
+            raise RuntimeError(f"测试里不许写生产 store：{file}")
+        return real_open(file, mode, *args, **kwargs)
+
+    def guarded_os_open(path, flags, *args, **kwargs):
+        if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND) and _in_prod_store(path):
+            raise RuntimeError(f"测试里不许写生产 store：{path}")
+        return real_os_open(path, flags, *args, **kwargs)
+
+    def guarded_rename(src, dst, *args, **kwargs):
+        if _in_prod_store(src) or _in_prod_store(dst):
+            raise RuntimeError(f"测试里不许改名生产 store 里的文件：{src} → {dst}")
+        return real_rename(src, dst, *args, **kwargs)
+
+    def guarded_replace(src, dst, *args, **kwargs):
+        if _in_prod_store(src) or _in_prod_store(dst):
+            raise RuntimeError(f"测试里不许覆盖生产 store 里的文件：{src} → {dst}")
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", guarded_open)
+    monkeypatch.setattr(io, "open", guarded_open)
+    monkeypatch.setattr(os, "open", guarded_os_open)
+    monkeypatch.setattr(os, "rename", guarded_rename)
+    monkeypatch.setattr(os, "replace", guarded_replace)
+
+
+# ---------- 增量/原子写用例的公共布置 ----------
+
+class PeriodSession:
+    """按 (报告期, 页号) 给回包的假连接：同一页号在不同报告期下数据不同（FakeSession 只认页号，做不到）。"""
+
+    def __init__(self, by_period_page):
+        self.by_period_page = by_period_page
+        self.requests = []                       # 按顺序记 (报告期, 页号)
+        self.closed = False
+
+    def get(self, url, params=None, timeout=None):
+        period = params["filter"].split("'")[1].replace("-", "")
+        page = int(params["pageNumber"])
+        self.requests.append((period, page))
+        return FakeResponse(self.by_period_page[(period, page)])
+
+    def close(self):
+        self.closed = True
+
+
+def _wire_real_fetcher(monkeypatch, by_period_page):
+    """让真 Fetcher（带 fetch_or_reuse 的那个）用按 (报告期, 页号) 给回包的假连接。"""
+    session = PeriodSession(by_period_page)
+    monkeypatch.setattr(af, "new_session", lambda: session)
+    return session
+
+
+def _two_period_pages():
+    """假上游：20251231 / 20260331 还没人披露（EMPTY），20260630 / 20260930 各 600 行
+    （第 1 页 500 + 第 2 页 100）。按 (报告期, 页号) 给回包。"""
+    return {
+        ("20251231", 1): EMPTY,
+        ("20260331", 1): EMPTY,
+        ("20260630", 1): body(rows_of(500, 0), 600),
+        ("20260630", 2): body(rows_of(100, 500), 600),
+        ("20260930", 1): body(rows_of(500, 1000), 600),
+        ("20260930", 2): body(rows_of(100, 1500), 600),
+    }
+
+
+# ---------- 两道闸各自管用 ----------
+
+def test_guard_writes_into_production_store_are_blocked(tmp_path):
+    target = "/home/ubuntu/fmdata/store/fundamentals/actual_financials.csv"
+    assert _in_prod_store(target)                     # 经 ~/fmdata 符号链接写的也认得
+    assert not _in_prod_store(str(tmp_path / "x.csv"))
+    assert af.OUT.startswith(_SANDBOX_AF.name)        # 闸 1：加载即已改指临时目录
+    with pytest.raises(RuntimeError, match="不许写生产 store"):
+        open(target, "w")
+    with pytest.raises(RuntimeError, match="不许覆盖生产 store"):
+        os.replace(str(tmp_path / "a.csv"), target)   # 原子写最后那步 os.replace 也被拦
+    with pytest.raises(RuntimeError, match="不许写生产 store"):
+        pd.DataFrame({"a": [1]}).to_csv(target)       # to_csv 走的也是被拦的 open
+
+
+# ---------- main() 增量闸门 ----------
+
+def test_main_reuses_unchanged_periods_with_only_page1(monkeypatch, tmp_path, capsys):
+    now = datetime(2026, 11, 28)                      # 周六，允许复用
+    _wire_real_fetcher(monkeypatch, _two_period_pages())
+    out = tmp_path / "a.csv"
+    assert af.main(out=str(out), now=now) == 0        # 第一遍：整期翻页，写出本地文件
+    first_df = pd.read_csv(out, dtype={"SECURITY_CODE": str, "REPORTDATE": str})
+    assert len(first_df) == 1200
+    stamp = os.stat(out).st_mtime_ns
+    os.utime(out, ns=(stamp - 3600 * 10**9, stamp - 3600 * 10**9))   # 把 mtime 拨老 1 小时
+
+    session = _wire_real_fetcher(monkeypatch, _two_period_pages())
+    capsys.readouterr()
+    assert af.main(out=str(out), now=now) == 0        # 第二遍：每期只探第 1 页
+    assert session.requests == [("20251231", 1), ("20260331", 1),
+                                ("20260630", 1), ("20260930", 1)]    # 没翻第 2 页
+    lines = capsys.readouterr().out.splitlines()
+    assert lines == ["  Fetched 20251231: 0 rows",
+                     "  Fetched 20260331: 0 rows",
+                     "  Reused 20260630: 600 rows (unchanged)",
+                     "  Reused 20260930: 600 rows (unchanged)",
+                     f"Saved 1200 rows to {out}"]
+    second_df = pd.read_csv(out, dtype={"SECURITY_CODE": str, "REPORTDATE": str})
+    pd.testing.assert_frame_equal(second_df, first_df)               # 输出逐行一致
+    assert os.stat(out).st_mtime_ns > stamp - 3600 * 10**9           # 全复用也重写：mtime 更新
+
+
+def test_main_refetches_period_when_count_changes(monkeypatch, tmp_path, capsys):
+    now = datetime(2026, 11, 28)
+    _wire_real_fetcher(monkeypatch, _two_period_pages())
+    out = tmp_path / "a.csv"
+    assert af.main(out=str(out), now=now) == 0
+
+    # 上游来了第 601 行：20260630 变成 601 行（第 1 页不变、第 2 页多 1 行），20260930 不变
+    by_page = _two_period_pages()
+    by_page[("20260630", 1)] = body(rows_of(500, 0), 601)
+    by_page[("20260630", 2)] = body(rows_of(101, 500), 601)
+    session = _wire_real_fetcher(monkeypatch, by_page)
+    capsys.readouterr()
+    assert af.main(out=str(out), now=now) == 0
+    # 变了的那期：第 1 页只拉一次（探针兼第一页，不重拉），接着翻第 2 页；没变的那期仍只探第 1 页
+    assert session.requests == [("20251231", 1), ("20260331", 1),
+                                ("20260630", 1), ("20260630", 2), ("20260930", 1)]
+    df = pd.read_csv(out, dtype={"SECURITY_CODE": str, "REPORTDATE": str})
+    assert (df["REPORTDATE"] == "20260630").sum() == 601
+    assert (df["REPORTDATE"] == "20260930").sum() == 600
+    assert "000600" in set(df["SECURITY_CODE"])       # 新来的那行也在
+    lines = capsys.readouterr().out.splitlines()
+    assert "  Fetched 20260630: 601 rows" in lines
+    assert "  Reused 20260930: 600 rows (unchanged)" in lines
+
+
+def test_main_refetches_period_when_page1_value_revised(monkeypatch, tmp_path, capsys):
+    now = datetime(2026, 11, 28)
+    _wire_real_fetcher(monkeypatch, _two_period_pages())
+    out = tmp_path / "a.csv"
+    assert af.main(out=str(out), now=now) == 0
+
+    # count 还是 600，但第 1 页里 000123 的 EPS 和公告日改了（财报修订）
+    by_page = _two_period_pages()
+    page1 = by_page[("20260630", 1)]["result"]["data"]
+    idx = next(i for i, r in enumerate(page1) if r["SECURITY_CODE"] == "000123")
+    page1[idx] = dict(page1[idx], BASIC_EPS=9.99, UPDATE_DATE="2026-11-20 00:00:00")
+    session = _wire_real_fetcher(monkeypatch, by_page)
+    capsys.readouterr()
+    assert af.main(out=str(out), now=now) == 0
+    assert session.requests == [("20251231", 1), ("20260331", 1),
+                                ("20260630", 1), ("20260630", 2), ("20260930", 1)]
+    df = pd.read_csv(out, dtype={"SECURITY_CODE": str, "REPORTDATE": str})
+    row = df.loc[df["SECURITY_CODE"] == "000123"].iloc[0]
+    assert row["BASIC_EPS"] == 9.99 and row["NOTICE_DATE"] == "2026-11-20"
+    assert "  Fetched 20260630: 600 rows" in capsys.readouterr().out.splitlines()
+
+
+def test_main_sunday_and_force_full_skip_reuse(monkeypatch, tmp_path, capsys):
+    _wire_real_fetcher(monkeypatch, _two_period_pages())
+    out = tmp_path / "a.csv"
+    assert af.main(out=str(out), now=datetime(2026, 11, 28)) == 0    # 周六先写出本地文件
+    assert len(pd.read_csv(out)) == 1200
+
+    full_walk = [("20251231", 1), ("20260331", 1),
+                 ("20260630", 1), ("20260630", 2), ("20260930", 1), ("20260930", 2)]
+
+    # 周日（2026-11-29）：有本地也不复用，全部整期翻完
+    session = _wire_real_fetcher(monkeypatch, _two_period_pages())
+    capsys.readouterr()
+    assert af.main(out=str(out), now=datetime(2026, 11, 29)) == 0
+    assert session.requests == full_walk
+    assert "  Reused" not in capsys.readouterr().out
+
+    # 非周日 + force_full=True：同样全部整期翻完
+    session = _wire_real_fetcher(monkeypatch, _two_period_pages())
+    capsys.readouterr()
+    assert af.main(out=str(out), now=datetime(2026, 11, 30), force_full=True) == 0   # 周一
+    assert session.requests == full_walk
+    assert "  Reused" not in capsys.readouterr().out
+
+
+def test_main_atomic_write_leaves_no_tmp_and_preserves_old_on_failure(monkeypatch, tmp_path):
+    out = tmp_path / "a.csv"
+
+    class OkFetcher:
+        def whole_period(self, period):
+            return rows_of(2) if period == "20260930" else []
+
+    monkeypatch.setattr(af, "Fetcher", OkFetcher)
+    assert af.main(out=str(out), now=datetime(2026, 11, 28)) == 0
+    assert [p.name for p in tmp_path.iterdir()] == ["a.csv"]          # 成功后没有 .tmp 残留
+
+    # 某期翻页失败（整期重试一次仍失败）：不写盘，旧文件逐字节不变，也没有半截文件
+    class FlakyFetcher:
+        def whole_period(self, period):
+            if period == "20260331":
+                raise af.FetchFailed(f"{period} 第 1 页取不到（试了 6 次，最后一次：TimeoutError）")
+            return rows_of(2)
+
+    monkeypatch.setattr(af, "Fetcher", FlakyFetcher)
+    before = out.read_bytes()
+    with pytest.raises(af.FetchFailed):
+        af.main(out=str(out), now=datetime(2026, 11, 28))
+    assert out.read_bytes() == before
+    assert [p.name for p in tmp_path.iterdir()] == ["a.csv"]
+
+
+def test_incremental_output_matches_full_fetch_byte_for_byte(monkeypatch, tmp_path, capsys):
+    now = datetime(2026, 11, 28)
+    out = tmp_path / "a.csv"
+    _wire_real_fetcher(monkeypatch, _two_period_pages())
+    assert af.main(out=str(out), now=now) == 0         # 全量：整期翻页写盘
+    full_bytes = out.read_bytes()
+
+    session = _wire_real_fetcher(monkeypatch, _two_period_pages())
+    capsys.readouterr()
+    assert af.main(out=str(out), now=now) == 0         # 全部复用：每期只探第 1 页、整份原子重写
+    assert session.requests == [("20251231", 1), ("20260331", 1), ("20260630", 1), ("20260930", 1)]
+    assert out.read_bytes() == full_bytes              # CSV 逐字节一致
+    assert "  Reused 20260930: 600 rows (unchanged)" in capsys.readouterr().out.splitlines()
