@@ -47,6 +47,7 @@ import gzip
 import json
 import math
 import os
+import re
 import sys
 import time
 import urllib.parse
@@ -179,15 +180,68 @@ def _num(value):
         return None
 
 
-def nasdaq_underlying(ticker: str) -> tuple[str, float]:
-    """最近一个美股交易日的日期 (YYYYMMDD) 和收盘价。info 接口给的是常规时段最后一笔, 隔夜盘不影响。"""
-    primary = _nasdaq_get(NASDAQ_INFO_URL.format(ticker),
-                          {"assetclass": NASDAQ_ASSET_CLASS.get(ticker, "stocks")})["primaryData"]
-    session = dt.datetime.strptime(primary["lastTradeTimestamp"], "%b %d, %Y").date().strftime("%Y%m%d")
-    close = _num(primary.get("lastSalePrice"))
+_TS_RE = re.compile(r"(?P<day>[A-Z][a-z]{2} \d{1,2}, \d{4})"
+                   r"(?: (?P<hour>\d{1,2}):(?P<minute>\d{2}) (?P<ampm>AM|PM) ET)?")
+_REGULAR_SESSION = (9 * 60 + 30, 16 * 60)   # 美股常规时段 (美东 09:30–16:00), 当天零点起的分钟数
+
+
+def _parse_nasdaq_ts(text) -> tuple[str, int | None]:
+    """info 的时间戳 → (YYYYMMDD, 当天零点起的分钟数; 只写日期的是 None)。认不出抛 ValueError。
+    三种写法: 'Dec 7, 2026'、'Dec 7, 2026 11:20 PM ET'、'Closed at Dec 7, 2026 4:00 PM ET'。"""
+    found = _TS_RE.search(str(text or ""))
+    if not found:
+        raise ValueError(f"认不出的时间戳: {text!r}")
+    session = dt.datetime.strptime(found.group("day"), "%b %d, %Y").date().strftime("%Y%m%d")
+    if not found.group("hour"):
+        return session, None
+    hour = int(found.group("hour")) % 12 + (12 if found.group("ampm") == "PM" else 0)
+    return session, hour * 60 + int(found.group("minute"))
+
+
+def _regular_close(ticker: str, info: dict) -> tuple[str, float]:
+    """info 的一次响应 → (常规时段的日期, 常规收盘价); 认不出抛 ValueError, 没有收盘价抛 RuntimeError。
+    primaryData 在美股「Closed」时就是常规收盘, 时间戳只有日期; 盘后 / 夜盘 / 盘前换成那个时段的最后一笔,
+    时间戳带时刻, 常规收盘价和日期在 secondaryData; 常规时段内带时刻的那一笔是盘中即时价, 照用。"""
+    primary = info.get("primaryData") or {}
+    session, minute = _parse_nasdaq_ts(primary.get("lastTradeTimestamp"))
+    block = primary
+    if minute is not None and not (_REGULAR_SESSION[0] <= minute <= _REGULAR_SESSION[1]):
+        block = info.get("secondaryData") or {}   # 没有常规收盘就不能用盘后的价
+        session, _ = _parse_nasdaq_ts(block.get("lastTradeTimestamp"))
+    close = _num(block.get("lastSalePrice"))
     if close is None or close <= 0:
-        raise RuntimeError(f"{ticker} info 没有最新价: {primary.get('lastSalePrice')!r}")
+        raise RuntimeError(f"{ticker} info 没有常规时段的收盘价: {block.get('lastSalePrice')!r}")
     return session, close
+
+
+NASDAQ_INFO_SAMPLES = 3             # info 取几次 (见 nasdaq_underlying)
+NASDAQ_FORWARD_TOLERANCE = 0.01     # 收盘价离期权链平价远期最多差这么多 (2026-12-08 实测 36 只都在 ±0.45% 内)
+
+
+def nasdaq_underlying(ticker: str) -> list[tuple[str, float]]:
+    """info 取 NASDAQ_INFO_SAMPLES 次, 返回出现过的 (常规交易日 YYYYMMDD, 常规收盘价) 候选, 出现多的在前。
+    2026-12-08 修, 台账 SZ3-085: 原先只认时间戳「只有日期」那一种, 正式班次 06:07 CST 正是美东盘后,
+    必然解析失败、退回 Cboe 停更的旧链。
+    这个接口还偶发把不是收盘价的数放进 secondaryData、照样标着「Closed at」(同日实测 ASML, 差 1.5%,
+    有时连续几次都是它), 所以单次、甚至过半数都不可信: 这里只收集候选, 哪个是常规收盘价由 nasdaq_chain
+    拿期权链的平价远期来定。一次都没取到就报错 (use_fallback 接住, 留 Cboe 的)。"""
+    got = []
+    for i in range(NASDAQ_INFO_SAMPLES):
+        info = _nasdaq_get(NASDAQ_INFO_URL.format(ticker),
+                           {"assetclass": NASDAQ_ASSET_CLASS.get(ticker, "stocks")})
+        try:
+            got.append(_regular_close(ticker, info))
+        except ValueError:          # 这一次的格式认不出: 记成 None, 以另外几次为准
+            got.append(None)
+        if i + 1 < NASDAQ_INFO_SAMPLES:
+            time.sleep(1)
+    votes: dict[tuple[str, float], int] = {}
+    for value in got:
+        if value is not None:
+            votes[value] = votes.get(value, 0) + 1
+    if not votes:
+        raise RuntimeError(f"{ticker} info 取了 {NASDAQ_INFO_SAMPLES} 次都没拿到常规收盘价: {got}")
+    return sorted(votes, key=votes.get, reverse=True)
 
 
 def _norm_cdf(x: float) -> float:
@@ -240,9 +294,12 @@ def _parity_forward(strikes: dict):
 
 def nasdaq_chain(ticker: str) -> dict:
     """Nasdaq 期权链 → 和 Cboe 同形的链 (options 里每个合约有 iv / delta / open_interest / volume)。
-    每个到期日: 远期取平价; 每档行权价的 IV 只用虚值那一边的中间价算, 实值那一边沿用同一个 IV。"""
-    session, close = nasdaq_underlying(ticker)
-    snap = dt.datetime.strptime(session, "%Y%m%d").date()
+    每个到期日: 远期取平价; 每档行权价的 IV 只用虚值那一边的中间价算, 实值那一边沿用同一个 IV。
+    期权链是常规时段的收盘买卖价, 配的必须是常规收盘价: info 的几个候选里, 离最近一个到期日的平价远期
+    最近的那个才是 (2026-12-08)。"""
+    candidates = nasdaq_underlying(ticker)
+    snap = dt.datetime.strptime(candidates[0][0], "%Y%m%d").date()
+    close = None
     chain = _nasdaq_get(NASDAQ_CHAIN_URL.format(ticker), {
         "assetclass": NASDAQ_ASSET_CLASS.get(ticker, "stocks"), "fromdate": snap.isoformat(),
         "todate": (snap + dt.timedelta(days=NASDAQ_CHAIN_DAYS)).isoformat(),
@@ -262,6 +319,7 @@ def nasdaq_chain(ticker: str) -> dict:
                   int(_num(r.get("p_Volume")) or 0)),
         }
     options = []
+    forward_checked = False
     for expiry, strikes in sorted(by_expiry.items()):
         days = (expiry - snap).days
         if days <= 0:
@@ -269,6 +327,16 @@ def nasdaq_chain(ticker: str) -> dict:
         forward = _parity_forward(strikes)
         if forward is None:
             continue
+        if not forward_checked:
+            # 最近一个算得出远期的到期日应和收盘价挨着 (2026-12-08 实测 36 只都在 ±0.45% 内; 那天 ASML 的
+            # 错值差 1.33%)。候选里离它最近的才是常规收盘价; 连最近的都差得远, 这个链不要。
+            forward_checked = True
+            session, close = min(candidates, key=lambda c: abs(c[1] / forward - 1))
+            if session != snap.strftime("%Y%m%d"):
+                raise RuntimeError(f"{ticker} 离平价远期最近的收盘价属于 {session}, 不是 {snap:%Y%m%d}, 不要")
+            if abs(close / forward - 1) > NASDAQ_FORWARD_TOLERANCE:
+                raise RuntimeError(f"{ticker} info 的收盘价 {close} 离期权链平价远期 {forward:.4f} 超过 "
+                                   f"{NASDAQ_FORWARD_TOLERANCE:.0%}, 不可信")
         years = days / 365.0
         vols = {}
         for k, sides in strikes.items():
@@ -487,12 +555,12 @@ def use_fallback(ticker: str, cboe_payload: dict, expected_date: str) -> dict:
     try:
         alt = nasdaq_chain(ticker)
     except Exception as exc:  # noqa: BLE001 - 替代源出任何问题都不影响主流程
-        print(f"  [fallback] {ticker}: Nasdaq 没取到, 留 Cboe 的 ({exc})", file=sys.stderr)
+        print(f"  [fallback] {ticker}: Nasdaq 没取到, 留 Cboe 的 ({exc})", flush=True)
         return cboe_payload
     alt_date = alt["_origin"]["session_date"]
     if alt_date != expected_date:
         print(f"  [fallback] {ticker}: Nasdaq 归属 {alt_date}, 期望 {expected_date} (Cboe 停在 {cboe_date}), 不换",
-              file=sys.stderr)
+              flush=True)
         return cboe_payload
     print(f"  [fallback] {ticker}: Cboe 停在 {cboe_date}, 改用 Nasdaq 期权链 ({alt_date})", flush=True)
     return alt

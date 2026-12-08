@@ -324,3 +324,172 @@ def test_gate_fetches_when_named_tickers_given(tmp_path, monkeypatch, capsys):
     assert calls == ["T1"]
     assert rc == 1
     assert "[calendar]" not in capsys.readouterr().out
+
+
+# ---------- E. 替代源的标的价与换源 (2026-12-08, SZ3-085) ----------
+# info 在盘后 / 夜盘 / 盘前把「最后一笔」换成那个时段的价、时间戳带时刻, 常规收盘价在 secondaryData;
+# 06:07 CST 的正式班次正是美东盘后。全部离线: _nasdaq_get 换成桩, 不发请求、不写文件。
+
+_CLOSE = {"lastSalePrice": "$142.55", "lastTradeTimestamp": "Closed at Mar 9, 2027 4:00 PM ET"}
+_CBOE = {"timestamp": "2027-03-05 22:10:00", "data": {"close": 1.0, "iv30": 1.0, "options": [{"option": "x"}]}}
+
+
+def _info(ts, price, secondary):
+    return {"marketStatus": "stub", "primaryData": {"lastTradeTimestamp": ts, "lastSalePrice": price},
+            "secondaryData": secondary}
+
+
+def _secondary(price, day="Mar 9, 2027"):
+    return {"lastSalePrice": price, "lastTradeTimestamp": f"Closed at {day} 4:00 PM ET"}
+
+
+def _stub_nasdaq(monkeypatch, info, chain=None):
+    def fake(url, params, timeout=40, retries=2):
+        return info if url.endswith("/info") else {"table": {"rows": chain}}
+    monkeypatch.setattr(mod, "_nasdaq_get", fake)
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)   # info 取几次之间的间隔不等
+
+
+def _stub_nasdaq_seq(monkeypatch, infos, chain):
+    """info 按顺序一轮一个地给 (取几次就消耗几个), 期权链固定。"""
+    pool = list(infos)
+
+    def fake(url, params, timeout=40, retries=2):
+        return pool.pop(0) if url.endswith("/info") else {"table": {"rows": chain}}
+    monkeypatch.setattr(mod, "_nasdaq_get", fake)
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+
+
+def _chain_rows():
+    """两个到期日 × 三档行权价; 认购减认沽的中间价 = 142.55 − 行权价 (平价给的远期就是 142.55)。"""
+    mids = {135.0: (8.10, 0.55), 140.0: (2.85, 0.30), 145.0: (0.40, 2.85)}
+    rows = []
+    for group in ("April 16, 2027", "June 18, 2027"):
+        rows.append({"expirygroup": group})
+        for strike, (call, put) in mids.items():
+            rows.append({"strike": f"{strike:.2f}", "c_Bid": call - 0.10, "c_Ask": call + 0.10,
+                         "c_Openinterest": "100", "c_Volume": "10", "p_Bid": put - 0.10, "p_Ask": put + 0.10,
+                         "p_Openinterest": "200", "p_Volume": "20"})
+    return rows
+
+
+_GOOD = ("20270309", 142.55)      # info 正常时给的常规收盘 (链的平价远期也是它)
+_GLITCH = ("20270309", 144.30)    # 接口偶发塞进 secondaryData 的错值: 一样标着 Closed at, 差 1.2%
+
+
+@pytest.mark.parametrize("ts, price, secondary, want", [
+    ("Mar 9, 2027", "$142.55", None, _GOOD),                 # Closed: 只有日期, 常规收盘就在 primaryData
+    ("Mar 9, 2027", "$142.55", _CLOSE, _GOOD),               # 同上, secondaryData 在也一样
+    ("Mar 9, 2027 6:40 PM ET", "$145.20", _CLOSE, _GOOD),    # 盘后 (06:07 班次的形态)
+    ("Mar 9, 2027 11:20 PM ET", "$146.03", _CLOSE, _GOOD),   # 夜盘
+    ("Mar 10, 2027 2:05 AM ET", "$144.80", _CLOSE, _GOOD),   # 夜盘过了零点: 归属上一个交易日
+    ("Mar 10, 2027 4:05 AM ET", "$143.70", _CLOSE, _GOOD),   # 盘前
+    ("Mar 10, 2027 9:30 AM ET", "$141.10", _CLOSE, ("20270310", 141.10)),    # 开盘那一分钟起算盘中
+    ("Mar 10, 2027 10:15 AM ET", "$141.90", _CLOSE, ("20270310", 141.90)),   # 盘中: 当天的价, 不拿昨收
+    ("Mar 10, 2027 12:00 PM ET", "$141.95", _CLOSE, ("20270310", 141.95)),   # 12:00 PM 是中午
+    ("Mar 10, 2027 4:00 PM ET", "$143.00", _CLOSE, ("20270310", 143.00)),    # 收盘那一分钟还算盘中
+    ("Mar 10, 2027 4:01 PM ET", "$143.05", _CLOSE, _GOOD),   # 收盘后一分钟起算盘后
+    ("Mar 10, 2027 12:30 AM ET", "$144.90", _CLOSE, _GOOD),  # 12:30 AM 是凌晨
+    ("Mar 17, 2027", "$139.40", None, ("20270317", 139.40)),  # 两位数的日
+])
+def test_nasdaq_underlying_regular_close(monkeypatch, ts, price, secondary, want):
+    _stub_nasdaq(monkeypatch, _info(ts, price, secondary))
+    assert mod.nasdaq_underlying("KLAC") == [want]
+
+
+def test_nasdaq_underlying_after_hours_needs_secondary(monkeypatch):
+    # 盘后的价不能当收盘价用: 没有 secondaryData, 每次都解析不出收盘价就报错 (use_fallback 接住, 留 Cboe 的)
+    _stub_nasdaq(monkeypatch, _info("Mar 9, 2027 6:40 PM ET", "$145.20", None))
+    with pytest.raises(RuntimeError, match="都没拿到常规收盘价"):
+        mod.nasdaq_underlying("KLAC")
+
+
+def test_nasdaq_underlying_bad_price_raises(monkeypatch):
+    _stub_nasdaq(monkeypatch, _info("Mar 9, 2027", "--", None))
+    with pytest.raises(RuntimeError, match="没有常规时段的收盘价"):
+        mod.nasdaq_underlying("KLAC")
+
+
+def test_nasdaq_underlying_unknown_timestamp_every_time_raises(monkeypatch):
+    _stub_nasdaq(monkeypatch, _info("2027-03-09T18:40:00-05:00", "$145.20", _CLOSE))
+    with pytest.raises(RuntimeError, match="都没拿到常规收盘价"):
+        mod.nasdaq_underlying("KLAC")
+
+
+def test_nasdaq_underlying_lists_candidates_most_voted_first(monkeypatch):
+    good = _info("Mar 9, 2027 6:40 PM ET", "$145.20", _CLOSE)
+    glitch = _info("Mar 9, 2027 6:40 PM ET", "$145.20", _secondary("$144.30"))
+    odd = _info("not a timestamp", "$1", None)
+    # 三次取样: 错值出现过就进候选、排在后面; 一次格式认不出不影响; 只有一个候选时就是一个
+    for seq, want in (([good, glitch, good], [_GOOD, _GLITCH]), ([glitch, good, good], [_GOOD, _GLITCH]),
+                      ([glitch, glitch, good], [_GLITCH, _GOOD]), ([good, odd, good], [_GOOD])):
+        _stub_nasdaq_seq(monkeypatch, seq, _chain_rows())
+        assert mod.nasdaq_underlying("KLAC") == want
+
+
+def test_nasdaq_underlying_keeps_all_distinct_candidates(monkeypatch):
+    infos = [_info("Mar 9, 2027 6:40 PM ET", "$145.20", _secondary(p)) for p in ("$142.55", "$144.30", "$143.10")]
+    _stub_nasdaq_seq(monkeypatch, infos, _chain_rows())
+    assert mod.nasdaq_underlying("KLAC") == [("20270309", 142.55), _GLITCH, ("20270309", 143.10)]
+
+
+def test_nasdaq_chain_in_after_hours_built_on_regular_close(monkeypatch):
+    _stub_nasdaq(monkeypatch, _info("Mar 9, 2027 6:40 PM ET", "$145.20", _CLOSE), _chain_rows())
+    chain = mod.nasdaq_chain("KLAC")
+    assert chain["_origin"] == {"source": "nasdaq_option_chain", "iv_type": "nasdaq_mid_iv_bandmean",
+                                "session_date": "20270309"}
+    assert chain["data"]["close"] == 142.55 and chain["data"]["iv30"] is None
+    options = chain["data"]["options"]
+    assert len(options) == 12 and {o["option"][:5].strip() for o in options} == {"KLAC"}
+    assert all(o["iv"] > 0 for o in options)
+    # 远期 = 收盘价 142.55, 落在 140 和 145 之间: 每档只用虚值那一边的中间价
+    by_key = {(o["option"][-9], int(o["option"][-8:]) / 1000): o for o in options}
+    assert by_key[("P", 140.0)]["bid"] == pytest.approx(0.20)
+    assert by_key[("C", 145.0)]["bid"] == pytest.approx(0.30)
+
+
+def test_nasdaq_chain_picks_candidate_nearest_to_parity_forward(monkeypatch):
+    # 接口连续给错值 (2026-12-08 的 ASML 就是这样): 哪个是常规收盘价由期权链的平价远期 (142.55) 说了算
+    glitch = _info("Mar 9, 2027 6:40 PM ET", "$145.20", _secondary("$144.30"))
+    good = _info("Mar 9, 2027 6:40 PM ET", "$145.20", _CLOSE)
+    for seq in ([glitch, glitch, good], [glitch, good, glitch], [good, glitch, glitch]):
+        _stub_nasdaq_seq(monkeypatch, seq, _chain_rows())
+        assert mod.nasdaq_chain("KLAC")["data"]["close"] == 142.55
+
+
+def test_nasdaq_chain_rejects_close_far_from_parity_forward(monkeypatch):
+    # 候选里只有错值、离链的平价远期 1.8%: 不可信, 不出曲面
+    off = _info("Mar 9, 2027 6:40 PM ET", "$145.20", _secondary("$145.12"))
+    _stub_nasdaq(monkeypatch, off, _chain_rows())
+    with pytest.raises(RuntimeError, match="离期权链平价远期"):
+        mod.nasdaq_chain("KLAC")
+
+
+def test_nasdaq_chain_rejects_close_of_another_session(monkeypatch):
+    # 离远期最近的候选属于另一个交易日 (链是按多数候选的日期取的): 不要
+    other = _info("Mar 9, 2027 6:40 PM ET", "$150.20", _secondary("$149.90"))
+    good = _info("Mar 9, 2027 6:40 PM ET", "$145.20", _secondary("$142.55", day="Mar 10, 2027"))
+    _stub_nasdaq_seq(monkeypatch, [other, other, good], _chain_rows())
+    with pytest.raises(RuntimeError, match="不是 20270309, 不要"):
+        mod.nasdaq_chain("KLAC")
+
+
+def test_use_fallback_switches_when_after_hours_chain_matches(monkeypatch, capsys):
+    _stub_nasdaq(monkeypatch, _info("Mar 9, 2027 6:40 PM ET", "$145.20", _CLOSE), _chain_rows())
+    out = mod.use_fallback("KLAC", _CBOE, "20270309")
+    assert out is not _CBOE and out["_origin"]["session_date"] == "20270309"
+    logged = capsys.readouterr()
+    assert "改用 Nasdaq" in logged.out and logged.err == ""   # 2026-12-08 起走 stdout, 和逐标的的那行挨着
+
+
+def test_use_fallback_keeps_cboe_when_nasdaq_session_differs(monkeypatch, capsys):
+    next_day = _secondary("$141.90", day="Mar 10, 2027")
+    _stub_nasdaq(monkeypatch, _info("Mar 10, 2027 6:40 PM ET", "$145.20", next_day), _chain_rows())
+    assert mod.use_fallback("KLAC", _CBOE, "20270309") is _CBOE   # Nasdaq 已到 3-10, 期望 3-09: 不换
+    assert "不换" in capsys.readouterr().out
+
+
+def test_use_fallback_keeps_cboe_when_nasdaq_fails(monkeypatch, capsys):
+    _stub_nasdaq(monkeypatch, _info("Mar 9, 2027 6:40 PM ET", "$145.20", None), _chain_rows())   # 没有常规收盘
+    assert mod.use_fallback("KLAC", _CBOE, "20270309") is _CBOE
+    assert "Nasdaq 没取到" in capsys.readouterr().out
