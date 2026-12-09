@@ -7,7 +7,7 @@
         append 进 store/factors/sw_ind_rot_monthend_v2.parquet(改前备份 .bak.{ym})。
 个股级: 对"行业级有而个股级缺"的月,按 checkpoint sw2-indrot-20261106 的 PIT 层级重导
         (v1 broadcast 分组 95.3% → pts in/out 窗口 3.4% → 最近 v1 在册月 carry 1.2%,
-         逻辑逐段移植 materialize2.py),追加进 csi1800-enhancement/data/sw2_indrot_stock_*.parquet
+         逻辑逐段移植 materialize2.py),追加进 store/csi1800_data/sw2_indrot_stock_*.parquet
         (备份 .bak.{ym})。当月 1800 网格 = spine_1800 parquet 优先(cons7 每月 7 日扩),
         缺月时用指数权重并集(300∪500∪1000, 恰 1800)现算;两者都没有 → DEFER 非失败
         (cons7 扩脊柱后重跑本脚本即补);但缺口月落后 >1 月(脊柱链断)→ 告警退出。
@@ -29,7 +29,7 @@ sys.path.insert(0, "/home/ubuntu/fmdata")
 from sw_ind_tables import pull_table, OUTDIR  # 复用通道: 5000行超限自动对半降级 + CSV 断点续跑
 from fmdata.recipe_fetcher import _SwMcpClient, SW_MCP_URL, SW_MCP_CODE
 
-CSI1800_DATA = os.path.expanduser("~/claude-workspace/csi1800-enhancement/data")
+CSI1800_DATA = os.environ.get("FMDATA_CSI1800_DATA", "/data/fmdata/store/csi1800_data")
 MKT = os.path.expanduser("~/fmdata/store/market")
 PTS_CSV = os.path.expanduser("~/fmdata/store/fundamentals/sw_industry_pts.csv")
 SW_CLASS_PIT = os.path.expanduser("~/fmdata/store/market/all_a_sw_class_pit.parquet")

@@ -21,7 +21,7 @@ CHIP = os.environ.get("SW_V2_CHIP", "/home/ubuntu/fmdata/store/factors/sw_chip_m
 IND_PQ = os.environ.get("SW_V2_IND_PQ", "/home/ubuntu/fmdata/store/factors/sw_ind_rot_monthend_v2.parquet")
 STOCK_GLOB = os.environ.get(
     "SW_V2_STOCK_GLOB",
-    "/home/ubuntu/claude-workspace/csi1800-enhancement/data/sw2_indrot_stock_*.parquet",
+    "/data/fmdata/store/csi1800_data/sw2_indrot_stock_*.parquet",
 )
 IND_SCORE_COLS = ["IND_ROT", "IND_ROT_FUND", "IND_ROT_CAP", "IND_ROT_MOM"]
 

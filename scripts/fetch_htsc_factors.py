@@ -290,7 +290,7 @@ def build_meta():
     import pyarrow.parquet as pq
     spine_path = None
     import glob
-    hits = sorted(glob.glob("/home/ubuntu/claude-workspace/csi1800-enhancement/data/spine_1800_*.parquet"))
+    hits = sorted(glob.glob("/data/fmdata/store/csi1800_data/spine_1800_*.parquet"))
     if hits:
         spine = pd.read_parquet(hits[0], columns=["ym", "ts_code"])
         spine_sets = spine.groupby("ym").ts_code.apply(set).to_dict()

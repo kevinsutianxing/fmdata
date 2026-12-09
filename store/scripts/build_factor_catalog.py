@@ -11,10 +11,10 @@
   ts   tushare付费272因子(已物化) ← store/ts_factor_list_paid_20261105.csv
                                     （试用202→付费272,2026-11-05全量物化到
                                      factors/ts202_parquet/;到哪个月末看 manifest 的 max_date）
-  cons 一致预期7因子(全窗物化)    ← csi1800-enhancement cons7月度面板parquet列
+  cons 一致预期7因子(全窗物化)    ← store/csi1800_data cons7月度面板parquet列
                                     （窗口从 parquet 里读，周快照csv为fallback）
   cjpy 长江天软因子(70=61物化+1损坏+8纯指数)
-                                   ← csi1800-enhancement/cjpy70/manifest.json+coverage.csv
+                                   ← store/csi1800_data/cjpy70/manifest.json+coverage.csv
                                      (2026-11-06 P1 补登:本地确定性构建,非PIT围栏层)
   htsc 华泰智研金工因子(4=3物化+1覆盖不达标pending)
                                    ← factors/htsc/manifest.json+coverage.csv
@@ -49,10 +49,8 @@ SW2_CHIP_PQ = STORE / "factors/sw_chip_monthend_v2.parquet"
 SW2_RAW_PQ = STORE / "factors/sw_raw_monthend_v2.parquet"
 TS_PAID_CSV = STORE / "ts_factor_list_paid_20261105.csv"
 CONS_CSV = STORE / "fundamentals/consensus_factors.csv"
-CONS7_PQ = Path("~/claude-workspace/csi1800-enhancement/data/"
-                "cons7_monthly_201801_202610.parquet").expanduser()
-SW2_INDROT_PQ = Path("~/claude-workspace/csi1800-enhancement/data/"
-                     "sw2_indrot_stock_201801_202610.parquet").expanduser()
+CONS7_PQ = STORE / "csi1800_data/cons7_monthly_201801_202610.parquet"
+SW2_INDROT_PQ = STORE / "csi1800_data/sw2_indrot_stock_201801_202610.parquet"
 
 
 def ym_span(parquet_path, col="ym"):
@@ -274,7 +272,7 @@ for f in cons_factors:
 
 # ── cjpy（P1 补登 2026-11-06：61 已物化 + 停牌时长 server-broken + 8 纯指数不适用）──
 # 源=cjpy70/manifest.json+coverage.csv（本地确定性构建，不再实时拉 list_factors）
-CJPY_DIR = Path("~/claude-workspace/csi1800-enhancement/data/cjpy70").expanduser()
+CJPY_DIR = STORE / "csi1800_data/cjpy70"
 CJPY_PIT = ("围栏已放开(2026-11-26用户确认可用),默认可直接读取;服务端按月度截面取数冻结,"
             "独立层,不与sw/ts/cons同义列续接时序")
 cjpy_man = json.load(open(CJPY_DIR / "manifest.json"))

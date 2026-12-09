@@ -6,7 +6,7 @@
                    长表 (trade_date int YYYYMMDD, ts_code, factor_value), 行组内按日期排序
   SW 月度三件套:   store/factors/{sw_raw_monthend_v2,sw_chip_monthend_v2,sw_neutral_monthend}.parquet
                    宽表 (date 'YYYY-MM-DD', ts_code, 因子列...)
-  sw2_indrot 表:   csi1800-enhancement/data/sw2_indrot_stock_*.parquet 个股级行业轮动4列
+  sw2_indrot 表:   store/csi1800_data/sw2_indrot_stock_*.parquet 个股级行业轮动4列
                    宽表 (ym 'YYYYMM', ts_code, IND_ROT*) — 2026-11-06 增量, 键与三件套不同
 
 月键归一: 调用方一律用 "YYYY-MM"; 内部解析为各源的真实键
@@ -46,7 +46,7 @@ _SW_TABLES = {
 
 # P1 统一契约层 (DESIGN-20261106 §3, 2026-11-06 增量; 只加不改, 旧接口冻结)
 CSI1800_DATA = os.environ.get(
-    "FMDATA_CSI1800_DATA", "/home/ubuntu/claude-workspace/csi1800-enhancement/data")
+    "FMDATA_CSI1800_DATA", "/data/fmdata/store/csi1800_data")
 _CJPY_DIR = os.path.join(CSI1800_DATA, "cjpy70")
 _CJPY_AUDIT = os.path.join(_CJPY_DIR, "audit.log")
 
