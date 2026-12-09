@@ -5,7 +5,7 @@
 set -u
 export TZ=Asia/Shanghai
 PY="$HOME/fmdata/store/scripts/refresh_index_weight_full.py"
-LOG="$HOME/.openclaw/logs/index_weight_refresh.log"
+LOG="/data/fmdata/logs/index_weight_refresh.log"
 mkdir -p "$(dirname "$LOG")"
 TOKEN=$(grep -m1 '^TUSHARE_TOKEN=' "$HOME/fmdata/.env" | cut -d= -f2-)
 echo "=== $(date '+%F %T %Z') start ===" >> "$LOG"

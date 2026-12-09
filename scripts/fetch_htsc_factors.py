@@ -32,7 +32,7 @@ import os
 import re
 import sys
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -45,7 +45,7 @@ import trade_calendar as tc  # noqa: E402  统一交易日历：月末最后交�
 ENV_PATH = Path("/data/fmdata/.env")
 STORE = Path("/data/fmdata/store/factors/htsc")
 PENDING = Path("/data/fmdata/store/factors/htsc_pending")
-CST_NOW = datetime.utcnow() + timedelta(hours=8)  # 钉 Asia/Shanghai
+CST_NOW = datetime.now(timezone.utc) + timedelta(hours=8)  # 钉 Asia/Shanghai
 
 # slug → (中文因子名, server 史起始(探查值), 准入门)
 FACTORS = {
@@ -60,7 +60,7 @@ MIN_INTERVAL = 1.0  # 每次调用间隔(秒); 限速未知, 保守 1s
 
 
 def log(msg):
-    print(f"[{(datetime.utcnow() + timedelta(hours=8)).strftime('%Y-%m-%d %H:%M:%S')}] {msg}",
+    print(f"[{(datetime.now(timezone.utc) + timedelta(hours=8)).strftime('%Y-%m-%d %H:%M:%S')}] {msg}",
           flush=True)
 
 
@@ -207,15 +207,16 @@ def write_parquet_atomic(df, path):
 def sync_factor(htsc, slug, cn_name, start_ym, end_ym):
     """幂等物化: 读已有 parquet → 只补缺 ym → 键去重(已有冻结) → 原子写回。"""
     path = STORE / f"{slug}.parquet"
-    have = {}
+    have = set()
     if path.exists():
         old = pd.read_parquet(path, columns=["ym"])
         have = set(old.ym.unique())
-        old_df = pd.read_parquet(path)
     todo = [y for y in ym_range(start_ym, end_ym) if y not in have]
     log(f"{slug}: 已有{len(have)}月, 待补{len(todo)}月 ({todo[0] if todo else '-'}.."
         f"{todo[-1] if todo else '-'})")
-    frames = [old_df] if path.exists() else []
+    if not todo and path.exists():
+        return len(have), 0, 0
+    frames = [pd.read_parquet(path)] if path.exists() else []
     got = 0
     for ym in todo:
         df = month_cross_section(htsc, cn_name, ym)
@@ -228,15 +229,17 @@ def sync_factor(htsc, slug, cn_name, start_ym, end_ym):
         got += 1
         if got % 12 == 0:
             log(f"  已补 {got}/{len(todo)} 月")
+    if got == 0 and path.exists():
+        return len(have), len(todo), 0
     if not frames:
-        return len(have)
+        return len(have), len(todo), 0
     full = pd.concat(frames, ignore_index=True)
     full = full.drop_duplicates(subset=["ym", "ts_code"], keep="first")  # 已有月冻结
     full = full.sort_values(["ym", "ts_code"], kind="mergesort").reset_index(drop=True)
     write_parquet_atomic(full, path)
     months = full.ym.nunique()
     log(f"{slug}: 落盘 {len(full)} 行 / {months} 月 -> {path}")
-    return months
+    return months, len(todo), got
 
 
 def closed_month_end():
@@ -256,9 +259,27 @@ def cmd_backfill(htsc, start):
 
 def cmd_monthly(htsc):
     end = closed_month_end()
+    total_todo = 0
+    total_added = 0
     for slug, (cn, _, _) in FACTORS.items():
-        sync_factor(htsc, slug, cn, WINDOW_START.replace("-", ""), end)
-    build_meta()
+        _, n_todo, n_got = sync_factor(htsc, slug, cn, WINDOW_START.replace("-", ""), end)
+        total_todo += n_todo
+        total_added += n_got
+    if total_todo == 0:
+        if not (STORE / "manifest.json").exists() or not (STORE / "coverage.csv").exists():
+            build_meta()
+        log(f"ALREADY_UP_TO_DATE（已有到 {end}）")
+    elif total_added == 0:
+        log(f"[WAIT] 上游暂未发布 {end}，等下一班")
+    else:
+        build_meta()
+        try:
+            sys.path.insert(0, str(Path.home() / "claude-workspace/scripts"))
+            from factor_refresh_common import rebuild_catalog
+            rebuild_catalog(log)
+        except Exception as e:
+            log(f"WARN rebuild_catalog skipped: {e}")
+        log(f"补到 {end}: +{total_added} 因子月")
 
 
 def cmd_pending(htsc):
@@ -272,17 +293,17 @@ def cmd_pending(htsc):
         seen_files = {f.stem for f in d.glob("*.parquet")}
         if rows:
             latest = max(r[0] for r in rows)
+            if latest in seen_files:
+                log(f"pending {slug}: {latest} 已冻结, 跳过")
+                continue
             md2 = htsc.call("get_quant_factor", {"start_date": latest, "end_date": latest,
                                                  "factor_names": [cn]})
             rows2 = parse_quant_md(md2) or rows
             df = pd.DataFrame([(to_ts_code(c), v) for _, c, v in rows2],
                               columns=["ts_code", "value"])
             fp = d / f"{latest}.parquet"
-            if latest not in seen_files:
-                write_parquet_atomic(df, fp)
-                log(f"pending {slug}: {latest} +{len(df)} 行 冻结")
-            else:
-                log(f"pending {slug}: {latest} 已冻结, 跳过")
+            write_parquet_atomic(df, fp)
+            log(f"pending {slug}: {latest} +{len(df)} 行 冻结")
 
 
 def build_meta():
