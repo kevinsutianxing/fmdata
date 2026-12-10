@@ -1012,15 +1012,29 @@ def _freshness_floor_epoch():
 HTSC_GLOBAL_LOG = os.path.join(HOME, "fmdata", "logs", "fetch_htsc_mcp.log")
 HTSC_GLOBAL_LINE = re.compile(
     r"^\[(\d{4}-\d\d-\d\d) \d\d:\d\d:\d\d\] global: 服务端\d+行\(\d{4}-\d\d-\d\d\.\.(\d{4}-\d\d-\d\d)\)")
+# 2026-12-11（SZ3-110）：同一个抓取脚本里的另两个追加式周度源同病——emotion / hk_short_selling 走
+# _fetch_series，服务端没有新日期就不写盘，mtime 同样不代表新鲜度。实证：12-08 那次上游还没出
+# 新的一周（最新停在 11-28），hk_short_selling 新增 0 行、mtime 停在 12-01，12-10 19:22 起每班
+# 报假 stale。新增同类源时往这张表加一行（正则要带「服务端N行(最小..最大)」）。
+HTSC_SERIES_LINE = {
+    "htsc_global_macro_factors": HTSC_GLOBAL_LINE,
+    "htsc_market_emotion": re.compile(
+        r"^\[(\d{4}-\d\d-\d\d) \d\d:\d\d:\d\d\] htsc_market_emotion\.csv: "
+        r"服务端\d+行\(\d{4}-\d\d-\d\d\.\.(\d{4}-\d\d-\d\d)\)"),
+    "htsc_hk_short_selling": re.compile(
+        r"^\[(\d{4}-\d\d-\d\d) \d\d:\d\d:\d\d\] htsc_hk_short_selling\.csv: "
+        r"服务端\d+行\(\d{4}-\d\d-\d\d\.\.(\d{4}-\d\d-\d\d)\)"),
+}
 
 
-def _htsc_global_verdict(path, now):
-    """返回 (verdict, 说明)，verdict ∈ {"ok", "stale", None}。
+def _htsc_log_verdict(name, path, now):
+    """追加式周度源的判定：看抓取日志，不看 mtime。返回 (verdict, 说明)，verdict ∈ {"ok", "stale", None}。
 
-    ok    = 9 天内抓成功过，且本地最新日期 == 服务端最新日期
+    ok    = 9 天内抓成功过，且本地最新日期不早于服务端最新日期
     stale = 超过 9 天没抓成功，或本地落后服务端
     None  = 抓取日志读不到 / 解析不了 → 调用方退回 mtime 判定
     """
+    line_re = HTSC_SERIES_LINE[name]
     try:
         with open(HTSC_GLOBAL_LOG, encoding="utf-8", errors="replace") as f:
             lines = f.readlines()
@@ -1028,11 +1042,11 @@ def _htsc_global_verdict(path, now):
         return None, "抓取日志读不到"
     fetched = server_max = None
     for line in lines:
-        m = HTSC_GLOBAL_LINE.match(line)
+        m = line_re.match(line)
         if m:
             fetched, server_max = m.group(1), m.group(2)
     if not fetched:
-        return None, "抓取日志里没有 global 行"
+        return None, f"抓取日志里没有 {name} 的行"
     fetched_dt = datetime.strptime(fetched, "%Y-%m-%d")
     if (now - fetched_dt.timestamp()) / 3600 > 9 * 24:
         return "stale", f"周度抓取 {fetched} 后超过 9 天没成功"
@@ -1041,12 +1055,17 @@ def _htsc_global_verdict(path, now):
             local_max = max(r[0] for r in csv.reader(f) if r and r[0][:2] == "20")
     except (OSError, ValueError):
         return None, "本地文件读不到"
-    if local_max != server_max:
+    if local_max < server_max:
         return "stale", f"本地最新 {local_max}，服务端已到 {server_max}"
     lag = (fetched_dt - datetime.strptime(server_max, "%Y-%m-%d")).days
     note = (f"本地已与服务端同步(最近抓取 {fetched}，服务端最新 {server_max}，相隔 {lag} 天)，"
             "跳过 mtime 判定")
-    return "ok", note + ("；⚠️ 上游停更(周度序列正常相隔 4~11 天)" if lag > 16 else "")
+    if lag > 16:
+        note += "；⚠️ 上游停更(周度序列正常相隔 4~11 天)"
+    if local_max > server_max:
+        # 首写冻结：上游撤回或改过最新一期的日期标签时本地不会跟着退，这不是本地没抓到
+        note += f"；本地比服务端还新(本地最新 {local_max})，上游撤回或改过日期标签"
+    return "ok", note
 
 
 def audit_daily_freshness(send_alert=True):
@@ -1095,8 +1114,10 @@ def audit_daily_freshness(send_alert=True):
     # global_macro_factors 到 11-24 仍无新行, fetcher 幂等不写盘 → 221h 假stale;
     # quadrant/emotion 服务端隔周补行同风险)。刷新 cron(周二 08:27, 在审计后)自带
     # 失败告警; weekly 门槛 9d→16d 放宽, 只兜"服务端停更>半月"的真断流。
+    # 2026-12-11（SZ3-110）：hk_short_selling 补进来（它是同一个抓取脚本的第 4 个周度源，上面漏了）。
+    # global / emotion / hk_short_selling 现在先走 _htsc_log_verdict，这里的 16d 只在日志判定不了时兜底。
     WEEKLY_RELAXED_SOURCES = {"htsc_global_macro_factors", "htsc_macro_quadrant",
-                              "htsc_market_emotion"}
+                              "htsc_market_emotion", "htsc_hk_short_selling"}
 
     # 2026-11-17: /status 的 file 字段是 store 扫描产物, 会被同名陈旧副本遮蔽
     # (实证: daily_basic 被 chip_window_20250701_20260930/ 冻结快照遮蔽报 665h 假stale;
@@ -1143,9 +1164,9 @@ def audit_daily_freshness(send_alert=True):
             _floor -= 36 * 3600
         if freq == "weekly" and name in WEEKLY_RELAXED_SOURCES:
             _floor = now - 16 * 24 * 3600
-        if freq == "weekly" and name == "htsc_global_macro_factors":
-            # SZ3-066：见 _htsc_global_verdict。日志判定不了（None）就落回下面的 mtime 判定。
-            verdict, note = _htsc_global_verdict(path, now)
+        if freq == "weekly" and name in HTSC_SERIES_LINE:
+            # SZ3-066 / SZ3-110：见 _htsc_log_verdict。日志判定不了（None）就落回下面的 mtime 判定。
+            verdict, note = _htsc_log_verdict(name, path, now)
             if verdict == "ok":
                 log(f"  ⏭ {name}: {note}", "WARN" if "上游停更" in note else "INFO")
                 continue

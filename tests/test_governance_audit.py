@@ -54,6 +54,8 @@ def test_recipe_retired_reads_top_level_field(gov, tmp_path, monkeypatch):
 # ---------- 新鲜度审计：htsc_global_macro_factors 看抓取日志 ----------
 
 GLOBAL = "[{} 08:27:05] global: 服务端619行(2015-01-02..{}), 新增冻结 0 行\n"
+HK = "[{} 08:27:27] htsc_hk_short_selling.csv: 服务端304行(2021-02-07..{}), 新增冻结 {} 行\n"
+EMO = "[{} 08:27:21] htsc_market_emotion.csv: 服务端1499行(2020-09-22..{}), 新增冻结 {} 行\n"
 
 
 def _verdict_files(tmp_path, monkeypatch, gov, log_text, local_max):
@@ -70,34 +72,34 @@ def test_ok_and_upstream_stalled(tmp_path, monkeypatch, gov):
     p = _verdict_files(tmp_path, monkeypatch, gov,
                        GLOBAL.format("2026-11-24", "2026-11-06")
                        + GLOBAL.format("2026-12-01", "2026-11-06"), "2026-11-06")
-    verdict, note = gov._htsc_global_verdict(p, NOW)
+    verdict, note = gov._htsc_log_verdict("htsc_global_macro_factors", p, NOW)
     assert verdict == "ok" and "上游停更" in note and "2026-11-06" in note
 
 
 def test_ok_and_fresh(tmp_path, monkeypatch, gov):
     p = _verdict_files(tmp_path, monkeypatch, gov,
                        GLOBAL.format("2026-11-27", "2026-11-20"), "2026-11-20")
-    verdict, note = gov._htsc_global_verdict(p, NOW)
+    verdict, note = gov._htsc_log_verdict("htsc_global_macro_factors", p, NOW)
     assert verdict == "ok" and "上游停更" not in note
 
 
 def test_stale_when_fetch_too_old(tmp_path, monkeypatch, gov):
     p = _verdict_files(tmp_path, monkeypatch, gov,
                        GLOBAL.format("2026-11-22", "2026-11-20"), "2026-11-20")
-    verdict, note = gov._htsc_global_verdict(p, NOW)
+    verdict, note = gov._htsc_log_verdict("htsc_global_macro_factors", p, NOW)
     assert verdict == "stale" and "超过 9 天" in note and "2026-11-22" in note
 
 
 def test_fetch_just_inside_window_is_ok(tmp_path, monkeypatch, gov):
     p = _verdict_files(tmp_path, monkeypatch, gov,
                        GLOBAL.format("2026-11-23", "2026-11-20"), "2026-11-20")
-    assert gov._htsc_global_verdict(p, NOW)[0] == "ok"
+    assert gov._htsc_log_verdict("htsc_global_macro_factors", p, NOW)[0] == "ok"
 
 
 def test_stale_when_local_behind_server(tmp_path, monkeypatch, gov):
     p = _verdict_files(tmp_path, monkeypatch, gov,
                        GLOBAL.format("2026-12-01", "2026-11-27"), "2026-11-20")
-    verdict, note = gov._htsc_global_verdict(p, NOW)
+    verdict, note = gov._htsc_log_verdict("htsc_global_macro_factors", p, NOW)
     assert verdict == "stale" and "本地最新 2026-11-20" in note and "2026-11-27" in note
 
 
@@ -108,7 +110,7 @@ def test_stale_when_local_behind_server(tmp_path, monkeypatch, gov):
 ])
 def test_unjudgeable_log_returns_none(tmp_path, monkeypatch, gov, log_text):
     p = _verdict_files(tmp_path, monkeypatch, gov, log_text, "2026-11-06")
-    assert gov._htsc_global_verdict(p, NOW)[0] is None
+    assert gov._htsc_log_verdict("htsc_global_macro_factors", p, NOW)[0] is None
 
 
 def _audit_env(tmp_path, monkeypatch, gov, log_text):
@@ -164,6 +166,100 @@ def test_audit_falls_back_to_mtime_when_log_unjudgeable(tmp_path, monkeypatch, g
     stale = gov.audit_daily_freshness(send_alert=False)
     assert [s[0] for s in stale] == ["htsc_global_macro_factors(weekly)"]
     assert abs(stale[0][1] - 20 * 24) < 1
+
+
+# ---------- SZ3-110（2026-12-11）：另两个追加式周度源也按抓取日志判 ----------
+
+def _series_files(tmp_path, monkeypatch, gov, log_text, local_rows):
+    log = tmp_path / "fetch_htsc_mcp.log"
+    log.write_text(log_text, encoding="utf-8")
+    monkeypatch.setattr(gov, "HTSC_GLOBAL_LOG", str(log))
+    csv_path = tmp_path / "series.csv"
+    csv_path.write_text("date,value,unit\n" + "".join(f"{d},1.0,%\n" for d in local_rows),
+                        encoding="utf-8")
+    return csv_path
+
+
+def test_hkshort_ok_when_upstream_skipped_a_week(tmp_path, monkeypatch, gov):
+    """上游隔周才出：最近一次抓取成功但新增 0 行、mtime 没动——不算 stale。"""
+    p = _series_files(tmp_path, monkeypatch, gov,
+                      HK.format("2026-11-24", "2026-11-21", 2) + HK.format("2026-11-30", "2026-11-21", 0),
+                      ["2026-11-15", "2026-11-21"])
+    verdict, note = gov._htsc_log_verdict("htsc_hk_short_selling", p, NOW)
+    assert verdict == "ok" and "最近抓取 2026-11-30" in note and "服务端最新 2026-11-21" in note
+    assert "上游停更" not in note and "本地比服务端还新" not in note
+
+
+def test_hkshort_stale_when_local_behind_server(tmp_path, monkeypatch, gov):
+    p = _series_files(tmp_path, monkeypatch, gov,
+                      HK.format("2026-11-30", "2026-11-28", 0), ["2026-11-22"])
+    verdict, note = gov._htsc_log_verdict("htsc_hk_short_selling", p, NOW)
+    assert verdict == "stale" and "本地最新 2026-11-22" in note and "2026-11-28" in note
+
+
+def test_emotion_line_is_matched_by_its_own_pattern(tmp_path, monkeypatch, gov):
+    p = _series_files(tmp_path, monkeypatch, gov,
+                      EMO.format("2026-11-25", "2026-11-23", 3), ["2026-11-23"])
+    assert gov._htsc_log_verdict("htsc_market_emotion", p, NOW)[0] == "ok"
+
+
+def test_one_sources_line_does_not_judge_another(tmp_path, monkeypatch, gov):
+    """日志里只有 hkshort 的行时，emotion 判不了（None），不能拿别的源的行来判。"""
+    p = _series_files(tmp_path, monkeypatch, gov,
+                      HK.format("2026-11-30", "2026-11-28", 0), ["2026-11-28"])
+    assert gov._htsc_log_verdict("htsc_market_emotion", p, NOW) == (
+        None, "抓取日志里没有 htsc_market_emotion 的行")
+
+
+def test_local_ahead_of_server_is_ok(tmp_path, monkeypatch, gov):
+    """首写冻结：上游撤回了最新一期，本地比服务端还新，不是本地没抓到。"""
+    p = _series_files(tmp_path, monkeypatch, gov,
+                      HK.format("2026-11-30", "2026-11-22", 0), ["2026-11-22", "2026-11-28"])
+    verdict, note = gov._htsc_log_verdict("htsc_hk_short_selling", p, NOW)
+    assert verdict == "ok" and "本地比服务端还新" in note
+
+
+def test_latest_matching_line_wins(tmp_path, monkeypatch, gov):
+    """一次失败（「hkshort 失败」行不匹配）不会顶掉上一次成功的行。"""
+    p = _series_files(tmp_path, monkeypatch, gov,
+                      HK.format("2026-11-30", "2026-11-28", 0)
+                      + "[2026-12-08 08:27:27] hkshort 失败: 超时\n", ["2026-11-28"])
+    verdict, note = gov._htsc_log_verdict("htsc_hk_short_selling", p, NOW)
+    assert verdict == "ok" and "最近抓取 2026-11-30" in note
+
+
+def _audit_env_hk(tmp_path, monkeypatch, gov, log_text):
+    """在 _audit_env 的小 store 里再加一个 hk_short_selling（weekly，mtime 停在 10 天前）。"""
+    _audit_env(tmp_path, monkeypatch, gov, log_text)
+    store = tmp_path / "fmdata" / "store"
+    (store / "recipes" / "htsc_hk_short_selling.yaml").write_text(
+        "file: data/htsc/htsc_hk_short_selling.csv\n", encoding="utf-8")
+    csv_path = store / "data" / "htsc" / "htsc_hk_short_selling.csv"
+    csv_path.write_text("date,value,unit\n2026-11-28,20.26,%\n", encoding="utf-8")
+    os.utime(csv_path, (NOW - 10 * 86400, NOW - 10 * 86400))
+    monkeypatch.setattr(gov, "get_fmdata_recipes", lambda: {
+        "htsc_global_macro_factors": {"update_freq": "weekly", "source": "agent"},
+        "htsc_hk_short_selling": {"update_freq": "weekly", "source": "agent"},
+        "plain_daily": {"update_freq": "daily", "source": "agent"}})
+    monkeypatch.setattr(gov, "curl_json", lambda url, method="GET", data=None, timeout=30: {
+        "htsc_global_macro_factors": {"file": "data/htsc/htsc_global_macro_factors.csv"},
+        "htsc_hk_short_selling": {"file": "data/htsc/htsc_hk_short_selling.csv"},
+        "plain_daily": {"file": "market/plain.csv"}})
+
+
+def test_audit_hkshort_not_stale_when_upstream_skipped_a_week(tmp_path, monkeypatch, gov, capsys):
+    """SZ3-110 的实况：抓取成功但上游没有新的一周 → 新增 0 行、mtime 过了 9 天线 → 不该报 stale。"""
+    _audit_env_hk(tmp_path, monkeypatch, gov, FRESH + HK.format("2026-11-30", "2026-11-28", 0))
+    assert gov.audit_daily_freshness(send_alert=False) == []
+    out = capsys.readouterr().out
+    assert "⏭ htsc_hk_short_selling" in out and "最近抓取 2026-11-30" in out
+
+
+def test_audit_hkshort_uses_16d_line_when_log_unjudgeable(tmp_path, monkeypatch, gov):
+    """日志里没有它的行时退回 mtime：按 WEEKLY_RELAXED_SOURCES 的 16 天线，不再是 9 天。"""
+    _audit_env_hk(tmp_path, monkeypatch, gov, "nothing here\n")
+    stale = gov.audit_daily_freshness(send_alert=False)
+    assert [s[0] for s in stale] == ["htsc_global_macro_factors(weekly)"]   # 只有 global（mtime 20 天）
 
 
 # ---------- 收尾判定 / 互斥锁 / 退出码（SZ3-006，2026-12-01） ----------
