@@ -1,0 +1,5 @@
+# GVRM gap retries (Asia/Shanghai), after primary pulls, before HK43 sync
+0 7,8 * * 2-6 TZ=Asia/Shanghai GVRM_RETRY_MISSING=1 flock -n /tmp/cboe-iv-surface.lock timeout 480 /usr/bin/python3 -I /home/ubuntu/fmdata/store/scripts/fetch_cboe_iv_surface.py >> /home/ubuntu/fmdata/logs/gvrm_iv_retry.log 2>&1
+0 7,8 * * 1-6 TZ=Asia/Shanghai GVRM_RETRY_MISSING=1 flock -n /tmp/gvrm-etf-retry.lock timeout 200 /usr/bin/python3 /home/ubuntu/fmdata/store/scripts/fetch_etf_flows.py >> /home/ubuntu/fmdata/logs/gvrm_etf_retry.log 2>&1
+45 13 * * 1-5 TZ=Asia/Shanghai GVRM_RETRY_MISSING=1 flock -n /tmp/gvrm-etf-retry.lock timeout 240 /usr/bin/python3 /home/ubuntu/fmdata/store/scripts/fetch_etf_flows.py >> /home/ubuntu/fmdata/logs/gvrm_etf_retry.log 2>&1
+10 9 * * 2-6 TZ=Asia/Shanghai flock -n /tmp/cboe-historical.lock timeout 480 /usr/bin/python3 -I /home/ubuntu/fmdata/store/scripts/fetch_cboe_historical.py >> /home/ubuntu/fmdata/logs/cboe_historical_cron.log 2>&1

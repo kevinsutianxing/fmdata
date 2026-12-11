@@ -814,3 +814,21 @@ def test_main_returns_error_when_the_run_is_aborted(tmp_path, monkeypatch, capsy
     assert "tickers_ok=1/3 fresh=1 stale=0 fallback=0 not_tried=1" in lines[-2]
     assert lines[-1] == "missing tickers (2): QQQ, RUT｜请求失败｜整班停下，另有 1 只没轮到"
     assert (tmp_path / "raw" / "RUT_20261125.json.gz").exists() is False   # 没轮到的不写
+
+
+def test_retry_only_missing_merge_and_preserve(tmp_path, monkeypatch):
+    _main_setup(monkeypatch, tmp_path, "20261125", fail={"QQQ"})
+    assert mod.main() == 1
+    monkeypatch.setenv("GVRM_RETRY_MISSING", "1")
+    day = tmp_path / "summary_20261125.csv"
+    cumulative = tmp_path / "iv_surface_summary.csv"
+    before = [p.read_bytes() for p in (day, cumulative)]
+    _main_setup(monkeypatch, tmp_path, "20261125", stale={"QQQ"})
+    assert mod.main() == 1
+    assert before == [p.read_bytes() for p in (day, cumulative)]
+    _main_setup(monkeypatch, tmp_path, "20261125", fail={"SPY", "RUT"})
+    assert mod.main() == 0
+    for p in (day, cumulative):
+        assert mod.day_summary_tickers(p) == {"SPY", "QQQ", "RUT"}
+    monkeypatch.setattr(mod, "fetch_chain", lambda *a, **k: pytest.fail("unexpected fetch"))
+    assert mod.main() == 0

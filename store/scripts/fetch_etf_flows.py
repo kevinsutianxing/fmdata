@@ -6,6 +6,9 @@
 2026-11-08 建。
 """
 import csv
+import math
+import fcntl
+from zoneinfo import ZoneInfo
 import json
 import tempfile
 import os
@@ -19,6 +22,41 @@ NOW = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 STORE = os.path.expanduser("~/fmdata/store/market")
 ETFS = ["510050.SH", "510300.SH", "510500.SH", "588000.SH"]
 START = "20200101"
+lock = open(f"{STORE}/.etf_flows_a.lock", "a")
+fcntl.flock(lock, fcntl.LOCK_EX)
+path = f"{STORE}/etf_flows_a.csv"
+rows = {}
+if os.path.exists(path):
+    with open(path, newline="") as src:
+        rows = {(r["ts_code"], r["date"]): r for r in csv.DictReader(src)}
+retry = os.getenv("GVRM_RETRY_MISSING") == "1"
+
+
+def valid(value):
+    try:
+        return math.isfinite(float(value)) and float(value) > 0
+    except (ValueError, TypeError):
+        return False
+
+
+def missing():
+    return [c for c in ETFS if not all(valid(rows.get((c, target), {}).get(k))
+                                       for k in ("fd_share", "unit_nav"))]
+
+
+todo = ETFS
+if retry:
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d")
+    with open(f"{STORE}/a_trade_calendar.csv") as f:
+        calendar = {r["cal_date"]: r["is_open"] for r in csv.DictReader(f) if r["exchange"] == "SSE"}
+    if today not in calendar:
+        sys.exit("ETF retry calendar unavailable")
+    target = max(d for d, flag in calendar.items() if flag == "1" and d < today)
+    todo = missing()
+    print("ETF retry", target, todo)
+    if not todo:
+        sys.exit(0)
+    START = target
 KEY = None
 for line in open(os.path.expanduser("~/fmdata/.env")):
     if line.startswith("TUSHARE_TOKEN="):
@@ -27,9 +65,13 @@ if not KEY:
     sys.exit("TUSHARE_TOKEN missing")
 
 pro = ts.pro_api(KEY)
-rows = {}
 coverage = {}
-for code in ETFS:
+prior = f"{STORE}/etf_flows_a_coverage.json"
+if retry and os.path.exists(prior):
+    with open(prior) as f:
+        coverage = json.load(f)["symbols"]
+received = False
+for code in todo:
     share = pro.fund_share(ts_code=code, start_date=START)
     time.sleep(0.5)
     nav = pro.fund_nav(ts_code=code, start_date=START)
@@ -43,12 +85,16 @@ for code in ETFS:
         if not navrow:
             continue
         unit = navrow.get("unit_nav")
-        if unit in (None, "") or unit != unit:
+        if retry and d != target:
+            continue
+        if not valid(unit) or not valid(r.get("fd_share")):
             continue
         joined.add(d)
+        received = True
         rows[(code, d)] = {"ts_code": code, "date": d,
                            "fd_share": r["fd_share"], "unit_nav": unit}
     coverage[code] = {
+        "captured_at": NOW, "query_start": START,
         "share_latest": max((str(row["trade_date"]) for row in shares), default=None),
         "nav_latest": max(nav_by_date, default=None),
         "joined_latest": max(joined, default=None),
@@ -64,7 +110,9 @@ with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=STORE, delete=F
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
-if not rows:
+if retry:
+    print("ETF pending", missing(), {c: coverage[c] for c in todo})
+if not received:
     sys.exit("etf_flows_a: no common share and NAV dates; previous data retained")
 
 cols = ["ts_code", "date", "fd_share", "unit_nav"]
@@ -77,3 +125,6 @@ with open(tmp, "w", newline="") as f:
     w.writerows(allr)
 os.replace(tmp, path)
 print(f"etf_flows_a ok rows={len(allr)} window={allr[0]['date']}..{allr[-1]['date']} fetched_at={NOW}")
+
+if retry and missing():
+    sys.exit(1)

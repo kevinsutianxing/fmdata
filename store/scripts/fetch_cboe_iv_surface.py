@@ -656,7 +656,21 @@ def main() -> int:
     run_start, expected_date = print_run_header()
     cal_date = calendar_expected_us_trade_date()
     # 日历闸门: 只在没点名 tickers 时生效 (点名要标的的调用方是要数据的, 必须真抓)
-    if cal_date is not None and not params.get("tickers"):
+    retry = os.getenv("GVRM_RETRY_MISSING") == "1"
+    if retry:
+        if not cal_date or cal_date != expected_date:
+            log("retry stopped: calendar unavailable or inconsistent")
+            return 1
+        table = STORE / "iv_surface_summary.csv"
+        covered = set()
+        if table.exists():
+            with table.open(newline="") as f:
+                covered = {r["ticker"] for r in csv.DictReader(f) if r["snapshot_date"] == cal_date}
+        tickers = [t for t in tickers if t not in covered]
+        log(f"retry {cal_date} missing={tickers}")
+        if not tickers:
+            return 0
+    elif cal_date is not None and not params.get("tickers"):
         covered = day_summary_tickers(STORE / f"summary_{cal_date}.csv")
         prev = trade_calendar.prev_trading_day("US", cal_date)   # 可能是 None
         prev_covered = day_summary_tickers(STORE / f"summary_{trade_calendar.to_yyyymmdd(prev)}.csv") if prev else set()
@@ -696,6 +710,10 @@ def main() -> int:
             snapshot_date = payload.get("_origin", {}).get("session_date") or us_trade_date(observed_at)
             if "_origin" in payload:
                 fell_back.append(ticker)
+        if retry and snapshot_date != expected_date:
+            behind[ticker] = snapshot_date
+            log(f"retry {ticker} rejected session {snapshot_date}, expected {expected_date}")
+            continue
         if check_stale(ticker, observed_at, snapshot_date, expected_date):
             stale += 1
             behind[ticker] = snapshot_date
@@ -704,6 +722,8 @@ def main() -> int:
         raw_path = raw_dir / f"{ticker}_{snapshot_date}.json.gz"
         write_raw_if_absent(payload, raw_path)
         rows = aggregate(payload, ticker, observed_at, snapshot_date)
+        if retry and not rows:
+            failed.append(ticker)
         all_rows.extend(rows)
         n_exp = len({r["expiry"] for r in rows})
         log(f"[{i}/{len(tickers)}] {ticker}: close={payload['data'].get('close')} "
@@ -715,13 +735,16 @@ def main() -> int:
         time.sleep(pause_left(started))
 
     if not all_rows:
-        log("ERROR: zero rows aggregated")
+        log(f"ERROR: zero rows aggregated missing={failed + not_tried + sorted(behind)}")
         return 1
     observed_dates = {r["snapshot_date"] for r in all_rows}
     for od in sorted(observed_dates):
         day_rows = [r for r in all_rows if r["snapshot_date"] == od]
         out = STORE / f"summary_{od}.csv"
-        log(f"summary: {out} rows={write_day_summary(day_rows, out)}")
+        if retry:
+            append_cumulative(day_rows, out)
+        else:
+            log(f"summary: {out} rows={write_day_summary(day_rows, out)}")
     append_cumulative(all_rows, STORE / "iv_surface_summary.csv")
     log(f"cumulative: {STORE / 'iv_surface_summary.csv'} "
         f"(+{len(all_rows)} this run) tickers_ok={len(tickers) - len(failed) - len(not_tried)}/{len(tickers)} "
