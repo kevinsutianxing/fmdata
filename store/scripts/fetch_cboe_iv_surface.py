@@ -58,6 +58,7 @@ import math
 import os
 import re
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -315,6 +316,42 @@ def _parity_forward(strikes: dict):
     return min(pts, key=lambda p: abs(p[1]))[0]
 
 
+def archive_rejected_nasdaq(ticker, snap, expiry, candidates, close, forward, chain):
+    """Keep one diagnostic record per ticker and session, outside the accepted archive."""
+    if not re.fullmatch(r"[A-Z0-9._-]{1,16}", ticker):
+        return
+    folder = STORE / "rejected_nasdaq"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    target = folder / f"{ticker}_{snap:%Y%m%d}.json.gz"
+    if target.exists():
+        return
+    selected = []
+    active = False
+    header = expiry.strftime("%B %d, %Y").replace(" 0", " ")
+    for row in (chain.get("table") or {}).get("rows", ()):
+        group = row.get("expirygroup")
+        if group:
+            active = group.replace(" 0", " ") == header
+        elif active:
+            selected.append(row)
+    selected.sort(key=lambda row: abs((_num(row.get("strike")) or 0.0) - forward))
+    info = {
+        "ticker": ticker, "session_date": snap.isoformat(),
+        "expiry": expiry.isoformat(), "candidate_closes": candidates,
+        "selected_close": close, "parity_forward": forward,
+        "captured_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "source_timestamp": chain.get("lastTradeTimestamp") or chain.get("asOf"),
+        "matched_expiry_rows": len(selected), "quotes_near_forward": selected[:128],
+    }
+    with tempfile.NamedTemporaryFile(dir=folder) as temp:
+        with gzip.open(temp.name, "wt", encoding="utf-8") as fh:
+            json.dump(info, fh, ensure_ascii=False)
+        try:
+            os.link(temp.name, target)
+        except FileExistsError:
+            pass
+
+
 def nasdaq_chain(ticker: str) -> dict:
     """Nasdaq 期权链 → 和 Cboe 同形的链 (options 里每个合约有 iv / delta / open_interest / volume)。
     每个到期日: 远期取平价; 每档行权价的 IV 只用虚值那一边的中间价算, 实值那一边沿用同一个 IV。
@@ -358,6 +395,10 @@ def nasdaq_chain(ticker: str) -> dict:
             if session != snap.strftime("%Y%m%d"):
                 raise RuntimeError(f"{ticker} 离平价远期最近的收盘价属于 {session}, 不是 {snap:%Y%m%d}, 不要")
             if abs(close / forward - 1) > NASDAQ_FORWARD_TOLERANCE:
+                try:
+                    archive_rejected_nasdaq(ticker, snap, expiry, candidates, close, forward, chain)
+                except (OSError, ValueError, TypeError) as exc:
+                    log(f"  [diagnostic] {ticker}: rejection evidence archive failed ({type(exc).__name__})")
                 raise RuntimeError(f"{ticker} info 的收盘价 {close} 离期权链平价远期 {forward:.4f} 超过 "
                                    f"{NASDAQ_FORWARD_TOLERANCE:.0%}, 不可信")
         years = days / 365.0

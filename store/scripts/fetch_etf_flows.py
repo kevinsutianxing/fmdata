@@ -6,6 +6,8 @@
 2026-11-08 建。
 """
 import csv
+import json
+import tempfile
 import os
 import sys
 import time
@@ -26,22 +28,45 @@ if not KEY:
 
 pro = ts.pro_api(KEY)
 rows = {}
+coverage = {}
 for code in ETFS:
     share = pro.fund_share(ts_code=code, start_date=START)
     time.sleep(0.5)
     nav = pro.fund_nav(ts_code=code, start_date=START)
     time.sleep(0.5)
     nav_by_date = {str(r["nav_date"] or r.get("ann_date")): r for r in nav.to_dict("records")}
-    for r in share.to_dict("records"):
+    shares = share.to_dict("records")
+    joined = set()
+    for r in shares:
         d = str(r["trade_date"])
         navrow = nav_by_date.get(d)
         if not navrow:
             continue
         unit = navrow.get("unit_nav")
-        if unit in (None, ""):
+        if unit in (None, "") or unit != unit:
             continue
+        joined.add(d)
         rows[(code, d)] = {"ts_code": code, "date": d,
                            "fd_share": r["fd_share"], "unit_nav": unit}
+    coverage[code] = {
+        "share_latest": max((str(row["trade_date"]) for row in shares), default=None),
+        "nav_latest": max(nav_by_date, default=None),
+        "joined_latest": max(joined, default=None),
+        "share_rows": len(shares), "nav_dates": len(nav_by_date), "joined_dates": len(joined),
+    }
+
+with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=STORE, delete=False) as status:
+    temporary = status.name
+    try:
+        json.dump({"captured_at": NOW, "symbols": coverage}, status, ensure_ascii=False)
+        status.close()
+        os.replace(temporary, f"{STORE}/etf_flows_a_coverage.json")
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+if not rows:
+    sys.exit("etf_flows_a: no common share and NAV dates; previous data retained")
+
 cols = ["ts_code", "date", "fd_share", "unit_nav"]
 allr = sorted(rows.values(), key=lambda x: (x["ts_code"], x["date"]))
 path = f"{STORE}/etf_flows_a.csv"
