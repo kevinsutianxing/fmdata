@@ -420,25 +420,38 @@ def _sec_flows(ts: str, c6: str, as_of: str) -> dict[str, Any]:
     return _section("ok", out, src)
 
 
-def _industry_of(ts: str, c6: str, as_of: str) -> dict | None:
+def _through(frame, col, as_of):
+    vals = frame[col].astype(str).str.replace("-", "", regex=False).str[:8]
+    return frame[vals.str.fullmatch(r"[0-9]{8}") & (vals <= as_of.replace("-", ""))]
+
+
+def _industry_members(as_of):
     pts = _read_small("sw_industry_pts")
+    if pts.empty:
+        return pts
+    day = int(as_of.replace("-", ""))
+    begin = pd.to_numeric(pts.in_date, errors="raise")
+    end = pd.to_numeric(pts.out_date, errors="raise")
+    valid = pts[(begin <= day) & (end.isna() | (day < end))].copy()
+    valid["stock_code"] = valid.stock_code.astype(str).str.replace(r"[.]0$", "", regex=True).str.zfill(6)
+    return valid[~valid.stock_code.duplicated(keep=False)]
+
+
+def _industry_of(ts: str, c6: str, as_of: str) -> dict | None:
+    pts = _industry_members(as_of)
     if pts.empty:
         return None
     f = pts[_code_mask(pts["stock_code"], c6, ts)]
-    if f.empty:
+    if len(f) != 1:
         return None
-    today = as_of.replace("-", "")
-    f = f[(f["out_date"].isna()) | (f["out_date"].astype(str) <= "9999-")]
-    row = f.sort_values("in_date", ascending=False).iloc[0].to_dict()
-    row = {k: (None if pd.isna(v) else v) for k, v in row.items()}
-    return row
+    return {k: (None if pd.isna(v) else v) for k, v in f.iloc[0].to_dict().items()}
 
 
 def _sec_industry(ts: str, c6: str, as_of: str) -> dict[str, Any]:
     src = ["sw_industry_pts", "sw_first_level_close", "sw_pe_history", "sw_pb_history", "soochow_industry_flow"]
     row = _industry_of(ts, c6, as_of)
     if not row:
-        return _empty(src, f"no PIT industry mapping for {ts}")
+        return _empty(src, f"no effective industry mapping for {ts}")
     out: dict[str, Any] = {"industry": row}
     l1_name = str(row.get("l1_name") or "")
     for label, name in (("industry_pe", "sw_pe_history"), ("industry_pb", "sw_pb_history")):
@@ -446,6 +459,9 @@ def _sec_industry(ts: str, c6: str, as_of: str) -> dict[str, Any]:
             wide = _read_small(name)
             if not wide.empty and l1_name and l1_name in wide.columns:
                 datecol = wide.columns[0]
+                wide = _through(wide, datecol, as_of)
+                if wide.empty:
+                    continue
                 lastrow = wide.sort_values(datecol).iloc[-1]
                 out[label] = {"as_of": str(lastrow[datecol]), "value": lastrow.get(l1_name)}
         except Exception as exc:  # noqa: BLE001
@@ -454,7 +470,7 @@ def _sec_industry(ts: str, c6: str, as_of: str) -> dict[str, Any]:
         close = _read_small("sw_first_level_close")
         if not close.empty and l1_name and l1_name in close.columns:
             datecol = close.columns[0]
-            s = close[[datecol, l1_name]].dropna().sort_values(datecol)
+            s = _through(close, datecol, as_of)[[datecol, l1_name]].dropna().sort_values(datecol)
             if len(s) >= 2:
                 out["industry_perf_1y"] = {
                     "latest": float(s[l1_name].iloc[-1]),
@@ -465,7 +481,7 @@ def _sec_industry(ts: str, c6: str, as_of: str) -> dict[str, Any]:
     try:
         sv = _read_small("sw_fundamentals_v10")
         l1_code = str(row.get("l1_code") or "")
-        if not sv.empty and l1_code:
+        if as_of.replace("-", "") == datetime.now().strftime("%Y%m%d") and not sv.empty and l1_code:
             hit = sv[sv["ts_code"].astype(str) == l1_code].sort_values("period")
             if not hit.empty:
                 r = hit.iloc[-1]
@@ -475,7 +491,7 @@ def _sec_industry(ts: str, c6: str, as_of: str) -> dict[str, Any]:
         out["industry_fundamentals"] = {"error": str(exc)[:150]}
     try:
         hg = _read_small("historical_industry_growth")
-        if not hg.empty and l1_name:
+        if as_of.replace("-", "") == datetime.now().strftime("%Y%m%d") and not hg.empty and l1_name:
             hit = hg[hg["industry_name"].astype(str) == l1_name].sort_values("period")
             if not hit.empty:
                 r = hit.iloc[-1]
@@ -484,7 +500,7 @@ def _sec_industry(ts: str, c6: str, as_of: str) -> dict[str, Any]:
                                           "median_roe": r.get("median_roe"), "stock_count": r.get("stock_count")}
     except Exception as exc:  # noqa: BLE001
         out["industry_growth"] = {"error": str(exc)[:150]}
-    return _section("ok", out, src, note="行业归属为 PIT (sw_industry_pts); 宽表列名=申万一级行业中文名")
+    return _section("ok", out, src, note="SW2021 重述行业，非历史发布版本")
 
 
 def _sec_comps(ts: str, c6: str, as_of: str) -> dict[str, Any]:
@@ -493,15 +509,16 @@ def _sec_comps(ts: str, c6: str, as_of: str) -> dict[str, Any]:
     if not row:
         return _empty(src, "no industry mapping → comps unavailable")
     l1, l1_name = str(row.get("l1_code") or ""), row.get("l1_name")
-    pts = _read_small("sw_industry_pts")
-    members = pts[(pts["l1_code"] == l1) & (pts["out_date"].isna())] if not pts.empty else pd.DataFrame()
+    pts = _industry_members(as_of)
+    members = pts[pts["l1_code"] == l1] if not pts.empty else pd.DataFrame()
     if members.empty:
-        return _empty(src, f"no current members in {l1}")
+        return _empty(src, f"no effective members in {l1}")
     codes = members["stock_code"].astype(str).str[:6]
     # 邻近市值: 用 daily_basic_hist 最新快照的总市值排距离
     db = _read_small("daily_basic_hist", usecols=["ts_code", "trade_date", "total_mv", "pe_ttm", "pb"])
     med: dict[str, Any] = {}
     if not db.empty:
+        db = _through(db, "trade_date", as_of)
         snap = db.sort_values("trade_date").groupby("ts_code").tail(1).set_index("ts_code")
         target_mv = snap.at[ts, "total_mv"] if ts in snap.index and pd.notna(snap.at[ts, "total_mv"]) else None
         pool = snap[snap.index.astype(str).str[:6].isin(set(codes))]
@@ -527,9 +544,9 @@ def _sec_comps(ts: str, c6: str, as_of: str) -> dict[str, Any]:
             "fina_indicator_combined",
             lambda ch: ch["ts_code"].astype(str).str[:6].isin(set(codes)) | _code_mask(ch["ts_code"], c6, ts),
             usecols=["ts_code", "ann_date", "end_date", "roe", "or_yoy", "dt_netprofit_yoy"],
-            cache_id="comps:" + l1,
+            cache_id="comps:" + l1 + ":" + as_of,
         )
-        for tc, grp in fina.groupby("ts_code"):
+        for tc, grp in _through(fina, "ann_date", as_of).groupby("ts_code"):
             if tc in med:
                 last = grp.sort_values("ann_date").iloc[-1]
                 med[tc]["roe"] = None if pd.isna(last["roe"]) else float(last["roe"])
@@ -539,7 +556,7 @@ def _sec_comps(ts: str, c6: str, as_of: str) -> dict[str, Any]:
     med_row = None
     try:
         ext = _read_small("extended_industry_median")
-        if not ext.empty and l1_name:
+        if as_of.replace("-", "") == datetime.now().strftime("%Y%m%d") and not ext.empty and l1_name:
             hit = ext[ext["industry"].astype(str) == str(l1_name)].sort_values("period")
             if not hit.empty:
                 r = hit.iloc[-1]
@@ -549,7 +566,7 @@ def _sec_comps(ts: str, c6: str, as_of: str) -> dict[str, Any]:
     return _section(
         "ok",
         {"l1": l1, "l1_name": l1_name, "peer_set": "市值邻近" if med else "fina_only", "comps": list(med.values()), "industry_median": med_row},
-        src,
+        src, note="SW2021 重述行业，非历史发布版本",
     )
 
 

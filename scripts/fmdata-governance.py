@@ -1090,11 +1090,6 @@ def audit_daily_freshness(send_alert=True):
         log("  无法获取全量 status，跳过审计", "WARN")
         return []
     no_file = 0
-    # 上游节奏型月度源: 数据新鲜度由上游发布节奏决定, file-mtime 判定只会误报
-    # (sw_industry_pts=SW半年评审才变更, in_date max 2026-07-03 即最新)
-    # 2026-12-03 (SZ3-077): report_rc_monthly 摘出——它不是上游节奏型, 是刷新脚本只取月末、月份写死到 9 月,
-    # 每次都退出 0 (原先记的「滞后>45d」就是这个洞)。现在按日增量 (update_freq=daily), 走下面的 mtime 判定。
-    UPSTREAM_PACED_MONTHLY = {"sw_industry_pts"}
     # 2026-11-18: v1 退役源(get_factor_value 已下线, CSV 改名 RETIRED-20261117)。recipe 保留
     # 作文档锚(yaml 描述含 RETIRED 说明), 审计跳过; 活基=sw_raw/chip_monthend_v2 自有刷新链
     RETIRED_SOURCES = {"sw_factor_value"}
@@ -1142,9 +1137,6 @@ def audit_daily_freshness(send_alert=True):
             continue
         # static 表设计上不自动刷新(analyst_eps_forecast 类历史锚定表), mtime 判定无意义
         if info.get("source") == "static" or not info.get("_auto_fetch", True):
-            continue
-        if name in UPSTREAM_PACED_MONTHLY:
-            log(f"  ⏭ {name}: 上游节奏型月度源, 跳过 mtime 判定(内容新鲜度由上游决定)")
             continue
         if name in RETIRED_SOURCES:
             log(f"  ⏭ {name}: 退役源(sw v1, 2026-11-17), 跳过审计")

@@ -5,12 +5,7 @@
 行业级: 只取**完整月末**快照(TRADE_DATE=日历月末 且 该月已完结)——月内进行中快照(如 20261102)
         分数会变,PIT 不安全,按设计排除;断言每新增月恰 30 行业、4 得分列全非空、行业名可映射;
         append 进 store/factors/sw_ind_rot_monthend_v2.parquet(改前备份 .bak.{ym})。
-个股级: 对"行业级有而个股级缺"的月,按 checkpoint sw2-indrot-20261106 的 PIT 层级重导
-        (v1 broadcast 分组 95.3% → pts in/out 窗口 3.4% → 最近 v1 在册月 carry 1.2%,
-         逻辑逐段移植 materialize2.py),追加进 store/csi1800_data/sw2_indrot_stock_*.parquet
-        (备份 .bak.{ym})。当月 1800 网格 = spine_1800 parquet 优先(cons7 每月 7 日扩),
-        缺月时用指数权重并集(300∪500∪1000, 恰 1800)现算;两者都没有 → DEFER 非失败
-        (cons7 扩脊柱后重跑本脚本即补);但缺口月落后 >1 月(脊柱链断)→ 告警退出。
+个股级: 使用月末交易日有效的 SW2021 重述分类，非历史发布版本。不从未来补值。
 幂等: 目标月已在对应 parquet → no-op 退出 0;拉取层按 CSV 已有 TRADE_DATE 跳过。
 失败(断言违例/该到未到/意外异常)→ 非零退出,由 sw_v2_monthly_refresh.sh 的 run_pull 发飞书告警。
 用法: python3 sw_indrot_monthly_catchup.py  (无参数,每次全量扫描缺口;TZ 钉 Asia/Shanghai)
@@ -201,85 +196,16 @@ def all_a_codes_for_ym(ym):
 
 
 def assign_l1(target_ym, codes, me_dates, ind):
-    """(ym,ts_code)→l1 PIT 归属(v1grp→sw_class_pit→ptswin→stock_map→carry)。"""
-    pts = pd.read_csv(PTS_CSV, dtype={"stock_code": str, "in_date": str, "out_date": str})
-    pts["out_f"] = pts["out_date"].fillna("99999999")
-    pts["ts_code"] = pts["stock_code"].map(
-        lambda c: c + (".SH" if c.startswith("6") else ".BJ" if c.startswith(("4", "8", "9")) else ".SZ"))
-    pts_l1 = pts.set_index("ts_code")[["in_date", "out_f", "l1_code"]]
-
-    # 行业中文名 → industry_code (含 30 个目标行业；综合不入 ind 故自然置 NaN)
-    name_to_l1 = dict(zip(ind["industry_name"], ind["industry_code"]))
-    for k, v in pts.groupby("l1_name")["l1_code"].agg(lambda s: s.mode().iat[0]).items():
-        name_to_l1.setdefault(k, v)
-
-    v1 = pd.read_parquet(V1_FROZEN, columns=["date", "ts_code", "行业轮动"])
-    v1["ym"] = v1.date.str[:7].str.replace("-", "")
-    v1 = v1[v1.ym.isin(me_dates) & v1["行业轮动"].notna()]
-    v1["grp"] = v1.groupby("ym", sort=False)["行业轮动"].transform(lambda s: pd.factorize(s)[0])
-    vv = v1.merge(pts[["ts_code", "in_date", "out_f", "l1_code"]], on="ts_code", how="left")
-    vv["D"] = vv.ym.map(me_dates)
-    vv["ok"] = vv.l1_code.notna() & (vv.in_date <= vv.D) & (vv.out_f > vv.D)
-    maj = (vv[vv.ok].groupby(["ym", "grp", "l1_code"]).size().reset_index(name="n")
-           .sort_values("n").groupby(["ym", "grp"]).tail(1)
-           .rename(columns={"l1_code": "g_l1"})[["ym", "grp", "g_l1"]])
-    grp_ref = v1[["ym", "ts_code", "grp"]].merge(maj, on=["ym", "grp"], how="left")
-
-    assign = pd.DataFrame({"ym": target_ym, "ts_code": codes})
-    d_compact = me_dates[target_ym]
-    d_iso = f"{d_compact[:4]}-{d_compact[4:6]}-{d_compact[6:8]}"
-    assign["D"] = d_compact
-    assign = assign.merge(grp_ref[["ym", "ts_code", "g_l1"]], on=["ym", "ts_code"], how="left")
-    assign["src"] = None
-    assign.loc[assign.g_l1.notna(), "src"] = "v1grp"
-
-    # Layer 2: all_a_sw_class_pit (覆盖全A含北交所)
-    if os.path.exists(SW_CLASS_PIT):
-        need_sw = assign.g_l1.isna()
-        if need_sw.any():
-            sw_pit = pd.read_parquet(SW_CLASS_PIT)
-            sw_pit["af"] = sw_pit["active_from"].fillna("1900-01-01").astype(str)
-            sw_pit["at"] = sw_pit["active_to"].fillna("9999-12-31").astype(str)
-            act = sw_pit[(sw_pit["af"] <= d_iso) & (sw_pit["at"] > d_iso)].copy()
-            act = act.sort_values("af").drop_duplicates("ts_code", keep="last")
-            act["sw_l1"] = act["sector_l1_label"].map(name_to_l1)
-            sw_map_pit = dict(zip(act["ts_code"], act["sw_l1"]))
-            assign.loc[need_sw, "g_l1"] = assign.loc[need_sw, "ts_code"].map(sw_map_pit)
-            assign.loc[assign.g_l1.notna() & assign.src.isna(), "src"] = "sw_pit"
-
-    # Layer 3: sw_industry_pts 窗口
-    need = assign.g_l1.isna()
-    if need.any():
-        pl = pts_l1.reindex(assign.loc[need, "ts_code"]).reset_index(drop=True)
-        pl.index = assign.index[need]
-        okwin = (pl.l1_code.notna() & (pl.in_date <= assign.loc[need, "D"].values)
-                 & (pl.out_f > assign.loc[need, "D"].values))
-        assign.loc[need, "g_l1"] = np.where(okwin, pl.l1_code, None)
-        assign.loc[assign.g_l1.notna() & assign.src.isna(), "src"] = "ptswin"
-
-    # Layer 4: stock_sw_industry_map 静兜底
-    need_m = assign.g_l1.isna()
-    if need_m.any() and os.path.exists(SW_STOCK_MAP):
-        smap = pd.read_csv(SW_STOCK_MAP, dtype=str).drop_duplicates("stock_code", keep="last")
-        smap_dict = dict(zip(smap["stock_code"], smap["sw_l1"]))
-        assign.loc[need_m, "g_l1"] = assign.loc[need_m, "ts_code"].map(smap_dict)
-        assign.loc[assign.g_l1.notna() & assign.src.isna(), "src"] = "smap"
-
-    # Layer 5: carry
-    _lk = grp_ref.dropna(subset=["g_l1"])[["ym", "ts_code", "g_l1"]]
-    last_known = {tc: dict(zip(g.ym, g.g_l1)) for tc, g in _lk.groupby("ts_code")}
-
-    def nearest(tc):
-        h = last_known.get(tc)
-        if not h:
-            return None
-        ys = sorted(h.keys(), key=lambda y: (abs(int(y) - int(target_ym)), -int(y)))
-        return h[ys[0]]
-
-    need2 = assign.g_l1.isna()
-    if need2.any():
-        assign.loc[need2, "g_l1"] = [nearest(t) for t in assign.loc[need2, "ts_code"]]
-        assign.loc[assign.g_l1.notna() & assign.src.isna(), "src"] = "carry"
+    """Use effective intervals only. Do not backfill from future or static groups."""
+    pts = pd.read_csv(PTS_CSV, dtype=str)
+    day = me_dates[target_ym]
+    valid = pts[(pts.in_date <= day) & (pts.out_date.fillna("99999999") > day)]
+    if valid.stock_code.duplicated().any():
+        raise ValueError("conflicting SW membership")
+    assign = pd.DataFrame({"ym": target_ym, "ts_code": codes, "D": day})
+    assign["g_l1"] = assign.ts_code.str[:6].map(valid.set_index("stock_code").l1_code)
+    assign["src"] = "sw2021_effective"
+    assign.loc[assign.g_l1.isna(), "src"] = "missing"
     return assign
 
 
@@ -291,8 +217,9 @@ def catchup_stock(ind):
     if not targets:
         log(f"[NO-OP] 个股级无缺月(已含 {stock.ym.min()}..{stock.ym.max()} 共 {stock.ym.nunique()} 月)")
         return
-    me_dates = {p.strftime("%Y%m"): p.end_time.strftime("%Y%m%d")
-                for p in pd.period_range("2021-01", max(targets), freq="M")}
+    cal = pd.read_csv(os.path.join(MKT, "a_trade_calendar.csv"), dtype=str)
+    days = cal.loc[(cal.exchange == "SSE") & (cal.is_open == "1"), "cal_date"]
+    me_dates = days.groupby(days.str[:6]).max().to_dict()
     ind_scores = ind[["ym", "industry_code"] + SCORE_COLS]
     deferred = []
     for ym in targets:

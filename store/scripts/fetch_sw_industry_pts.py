@@ -1,133 +1,190 @@
-#!/usr/bin/env python3
-"""拉取申万行业 point-in-time 映射（L1/L2/L3 全层级，带 in_date/out_date 窗口）。
-
-数据源：tushare index_classify（行业树）+ index_member（成分股进出事件流）。
-- index_classify(src='SW2021'): 511 条，含 index_code/industry_name/level/parent_code。
-- index_member(index_code=X): 该指数成分股的 (con_code, in_date, out_date) 事件流。
-
-输出策略：L3 驱动为主（最细，覆盖 ~99% 票），L2/L1 逐级 fallback 补漏；
-每只票只保留其可用的最细级别，避免同票多级别行混淆 loader 的去重。
-最终 CSV：stock_code, in_date, out_date, l1_code, l1_name, l2_code, l2_name, l3_code, l3_name
-（无该级别时对应字段空）。loader 按 effective_date 过滤 in_date<=eff<out_date 复原任一时点归属。
-
-刷新频率：申万行业调整每年只有几次（半年评审），月刷新足够；recipe update_freq=monthly。
+"""SW2021 effective intervals, NOT historical publication vintages.
+Keep every episode. CSV out_date is exclusive. Raw API exits are inclusive.
 """
-import os
-import sys
-import time
 import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import tempfile
+import time
+
 import pandas as pd
 import tushare as ts
 
-OUT_CSV = os.path.expanduser("~/fmdata/store/fundamentals/sw_industry_pts.csv")
+STORE = Path(__file__).resolve().parents[1]
+FIELDS = "stock_code in_date out_date l1_code l1_name l2_code l2_name l3_code l3_name".split()
 
 
-def _retry(pro_func, *args, **kwargs):
-    """tushare 限频退避：遇到 rate/credit 异常睡 5s 重试，最多 4 次。"""
-    for attempt in range(4):
-        try:
-            return pro_func(*args, **kwargs)
-        except Exception as e:
-            msg = str(e)
-            if any(k in msg for k in ("频率", "limit", "每分钟", "积分", "credit", "20000")) and attempt < 3:
-                time.sleep(5 + attempt * 5)
-                continue
-            raise
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
 
 
-def main():
-    ts.set_token(os.environ.get("TUSHARE_TOKEN", ""))
-    pro = ts.pro_api()
+def normalize(raw, tree):
+    x = raw.copy()
+    x = x.loc[x.ts_code != "T00018.SH"].copy()  # nonnumeric legacy security kept in raw
+    require(tree.index_code.nunique() == len(tree) == 31, "invalid SW2021 tree")
+    names = tree.set_index("index_code").industry_name
+    require(x.l1_code.map(names).eq(x.l1_name).all(), "industry tree mismatch")
+    require(x.ts_code.str.fullmatch(r"[0-9]{6}\.(SH|SZ|BJ)", na=False).all(), "bad ticker")
+    x["stock_code"] = x.ts_code.str[:6]
+    require(x.stock_code.nunique() == x.ts_code.nunique(), "ambiguous ticker")
+    require(not x[[k for k in FIELDS if k != "out_date"]].replace("", None).isna().any().any(), "null fields")
+    x = x.sort_values(["stock_code", "in_date"]).reset_index(drop=True)
+    require(not x.duplicated(["stock_code", "in_date"]).any(), "duplicate event")
+    start = pd.to_datetime(x.in_date, format="%Y%m%d")
+    end = pd.to_datetime(x.out_date, format="%Y%m%d")
+    require((x.is_new == "Y").eq(end.isna()).all(), "open interval flag mismatch")
+    require(not (end < start).any(), "reversed interval")
+    nxt = start.groupby(x.stock_code).shift(-1)
+    require(not (nxt.notna() & (end.isna() | (end > nxt))).any(), "overlap")
+    # Same day replacement (e.g. 688691) belongs to the incoming record.
+    stop = (end + pd.Timedelta(days=1)).mask(nxt.eq(end), nxt)
+    x["out_date"] = stop.dt.strftime("%Y%m%d")
+    x["in_date"] = start.dt.strftime("%Y%m%d")
+    return x[FIELDS]
 
-    print("[1/3] fetch index_classify (SW2021 行业树)...", file=sys.stderr)
-    classify = _retry(pro.index_classify, src="SW2021")
-    print(f"  rows={len(classify)} level分布={classify['level'].value_counts().to_dict()}", file=sys.stderr)
 
-    name_map = dict(zip(classify["index_code"], classify["industry_name"]))
-    # 注意：parent_code 用的是父级的 industry_code（非 index_code），必须按 industry_code 反查父 row
-    classify["parent_code"] = classify["parent_code"].astype(str)
-    classify["industry_code"] = classify["industry_code"].astype(str)
-    by_idx = {r.index_code: r for r in classify.itertuples()}             # index_code -> row
-    by_icode = {r.industry_code: r for r in classify.itertuples()}        # industry_code -> row
-
-    def walk(idx_code: str, level: str):
-        """返回 (l1_code,l1_name,l2_code,l2_name,l3_code,l3_name)。按 industry_code 链上溯。"""
-        row = by_idx.get(idx_code)
-        l1c = l1n = l2c = l2n = l3c = l3n = ""
-        if row is None:
-            return l1c, l1n, l2c, l2n, l3c, l3n
-        if level == "L3":
-            l3c, l3n = idx_code, row.industry_name
-            l2 = by_icode.get(str(row.parent_code))
-            if l2 is not None:
-                l2c, l2n = l2.index_code, l2.industry_name
-                l1 = by_icode.get(str(l2.parent_code))
-                if l1 is not None:
-                    l1c, l1n = l1.index_code, l1.industry_name
-        elif level == "L2":
-            l2c, l2n = idx_code, row.industry_name
-            l1 = by_icode.get(str(row.parent_code))
-            if l1 is not None:
-                l1c, l1n = l1.index_code, l1.industry_name
-        else:  # L1
-            l1c, l1n = idx_code, row.industry_name
-        return l1c, l1n, l2c, l2n, l3c, l3n
-
-    # 按 level 分组，从最细开始拉
-    levels = ["L3", "L2", "L1"]
-    seen_stocks = set()  # 已被更细级别覆盖的票，fallback 时跳过
-    out_rows = []
-    stats = {}
-
-    for level in levels:
-        idx_codes = classify.loc[classify["level"] == level, "index_code"].tolist()
-        stats[level] = {"indices": len(idx_codes), "rows": 0, "stocks_new": 0}
-        print(f"[2/3] fetch index_member for {level}: {len(idx_codes)} indices...", file=sys.stderr)
-        for i, idx_code in enumerate(idx_codes):
+def fetch(api):
+    def query(method, **kwargs):
+        for attempt in range(3):
             try:
-                m = _retry(pro.index_member, index_code=idx_code)
-            except Exception as e:
-                print(f"  WARN {idx_code}: {e}", file=sys.stderr)
+                data = api.query(method, **kwargs)
+                require(data is not None and len(data) < (6000 if method == "stock_basic" else 2000), "missing/truncated response")
+                return data
+            except Exception:
+                if attempt == 2:
+                    raise RuntimeError(f"failed {method} {kwargs}") from None
+                time.sleep(4)
+    tree = query("index_classify", src="SW2021", level="L1")
+    require(len(tree) == tree.index_code.nunique() == 31, "invalid tree")
+    parts = []
+    for code in sorted(tree.index_code):
+        for flag in ("Y", "N"):
+            part = query("index_member_all", l1_code=code, is_new=flag)
+            require(len(part) or flag == "N", f"empty {code}")
+            if len(part):
+                require(part.l1_code.eq(code).all() and part.is_new.eq(flag).all(), "wrong partition")
+                parts.append(part)
+            time.sleep(.42)
+    listings = pd.concat([query("stock_basic", list_status=k,
+        fields="ts_code,name,list_date,delist_date") for k in ("L","D","P")], ignore_index=True)
+    return pd.concat(parts, ignore_index=True), tree, listings
+
+
+def supplement(data, life, raw, gf):
+    """Fill only unoccupied SW2021 intervals. Never extend past the observation.
+    Ambiguous GF intervals and unidentifiable L2/L3 tuples stay unfilled.
+    """
+    from collections import defaultdict
+    names = ["l1_name", "l2_name", "l3_name"]
+    codes = ["l1_code", "l2_code", "l3_code"]
+    dictionary = raw[names+codes].drop_duplicates()
+    dictionary = dictionary[~dictionary.duplicated(names, keep=False)]
+    g = gf.rename(columns={"ticker_id":"ts_code", "sector_l1_label":"l1_name",
+        "sector_l2_label":"l2_name", "sector_l3_label":"l3_name"})
+    g = g.merge(dictionary, on=names, how="inner").merge(life, on="ts_code", how="inner")
+    limit = (dt.datetime.now(dt.timezone(dt.timedelta(hours=8))) + dt.timedelta(days=1)).strftime("%Y%m%d")
+    g["start"] = pd.to_datetime(g.active_from).dt.strftime("%Y%m%d")
+    g["stop"] = (pd.to_datetime(g.active_to) + pd.Timedelta(days=1)).dt.strftime("%Y%m%d").fillna(limit)
+    primary, events = defaultdict(list), defaultdict(list)
+    for r in data.itertuples():
+        primary[r.stock_code].append((r.in_date, r.out_date if pd.notna(r.out_date) else "99999999"))
+    for r in g.itertuples():
+        start = max(r.start, r.list_date)
+        end = min(r.stop, limit, r.delist_date if pd.notna(r.delist_date) else limit)
+        if start < end:
+            events[r.stock_code].append((start, end, tuple(getattr(r,k) for k in FIELDS[3:])))
+    extra = []
+    for key, rows in events.items():
+        pts = sorted({v for r in primary[key]+rows for v in r[:2]})
+        for lo, hi in zip(pts, pts[1:]):
+            if any(a <= lo < b for a,b in primary[key]):
                 continue
-            if m is None or len(m) == 0:
-                continue
-            l1_code, l1_name, l2_code, l2_name, l3_code, l3_name = walk(idx_code, level)
+            matches = {v for a,b,v in rows if a <= lo < b}
+            if len(matches) == 1:
+                extra.append([key,lo,hi,*next(iter(matches))])
+    return pd.DataFrame(extra, columns=FIELDS)
 
-            for _, r in m.iterrows():
-                stock = str(r["con_code"]).zfill(6)[:6]
-                # fallback 级别只收新票
-                if stock in seen_stocks:
-                    continue
-                out_rows.append({
-                    "stock_code": stock,
-                    "in_date": str(r.get("in_date", "")),
-                    "out_date": "" if pd.isna(r.get("out_date")) else str(r.get("out_date")),
-                    "l1_code": l1_code, "l1_name": l1_name,
-                    "l2_code": l2_code, "l2_name": l2_name,
-                    "l3_code": l3_code, "l3_name": l3_name,
-                })
-                seen_stocks.add(stock)
-                stats[level]["rows"] += 1
-            stats[level]["stocks_new"] = len(seen_stocks) - sum(stats[k]["stocks_new"] for k in levels if k != level and levels.index(k) < levels.index(level))
-            if (i + 1) % 25 == 0:
-                print(f"  {level} progress: {i+1}/{len(idx_codes)} (cumu stocks={len(seen_stocks)})", file=sys.stderr)
-            time.sleep(0.18)  # tushare 限频保护
 
-    if not out_rows:
-        print("ERROR: no data fetched", file=sys.stderr)
-        sys.exit(1)
+def publish(raw, tree, listings, root):
+    events = normalize(raw, tree)
+    life = listings.copy()
+    require(life.ts_code.is_unique and life.list_date.notna().all(), "invalid listing history")
+    for col in ["list_date","delist_date"]:
+        life[col] = pd.to_datetime(life[col], format="%Y%m%d").dt.strftime("%Y%m%d")
+    life = life[life.ts_code.str.fullmatch(r"[0-9]{6}\.(SH|SZ|BJ)")].copy()
+    life["stock_code"] = life.ts_code.str[:6]
+    require(life.stock_code.is_unique and life.delist_date.notna().sum() >= 300, "incomplete listing history")
+    events["ts_code"] = events.stock_code.map(raw.set_index(raw.ts_code.str[:6]).ts_code.to_dict())
+    x = events.merge(life, how="left", on=["stock_code","ts_code"], validate="m:1")
+    start = x.in_date.where(x.in_date >= x.list_date, x.list_date)
+    stop = x.out_date.fillna("99999999")
+    stop = stop.where(stop <= x.delist_date.fillna("99999999"), x.delist_date)
+    valid = start.notna() & (start < stop)
+    x["in_date"], x["out_date"] = start, stop.mask(stop.eq("99999999"))
+    data = x.loc[valid, FIELDS]
+    require(not data.duplicated(["stock_code","in_date"]).any(), "clipped duplicates")
+    require(data.out_date.isna().sum() >= 5500, "active coverage loss")
+    today = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).strftime("%Y%m%d")
+    active = set(life.loc[(life.list_date <= today) & (life.delist_date.fillna("99999999") > today), "stock_code"])
+    covered = set(data.loc[(data.in_date <= today) & (data.out_date.fillna("99999999") > today),"stock_code"])
+    require(active == covered, f"active universe mismatch {sorted(active ^ covered)[:10]}")
+    require(len(data) >= 7800 and data.out_date.notna().sum() >= 2300, "primary history incomplete")
+    gf = pd.read_parquet("/data/gfclaw/local_market_data/eq_sw_class_event")
+    extra = supplement(data, life, raw, gf)
+    data = pd.concat([data,extra], ignore_index=True).sort_values(["stock_code","in_date"])
+    following = data.groupby("stock_code").in_date.shift(-1)
+    require(not (following.notna() & (data.out_date.fillna("99999999") > following)).any(), "overlap after merge")
+    require(len(data) >= 7800, "event coverage loss")
+    require(set(data.l1_code) == set(tree.index_code), "missing sector")
+    if not (root / "research_export/sw_vintages").exists():
+        require((data.out_date.notna()).sum() >= 2325, "initial history incomplete")
 
-    df = pd.DataFrame(out_rows)
-    # 去重（同票同窗口同级别，理论上不存在但防御）
-    df = df.drop_duplicates(["stock_code", "in_date", "out_date"]).reset_index(drop=True)
-    df = df.sort_values(["stock_code", "in_date"]).reset_index(drop=True)
-
-    os.makedirs(os.path.dirname(OUT_CSV), exist_ok=True)
-    df.to_csv(OUT_CSV, index=False)
-    print(f"[3/3] saved {len(df)} rows ({df['stock_code'].nunique()} stocks) to {OUT_CSV}", file=sys.stderr)
-    print(f"  L3覆盖={stats['L3']['rows']} L2补漏={stats['L2']['rows']} L1补漏={stats['L1']['rows']}", file=sys.stderr)
-    print(f"OK rows={len(df)} stocks={df['stock_code'].nunique()}")
+    output = root / "fundamentals/sw_industry_pts.csv"
+    if output.exists():
+        prior = pd.read_csv(output, dtype=str)
+        if prior.stock_code.duplicated().any():
+            # Protect complete old coverage, including the end of each interval.
+            coverage = {}
+            for item in data.itertuples():
+                coverage.setdefault(item.stock_code, []).append((item.in_date, item.out_date if pd.notna(item.out_date) else "99999999"))
+            for item in prior.itertuples():
+                cursor = item.in_date
+                stop = min(item.out_date if pd.notna(item.out_date) else today, today)
+                for lo, hi in coverage.get(item.stock_code, []):
+                    if lo <= cursor < hi:
+                        cursor = hi
+                require(cursor >= stop, f"coverage regressed {item.stock_code} {cursor}")
+            require((set(prior.stock_code[prior.out_date.isna()]) & active).issubset(
+                set(data.stock_code[data.out_date.isna()])), "open records lost: review")
+    now = dt.datetime.now(dt.timezone.utc)
+    folder = root / "research_export/sw_vintages" / now.strftime("%Y%m%dT%H%M%S%fZ")
+    folder.mkdir(parents=True)
+    extra.to_csv(folder / "gf_supplement.csv", index=False)
+    gf.to_csv(folder / "gf_observed.csv", index=False)
+    listings.to_csv(folder / "listings.csv", index=False)
+    x.loc[~valid].to_csv(folder / "excluded.csv", index=False)
+    raw.to_csv(folder / "raw.csv", index=False)
+    tree.to_csv(folder / "tree.csv", index=False)
+    payload = data.to_csv(index=False).encode()
+    (folder / "effective.csv").write_bytes(payload)
+    meta = dict(observed_at=now.isoformat(), taxonomy="SW2021", end="exclusive",
+                historical_publication_verified=False, rows=len(data),
+                hashes={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in folder.glob("*.csv")})
+    (folder / "manifest.json").write_text(json.dumps(meta, indent=2))
+    with tempfile.NamedTemporaryFile(dir=output.parent, delete=False) as tmp:
+        tmp.write(payload)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+    os.chmod(tmp.name, 0o644)
+    os.replace(tmp.name, output)
+    print(json.dumps(meta))
 
 
 if __name__ == "__main__":
-    main()
+    with (STORE / "fundamentals/.sw_industry_pts.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        publish(*fetch(ts.pro_api(os.getenv("TUSHARE_TOKEN") or None)), STORE)
