@@ -24,7 +24,13 @@ import os
 import shutil
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # sw_pull_common 与本脚本同目录
+
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from sw_pull_common import prune_old_backups
 
 CSV = "/data/fmdata/store/factors/monthly_returns.csv"
 MATRIX_DIR = os.path.expanduser("~/.openclaw/shared/a-share-tech-stocks")
@@ -92,6 +98,28 @@ def day_holes(chain, ym):
     return thin, sorted(d for d in days if d not in per_day), ref
 
 
+def build_universe(prev_rows, ret):
+    """只增不删的股票池：上月 CSV 行集 ∪ 当月矩阵代码（保留全部旧股含退市 + 纳入当月新上市 IPO）。"""
+    return sorted(set(prev_rows.ts_code.astype(str)) | set(ret.index.astype(str)))
+
+
+def write_outputs(csv_path, merged_df, ym, keep_backups=3):
+    """备份 + 原子写 CSV，紧接原子写同名 .parquet（消除 CSV/Parquet 脱节窗），再轮换旧备份。
+
+    返回 (bak 路径, parquet 路径, 已删除的旧备份数)。"""
+    bak = f"{csv_path}.bak.{ym}"
+    shutil.copy2(csv_path, bak)
+    tmp = f"{csv_path}.tmp.{os.getpid()}"
+    merged_df.to_csv(tmp, index=False)
+    os.replace(tmp, csv_path)
+    pq_path = csv_path[:-4] + ".parquet"
+    tmp_pq = f"{pq_path}.tmp.{os.getpid()}"
+    pq.write_table(pa.Table.from_pandas(merged_df, preserve_index=False), tmp_pq, compression="zstd")
+    os.replace(tmp_pq, pq_path)
+    removed = prune_old_backups(csv_path, keep=keep_backups)
+    return bak, pq_path, len(removed)
+
+
 def main():
     os.environ["TZ"] = "Asia/Shanghai"
     import time
@@ -127,15 +155,15 @@ def main():
         die(f"{ymm} 的日链不齐（正常一天约 {ref} 行）：整批缺行 {thin}，整天没有 {gone} —— 先补日矩阵再跑")
     ret = monthly_returns_from_chain(chain)
 
-    # ── 断言 1：行数 ±2%（宇宙=上月行集，无数据股 NaN）──────────────
-    universe = prev_rows.ts_code.tolist()
+    # ── 断言 1：行数（宇宙=上月行集 ∪ 当月矩阵代码，只增不删；新增超 5% 才算真异常）──
+    universe = build_universe(prev_rows, ret)
     n_new = len(universe)
-    if abs(n_new - len(prev_rows)) / len(prev_rows) > 0.02:
-        die(f"新月行数 {n_new} 偏离上月 {len(prev_rows)} 超 2%")
-    new_in_matrix = len(set(ret.index) - set(universe))
+    n_added = len(set(ret.index.astype(str)) - set(prev_rows.ts_code.astype(str)))
+    if (n_new - len(prev_rows)) / len(prev_rows) > 0.05:
+        die(f"新月行数 {n_new} 偏离上月 {len(prev_rows)} 超 5%（新增 {n_added} 只, 疑似数据异常）")
     n_null = int(pd.isna(ret.reindex(universe)).sum())
-    print(f"[universe] rows={n_new} (上月={len(prev_rows)}), 矩阵有值={len(ret)}, "
-          f"NaN={n_null}, 矩阵新代码不入库={new_in_matrix}")
+    print(f"[universe] rows={n_new} (上月={len(prev_rows)}, 新增IPO/矩阵新代码 {n_added} 只), "
+          f"矩阵有值={len(ret)}, NaN={n_null}")
 
     # ── 断言 2：3 股对账 ─────────────────────────────────────────────
     for code in RECON_CODES:
@@ -167,19 +195,19 @@ def main():
         print(f"[recon] {code} [{tag}] ret={r_chain:+.6f} raw={raw_ratio:+.6f} "
               f"ndays={len(sub)} last={last_day}")
 
-    # ── 追加（原子写）───────────────────────────────────────────────
+    # ── 追加（CSV 原子写 + 同步原子写 parquet + 旧备份轮换）──────────
     vals = ret.reindex(universe)
     out = pd.DataFrame({
         "ym": ymm, "ts_code": universe, "pct_chg": vals.values,
         "trade_date": int(ym),
     })
-    bak = f"{CSV}.bak.{ym}"
-    shutil.copy2(CSV, bak)
-    tmp = CSV + ".tmp"
-    pd.concat([csv, out], ignore_index=True).to_csv(tmp, index=False)
-    os.replace(tmp, CSV)
+    merged = pd.concat([csv, out], ignore_index=True)
+    # 现网 monthly_returns.parquet 的 trade_date 是 int64 —— 写 parquet 前统一回整数, schema 与现网完全一致
+    merged["trade_date"] = pd.to_numeric(merged["trade_date"], errors="raise").astype("int64")
+    bak, pq_path, n_pruned = write_outputs(CSV, merged, ym)
     print(f"[OK] {ymm} 追加 {len(out)} 行(非空 {int(out.pct_chg.notna().sum())}), "
-          f"总行数={len(csv) + len(out)}, 备份 {os.path.basename(bak)}")
+          f"总行数={len(merged)}, 备份 {os.path.basename(bak)}, "
+          f"parquet 同步重写 {os.path.basename(pq_path)}, 清理旧备份 {n_pruned} 份")
 
 
 def load_prev_month_end_close(prev_ym, code):

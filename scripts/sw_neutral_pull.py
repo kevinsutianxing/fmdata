@@ -27,8 +27,10 @@ import pandas as pd
 
 sys.path.insert(0, "/home/ubuntu/fmdata")
 sys.path.insert(0, "/home/ubuntu/fmdata/store/scripts")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # sw_pull_common 与本脚本同目录
 from fmdata.config import STORE_DIR  # noqa: E402
 from fmdata.recipe_fetcher import _SwMcpClient, SW_MCP_CODE, SW_MCP_URL  # noqa: E402
+from sw_pull_common import fetch_batches_fail_closed, sync_sw_universe  # noqa: E402
 import trade_calendar as tc  # noqa: E402  统一交易日历：月末交易日从这里取
 
 OUT = STORE_DIR / "factors/sw_neutral_monthend.csv"
@@ -92,13 +94,15 @@ def pull_month(cli, td, codes, strict):
     recs, missing = {}, []
 
     def grab(table):
-        got = []
-        for chunk in halves:
-            r = fetch(cli, table, td8, chunk)
-            if r is None:
-                return None
-            got += [x for x in r if str(x["TRADE_DATE"]) == td8]
-        return got
+        # 双半批 fail-closed：任一半批静默空返回而他半有数 → 重握手重试一次，仍失败 → None（整月 [WAIT] 不写）
+        rows = fetch_batches_fail_closed(
+            lambda chunk, _t=table: fetch(cli, _t, td8, chunk), list(halves),
+            reset_fn=lambda: setattr(cli, "_session", None),
+            retries=1, sleep_sec=2.0, label=f"{td} {table}",
+        )
+        if rows is None:
+            return None
+        return [x for x in rows if str(x["TRADE_DATE"]) == td8]
 
     for table, col in TABLES.items():
         rows = grab(table)
@@ -134,7 +138,12 @@ def main():
     if args.rebuild and out.resolve() == OUT.resolve():
         raise SystemExit("--rebuild 不能写正本，用 --out 指到别的文件")
     cli = _SwMcpClient(SW_MCP_URL, SW_MCP_CODE)
-    codes = pd.read_csv(UNI)["ts_code"].astype(str).tolist()
+    # 股票池并集刷新（只增不删；--rebuild 时仅在 UNI 存在时刷新）。
+    # stock_list 由 UNI 相对推导；UNI 被测试指到 tmp 时它不存在 → 静默回退只读 UNI，彻底隔离。
+    if not args.rebuild or UNI.exists():
+        codes = sync_sw_universe(UNI, UNI.parents[1] / "reference/stock_list.csv")
+    else:
+        codes = pd.read_csv(UNI)["ts_code"].astype(str).tolist()
     have = set()
     if out.exists():
         have = set(pd.read_csv(out, usecols=["date"])["date"].astype(str))
@@ -167,23 +176,24 @@ def main():
         if missing:
             log(f"{td}: 服务端这个月没有 {'、'.join(missing)}")
             gaps.append(td)
-        df = pd.DataFrame([{"date": td, "ts_code": k, **v} for k, v in recs.items()])[["date", "ts_code"] + COLS]
+        new_df = pd.DataFrame([{"date": td, "ts_code": k, **v} for k, v in recs.items()])[["date", "ts_code"] + COLS]
+        new_rows = len(new_df)   # 本月新增行数——日志打这个，不打 concat 后的历史总行数
         if args.rebuild:
-            df.to_csv(out, mode="a", header=not out.exists(), index=False)
+            new_df.to_csv(out, mode="a", header=not out.exists(), index=False)
         else:
             old = pd.read_csv(out) if out.exists() else pd.DataFrame(columns=["date", "ts_code"] + COLS)
-            df = pd.concat([old, df], ignore_index=True)
-            tmp = out.with_suffix(".csv.tmp")
-            df.to_csv(tmp, index=False)
+            merged = pd.concat([old, new_df], ignore_index=True)
+            tmp = out.with_name(out.name + f".tmp.{os.getpid()}")   # 原子写：tmp 带 PID
+            merged.to_csv(tmp, index=False)
             os.replace(tmp, out)
         appended += 1
-        log(f"{td}: +{len(df)} 行，10 列里有值的 {int((df[COLS].notna().sum() > 0).sum())} 列")
+        log(f"{td}: +{new_rows} 行，10 列里有值的 {int((new_df[COLS].notna().sum() > 0).sum())} 列")
         time.sleep(SLEEP)
 
     if args.rebuild and appended:
         df = pd.read_csv(out).drop_duplicates(["date", "ts_code"], keep="last")
         df = df.sort_values(["date", "ts_code"]).reset_index(drop=True)
-        tmp = out.with_suffix(".csv.tmp")
+        tmp = out.with_name(out.name + f".tmp.{os.getpid()}")
         df.to_csv(tmp, index=False)
         os.replace(tmp, out)
         log(f"consolidate: {len(df)} 行 / {df['date'].nunique()} 个月 -> {out}")
@@ -194,6 +204,13 @@ def main():
         log(f"转 parquet rc={r.returncode}：{(r.stdout + r.stderr).strip().splitlines()[-1:]}")
         if r.returncode != 0:
             return 1
+        try:   # 转完 parquet 后重建因子目录；失败不抛、仅记日志
+            sys.path.insert(0, "/home/ubuntu/fmdata/store/scripts")
+            import factor_refresh_common as _frc
+            _frc.rebuild_catalog()
+            log("factor catalog 重建 OK")
+        except Exception as e:  # noqa: BLE001
+            log(f"factor catalog 重建失败(不影响数据): {str(e)[:120]}")
     return 0
 
 

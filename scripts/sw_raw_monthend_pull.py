@@ -7,6 +7,7 @@
 用法: setsid nohup python3 sw_raw_monthend_pull.py >> ~/fmdata/logs/sw_raw_monthend_pull.log 2>&1 &
 月末交易日: 上个完整月按统一交易日历取(没数=服务端还没发布, 整月跳过); 更早的月份逐日回走。codes 对半; 断点续跑按 (date,ts_code)。
 """
+import os
 import sys
 import time
 from datetime import datetime
@@ -15,10 +16,11 @@ import pandas as pd
 
 sys.path.insert(0, "/home/ubuntu/fmdata")
 sys.path.insert(0, "/home/ubuntu/fmdata/store/scripts")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # sw_pull_common 与本脚本同目录
 from fmdata.config import STORE_DIR
 from fmdata.recipe_fetcher import _SwMcpClient, SW_MCP_URL, SW_MCP_CODE
+from sw_pull_common import fetch_batches_fail_closed, sync_sw_universe
 
-import os
 import trade_calendar as tcal
 
 OUT = STORE_DIR / os.environ.get("SW_OUT", "factors/sw_raw_monthend_v2.csv")
@@ -92,7 +94,10 @@ def month_end_trading_day(m):
 
 def main():
     cli = _SwMcpClient(SW_MCP_URL, SW_MCP_CODE)
-    codes = pd.read_csv(UNI)["ts_code"].tolist()
+    # 股票池并集刷新：stock_list 里有而 universe 没有的新上市代码以 status=L 追加（只增不删）。
+    # stock_list 由 UNI 相对推导（生产 UNI=/data/fmdata/store/factors/sw_universe.csv 时正好是
+    # store/reference/stock_list.csv）；UNI 被测试指到 tmp 时它不存在 → 静默回退只读 UNI，彻底隔离。
+    codes = sync_sw_universe(UNI, UNI.parents[1] / "reference/stock_list.csv")
     half = (len(codes) + 1) // 2
     halves = [codes[:half], codes[half:]]
     have = set()
@@ -137,17 +142,16 @@ def main():
                 log(f"{m}: 找不到月末交易日,跳过")
                 continue
         cells = {}  # ts_code -> {col: val}
-        not_ready = []  # 这一天没取到数的表（只对上个完整月设防）
+        not_ready = []  # 这一天没取到数的表（拉取失败或半批静默空返回）
         for table, colmap in TABLES.items():
-            rows = []
-            for h in halves:
-                r = fetch(cli, table, month_day, h)
-                if r is None:
-                    rows = None
-                    break
-                rows += r
+            # 双半批 fail-closed：任一半批空返回而他半有数 → 重握手重试一次，仍失败返回 None → 整月不写
+            rows = fetch_batches_fail_closed(
+                lambda h, _t=table, _d=month_day: fetch(cli, _t, _d, h), halves,
+                reset_fn=lambda: setattr(cli, "_session", None),
+                retries=1, sleep_sec=2.0, label=f"{m} {table}@{month_day}",
+            )
             if rows is None:
-                log(f"WARN {m} {table}: 失败留待续跑")
+                log(f"WARN {m} {table}: 失败或半批静默空返回,留待续跑")
                 not_ready.append(table)
                 continue
             if cal_day is not None and not rows:
@@ -161,9 +165,10 @@ def main():
                     cells[key] = {}
                 for suf, short in colmap.items():
                     cells[key][short] = x.get(tname + suf)
-        if not_ready and cal_day is not None:
-            # 有表没发齐就整月先不写：写了一半，之后按 (date,ts_code) 跳过，空列永远补不上
-            log(f"{m}: 有 {len(not_ready)}/{len(TABLES)} 张表在 {cal_day} 没取到数,整月先不写")
+        if not_ready:
+            # 有表没发齐 / 拉取失败 / 半批空返回就整月先不写：写了一半，之后按 (date,ts_code) 跳过，
+            # 空列永远补不上。即使日历读不到（cal_day=None 的逐日回走月）也一样——绝不冻结半残月。
+            log(f"{m}: 有 {len(not_ready)}/{len(TABLES)} 张表在 {month_day} 没取到数,整月先不写")
             continue
         recs = [{"date": date_str, "ts_code": k, **v} for k, v in cells.items()
                 if (date_str, k) not in have]

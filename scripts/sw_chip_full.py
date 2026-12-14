@@ -5,6 +5,7 @@
 用法: setsid nohup python3 sw_chip_full.py >> ~/fmdata/logs/sw_chip_full.log 2>&1 &
 断点续跑: 已有 (date,code) 跳过。codes 对半分批规避 5000 行上限。
 """
+import os
 import sys
 import time
 from datetime import datetime
@@ -13,8 +14,10 @@ import pandas as pd
 
 sys.path.insert(0, "/home/ubuntu/fmdata")
 sys.path.insert(0, "/home/ubuntu/fmdata/store/scripts")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # sw_pull_common 与本脚本同目录
 from fmdata.config import STORE_DIR
 from fmdata.recipe_fetcher import _SwMcpClient, SW_MCP_URL, SW_MCP_CODE
+from sw_pull_common import fetch_batches_fail_closed, sync_sw_universe
 
 import trade_calendar as tcal
 
@@ -62,9 +65,18 @@ def month_end_trading_day(m):
     return tcal.to_yyyymmdd(d) if d else None
 
 
+def month_grid():
+    """回填月份范围（默认 2016-01..上个完整月；SW_CHIP_START / SW_CHIP_END 环境变量可覆盖，演练/测试用）。"""
+    return pd.period_range(os.environ.get("SW_CHIP_START", "2016-01"),
+                           os.environ.get("SW_CHIP_END", str(pd.Period.now(freq="M") - 1)), freq="M")
+
+
 def main():
     cli = _SwMcpClient(SW_MCP_URL, SW_MCP_CODE)
-    codes = pd.read_csv(UNI)["ts_code"].tolist()
+    # 股票池并集刷新：stock_list 里有而 universe 没有的新上市代码以 status=L 追加（只增不删）。
+    # stock_list 由 UNI 相对推导（生产 UNI=/data/fmdata/store/factors/sw_universe.csv 时正好是
+    # store/reference/stock_list.csv）；UNI 被测试指到 tmp 时它不存在 → 静默回退只读 UNI，彻底隔离。
+    codes = sync_sw_universe(UNI, UNI.parents[1] / "reference/stock_list.csv")
     half = (len(codes) + 1) // 2
     halves = [codes[:half], codes[half:]]
     have = set()
@@ -74,26 +86,28 @@ def main():
                 have |= set(zip(chunk["date"], chunk["ts_code"]))
         except Exception:
             pass
-    log(f"universe={len(codes)} 已有对={len(have)}")
+    # 已有年月集合：整个月已在 OUT 里就整月跳过，不再每月重拉全部历史月
+    have_months = {str(d)[:7] for d, _ in have}
+    log(f"universe={len(codes)} 已有对={len(have)} 已有月={len(have_months)}")
 
     # 1) 全部走日频表 CN_ASHARE_CHIP(2016-01 起月度采样; 月度表 CHIP_MONTHLY 已实测为空壳, 弃用)
     #    上个完整月只查统一日历的月末交易日（没数=还没发布，整月跳过）；其余月份从日历月末往前逐日单日查询,
     #    首个非空日=月末实际交易日(单日×半宇宙≈2950行<5000)
-    for m in pd.period_range("2016-01", pd.Period.now(freq="M") - 1, freq="M"):
+    for m in month_grid():
+        if str(m) in have_months:
+            continue   # 该月已在 OUT，整月跳过（不再重拉）
         cal_day = month_end_trading_day(m) if publish_guarded(m) else None
         got = None
         days = [cal_day] if cal_day else [(m.end_time - pd.Timedelta(days=o)).strftime("%Y%m%d") for o in range(7)]
         for d in days:
-            rows = []
-            fail = False
-            for h in halves:
-                r = fetch(cli, "CN_ASHARE_CHIP/CN_ASHARE_CHIP", d, d, h)
-                if r is None:
-                    fail = True
-                    break
-                rows += r
-            if fail:
-                log(f"SKIP {m} day{d}: 拉取失败留待续跑")
+            # 双半批 fail-closed：任一半批空返回而他半有数 → 重握手重试一次，仍失败返回 None → 该日/月不写
+            rows = fetch_batches_fail_closed(
+                lambda h, _d=d: fetch(cli, "CN_ASHARE_CHIP/CN_ASHARE_CHIP", _d, _d, h), halves,
+                reset_fn=lambda: setattr(cli, "_session", None),
+                retries=1, sleep_sec=2.0, label=f"{m} day{d}",
+            )
+            if rows is None:
+                log(f"SKIP {m} day{d}: 拉取失败或半批静默空返回,留待续跑")
                 break
             if rows:
                 got = rows
@@ -111,14 +125,14 @@ def main():
         log(f"{m}: +{n} 行")
         time.sleep(SLEEP)
 
-    # 合并去重排序(单次)
+    # 合并去重排序(单次; 原子写: tmp 带 PID + os.replace, 中断不留半截文件)
     if OUT.exists():
         df = pd.read_csv(OUT)
         df = df.drop_duplicates(subset=["date", "ts_code"], keep="last")
         df = df.sort_values(["date", "ts_code"]).reset_index(drop=True)
-        tmp = OUT.with_suffix(".csv.tmp")
+        tmp = OUT.with_name(OUT.name + f".tmp.{os.getpid()}")
         df.to_csv(tmp, index=False)
-        tmp.rename(OUT)
+        os.replace(tmp, OUT)
         log(f"consolidate: {len(df)} rows -> {OUT}")
     log("CHIP V2 DONE")
     return 0

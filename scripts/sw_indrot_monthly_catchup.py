@@ -21,8 +21,10 @@ import pandas as pd
 
 sys.path.insert(0, "/home/ubuntu/fmdata/scripts")
 sys.path.insert(0, "/home/ubuntu/fmdata")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # sw_pull_common 与本脚本同目录
 from sw_ind_tables import pull_table, OUTDIR  # 复用通道: 5000行超限自动对半降级 + CSV 断点续跑
 from fmdata.recipe_fetcher import _SwMcpClient, SW_MCP_URL, SW_MCP_CODE
+from sw_pull_common import prune_old_backups
 
 CSI1800_DATA = os.environ.get("FMDATA_CSI1800_DATA", "/data/fmdata/store/csi1800_data")
 MKT = os.path.expanduser("~/fmdata/store/market")
@@ -73,6 +75,13 @@ def single_glob(pattern):
     if len(hits) != 1:
         die(f"parquet 定位异常({len(hits)}): {hits}")
     return hits[0]
+
+
+def atomic_write_parquet(df, path):
+    """tmp(带 PID) + os.replace 原子写 parquet，写盘中断不留半截文件（2026-12-14 Batch 2A）。"""
+    tmp = f"{path}.tmp.{os.getpid()}"
+    df.to_parquet(tmp, index=False)
+    os.replace(tmp, path)
 
 
 # ── ① 行业级: 拉 → 完整月末筛选 → 断言 → append ──────────────────────
@@ -137,7 +146,8 @@ def catchup_industry():
     add = pd.concat(parts, ignore_index=True).sort_values(["ym", "industry_code"]).reset_index(drop=True)
     shutil.copy2(IND_PQ, f"{IND_PQ}.bak.{new_ym[0]}")
     ind_new = pd.concat([ind, add], ignore_index=True)
-    ind_new.to_parquet(IND_PQ, index=False)
+    atomic_write_parquet(ind_new, IND_PQ)
+    prune_old_backups(IND_PQ, keep=3)
     log(f"[OK] 行业级 +{len(add)} 行({','.join(new_ym)}): {len(ind_new)} 行/{ind_new.ym.nunique()} 月, "
         f"备份 .bak.{new_ym[0]}")
     return ind_new
@@ -241,7 +251,8 @@ def catchup_stock(ind):
             + ",".join(f"{k}:{v}" for k, v in st.src.value_counts(dropna=False).items()) + ")")
         shutil.copy2(stock_pq, f"{stock_pq}.bak.{ym}")
         stock = pd.concat([stock, st_out], ignore_index=True)
-        stock.to_parquet(stock_pq, index=False)
+        atomic_write_parquet(stock, stock_pq)
+        prune_old_backups(stock_pq, keep=3)
     if stock.ym.nunique() > 0 and not deferred:
         log(f"[OK] 个股级: {stock.ym.min()}..{stock.ym.max()} 共 {stock.ym.nunique()} 月")
     overdue = [ym for ym in deferred if ym < prev_month(time.strftime("%Y%m"))]

@@ -66,6 +66,50 @@ def fetch_window(pro, index_code, start, end):
     return frames
 
 
+def compute_fetch_end(ym, today):
+    """抓取窗口终点 = min(今天, 目标月末自然日)。
+
+    不再拉进次月早发的权重——tushare 提前发布次月快照时，merged 会含下月行，
+    终检「三文件最新月份 == ym」从此天天报错（2026-12-14 Batch 2A）。"""
+    ym_end = pd.Period(f"{ym[:4]}-{ym[4:]}", freq="M").end_time.strftime("%Y%m%d")
+    return min(today, ym_end)
+
+
+def refresh_index(path, pro, idx, size, ym, today):
+    """单只指数增量刷新；返回变更描述，目标月已在则返回 None（幂等 no-op）。失败 die 非零退出。"""
+    fn = os.path.basename(path)
+    if not os.path.exists(path):
+        die(f"{fn} 不存在——首次建库走 fetch_index_weight_hs300_zz500.py / fetch_index_weight_000852.py")
+    old = pd.read_csv(path, dtype={"con_code": str, "trade_date": str})
+    months = old.trade_date.str[:6]
+    if ym in set(months):
+        n = int((months == ym).sum())
+        if n != size:
+            die(f"{fn} {ym} 快照已有 {n} 行 != {size}")
+        print(f"[NO-OP] {fn} {ym} 已在 ({n} 行) — 幂等跳过")
+        return None
+    last = old.trade_date.max()
+    start = (pd.Timestamp(last) + pd.Timedelta(days=1)).strftime("%Y%m%d")
+    if start > today:
+        die(f"{fn} 文件最新 {last} 在今天之后，数据异常")
+    fetch_end = compute_fetch_end(ym, today)   # 窗口止于目标月末，不拉次月早发权重
+    frames = fetch_window(pro, idx, start, fetch_end)
+    if not frames:
+        die(f"{idx} {start}-{fetch_end} tushare 无返回行（目标 {ym} 缺权重）")
+    new = pd.concat(frames, ignore_index=True)[COLS]  # 列缺失/改名 → KeyError 显式失败
+    merged = (pd.concat([old[COLS], new[COLS]], ignore_index=True)
+              .drop_duplicates(subset=["con_code", "trade_date"], keep="first")  # 旧行优先
+              .sort_values(["trade_date", "weight"], ascending=[True, False]))
+    n = int((merged.trade_date.str[:6] == ym).sum())
+    if n != size:
+        die(f"{fn} 刷新后 {ym} 快照={n} 行 != {size}（tushare 当月快照未齐/未发布）")
+    tmp = path + f".tmp.{os.getpid()}"
+    merged.to_csv(tmp, index=False)
+    os.chmod(tmp, os.stat(path).st_mode & 0o777)
+    os.replace(tmp, path)
+    return f"{fn}: +{len(merged) - len(old)} 行 → 止于 {merged.trade_date.max()}"
+
+
 def main():
     os.environ["TZ"] = "Asia/Shanghai"
     time.tzset()
@@ -81,36 +125,9 @@ def main():
     today = time.strftime("%Y%m%d")
     changed = []
     for idx, (fn, size) in OUT.items():
-        path = os.path.join(mkt, fn)
-        if not os.path.exists(path):
-            die(f"{fn} 不存在——首次建库走 fetch_index_weight_hs300_zz500.py / fetch_index_weight_000852.py")
-        old = pd.read_csv(path, dtype={"con_code": str, "trade_date": str})
-        months = old.trade_date.str[:6]
-        if ym in set(months):
-            n = int((months == ym).sum())
-            if n != size:
-                die(f"{fn} {ym} 快照已有 {n} 行 != {size}")
-            print(f"[NO-OP] {fn} {ym} 已在 ({n} 行) — 幂等跳过")
-            continue
-        last = old.trade_date.max()
-        start = (pd.Timestamp(last) + pd.Timedelta(days=1)).strftime("%Y%m%d")
-        if start > today:
-            die(f"{fn} 文件最新 {last} 在今天之后，数据异常")
-        frames = fetch_window(pro, idx, start, today)
-        if not frames:
-            die(f"{idx} {start}-{today} tushare 无返回行（目标 {ym} 缺权重）")
-        new = pd.concat(frames, ignore_index=True)[COLS]  # 列缺失/改名 → KeyError 显式失败
-        merged = (pd.concat([old[COLS], new[COLS]], ignore_index=True)
-                  .drop_duplicates(subset=["con_code", "trade_date"], keep="first")  # 旧行优先
-                  .sort_values(["trade_date", "weight"], ascending=[True, False]))
-        n = int((merged.trade_date.str[:6] == ym).sum())
-        if n != size:
-            die(f"{fn} 刷新后 {ym} 快照={n} 行 != {size}（tushare 当月快照未齐/未发布）")
-        tmp = path + ".tmp"
-        merged.to_csv(tmp, index=False)
-        os.chmod(tmp, os.stat(path).st_mode & 0o777)
-        os.replace(tmp, path)
-        changed.append(f"{fn}: +{len(merged) - len(old)} 行 → 止于 {merged.trade_date.max()}")
+        msg = refresh_index(os.path.join(mkt, fn), pro, idx, size, ym, today)
+        if msg:
+            changed.append(msg)
 
     # 终检：三文件最新月份 == ym
     for fn, _ in OUT.values():

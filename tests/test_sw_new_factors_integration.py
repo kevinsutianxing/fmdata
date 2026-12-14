@@ -191,7 +191,7 @@ def test_factor_store_existing_sw2_path_unchanged(tmp_path, monkeypatch):
     monkeypatch.setitem(fsmod._SW_TABLES, "sw2_indrot", str(indrot))  # 隔离生产绝对路径
 
     fs = fsmod.FactorStore(root=tmp_path)
-    with pytest.raises(KeyError, match="not in sw raw/chip/sw2_indrot"):
+    with pytest.raises(KeyError, match="not in sw raw/chip/neutral/sw2_indrot"):
         fs.cross_section_any("sw2.NOT_EXISTS_COL", "2026-11")
 
 

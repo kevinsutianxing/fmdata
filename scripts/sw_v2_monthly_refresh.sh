@@ -22,7 +22,7 @@ run_pull() {
   else
     local rc=$?
     echo "[$(date '+%T')] $name FAIL rc=$rc" >> "$LOG"
-    "$ALERT" "SW v2月度刷新失败" "${name} 退出码 ${rc}，日志 tail: $(tail -3 "$LOG" | tr '\n' ' ')" >> /dev/null 2>&1 || true
+    "$ALERT" "SW v2月度刷新失败" "【需处理】${name} 退出码 ${rc}，日志 tail: $(tail -3 "$LOG" | tr '\n' ' ')" >> /dev/null 2>&1 || true
     fail=1
   fi
 }
@@ -32,11 +32,13 @@ run_pull raw_monthend_v2  sw_raw_monthend_pull.py
 run_pull indrot_catchup   sw_indrot_monthly_catchup.py
 
 # Parquet 快取副本再生成（正本=CSV 不变; 逐块校验含在内, ~7s）
-if timeout 600 python3 /data/fmdata/scripts/convert_monthly_to_parquet.py >> "$LOG" 2>&1; then
+# 🔴 2026-12-14 起显式点名只转 sw_raw_monthend_v2 sw_chip_monthend_v2：绝不碰 sw_neutral_monthend
+# （它由 08:07 的 sw_neutral_pull.py 自己转，全表转换在这里并发跑会踩同一份 .tmp，SZ3-091 的竞态）
+if timeout 600 python3 /data/fmdata/scripts/convert_monthly_to_parquet.py sw_raw_monthend_v2 sw_chip_monthend_v2 >> "$LOG" 2>&1; then
   echo "[$(date '+%T')] parquet 副本再生成 OK" >> "$LOG"
 else
   echo "[$(date '+%T')] parquet 副本再生成 FAIL" >> "$LOG"
-  "$ALERT" "SW v2刷新parquet副本失败" "$(tail -3 "$LOG" | tr '\n' ' ')" >> /dev/null 2>&1 || true
+  "$ALERT" "SW v2刷新parquet副本失败" "【需处理】$(tail -3 "$LOG" | tr '\n' ' ')" >> /dev/null 2>&1 || true
   fail=1
 fi
 
@@ -45,8 +47,14 @@ if python3 sw_v2_verify.py >> "$LOG" 2>&1; then
   echo "[$(date '+%T')] verify PASS" >> "$LOG"
 else
   echo "[$(date '+%T')] verify FAIL" >> "$LOG"
-  "$ALERT" "SW v2月度刷新验证失败" "$(tail -6 "$LOG" | tr '\n' ' ')" >> /dev/null 2>&1 || true
+  "$ALERT" "SW v2月度刷新验证失败" "【需处理】$(tail -6 "$LOG" | tr '\n' ' ')" >> /dev/null 2>&1 || true
   fail=1
+fi
+
+# verify PASS 且 fail=0 → 重建因子目录（失败只记日志，不影响退出码）
+if [ "$fail" = 0 ]; then
+  python3 /home/ubuntu/fmdata/store/scripts/build_factor_catalog.py >> "$LOG" 2>&1 \
+    || echo "[$(date '+%T')] catalog rebuild warn" >> "$LOG"
 fi
 
 echo "===== $(date '+%F %T') done (fail=$fail) =====" >> "$LOG"

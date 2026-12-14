@@ -31,7 +31,9 @@ import pyarrow.parquet as pq
 from dotenv import load_dotenv
 
 sys.path.insert(0, "/home/ubuntu/fmdata")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # sw_pull_common 与本脚本同目录
 from fmdata.recipe_fetcher import _SwMcpClient, SW_MCP_URL, SW_MCP_CODE  # noqa: E402
+from sw_pull_common import fetch_batches_fail_closed  # noqa: E402
 
 MID_ROOT = Path("/data/fmdata/store/factors/midmonth")
 GF_ROOT = Path("/data/gfclaw/local_market_data")
@@ -152,25 +154,43 @@ def csi1800_codes_for_dates(tds: list[str], fallback_codes: list[str] | None = N
     return sorted(codes)
 
 
+def _sw_fetch_one(cli: _SwMcpClient, table: str, d: str, sub_codes: list[str]) -> list[dict] | None:
+    """单个 chunk 的拉取（带 4 次异常重试）；失败返回 None，空数据返回 []。"""
+    for attempt in range(4):
+        try:
+            r = cli.call("factorlib_query_factor", {"name": table, "start": d, "end": d, "codes": sub_codes}, 120)
+            return r.get("data", [])
+        except Exception as e:
+            log(f"WARN SW {table}@{d} try{attempt+1}: {str(e)[:110]}")
+            time.sleep(4 * (attempt + 1))
+    return None
+
+
 def sw_fetch_chunked(cli: _SwMcpClient, table: str, d: str, codes: list[str], chunk_size: int = 1200) -> list[dict] | None:
-    """Query SW MCP in chunks so response never hits the 5000-row cap."""
-    all_rows: list[dict] = []
-    for i in range(0, len(codes), chunk_size):
-        sub_codes = codes[i : i + chunk_size]
-        got = None
-        for attempt in range(4):
-            try:
-                r = cli.call("factorlib_query_factor", {"name": table, "start": d, "end": d, "codes": sub_codes}, 120)
-                got = r.get("data", [])
-                break
-            except Exception as e:
-                log(f"WARN SW {table}@{d} chunk={i} try{attempt+1}: {str(e)[:110]}")
-                time.sleep(4 * (attempt + 1))
-        if got is None:
-            return None
-        all_rows.extend(got)
-        time.sleep(0.10)
-    return all_rows
+    """Query SW MCP in chunks so response never hits the 5000-row cap.
+
+    fail-closed：任一 chunk 拉取失败、或某 chunk 空返回而他 chunk 非空（半批静默空返回），
+    都返回 None，由调用方拒绝落盘（先重握手重试一次再判失败）。"""
+    batches = [codes[i : i + chunk_size] for i in range(0, len(codes), chunk_size)]
+    if not batches:
+        return []
+    return fetch_batches_fail_closed(
+        lambda sub: _sw_fetch_one(cli, table, d, sub), batches,
+        reset_fn=lambda: setattr(cli, "_session", None),
+        retries=1, sleep_sec=2.0, label=f"SW {table}@{d}",
+    )
+
+
+def try_rebuild_catalog() -> None:
+    """重建 factor_catalog.csv；失败只记日志，不影响主流程与退出码。"""
+    try:
+        if "/home/ubuntu/fmdata/store/scripts" not in sys.path:
+            sys.path.insert(0, "/home/ubuntu/fmdata/store/scripts")
+        import factor_refresh_common  # noqa: WPS433 (按需懒加载, 测试环境可 stub)
+        factor_refresh_common.rebuild_catalog()
+        log("factor catalog 重建 OK")
+    except Exception as e:  # noqa: BLE001
+        log(f"factor catalog 重建失败(不影响数据): {str(e)[:140]}")
 
 
 def refresh_sw_chip(mids: list[tuple[str, str]]) -> None:
@@ -228,10 +248,11 @@ def refresh_sw_chip(mids: list[tuple[str, str]]) -> None:
         tbl = pa.Table.from_pandas(merged, schema=existing_schema, preserve_index=False)
     else:
         tbl = pa.Table.from_pandas(merged, preserve_index=False)
-    tmp = pq_path.with_suffix(".parquet.tmp")
+    tmp = pq_path.with_name(pq_path.name + f".tmp.{os.getpid()}")
     pq.write_table(tbl, tmp, compression="zstd")
     os.replace(tmp, pq_path)
     log(f"[sw_chip] Atomically updated {pq_path}: {len(merged)} rows, {merged['date'].nunique()} dates")
+    try_rebuild_catalog()
     del existing_df, new_df, merged
     gc.collect()
 
@@ -269,7 +290,8 @@ def refresh_sw_raw(mids: list[tuple[str, str]]) -> None:
                 slot = cells.setdefault(key, {})
                 for suf, short in colmap.items():
                     slot[short] = x.get(tname + suf)
-        if ok_tables < len(SW_TABLES) - 2 or not cells:
+        if ok_tables < len(SW_TABLES) or not cells:
+            # 2026-12-14 收紧：不再允许缺 2 整张表就落盘（缺的列永远补不上=永久全 NaN 冻结）
             log(f"[sw_raw] WARN incomplete {ym} ({ok_tables}/{len(SW_TABLES)}) — skipping without altering history")
             continue
         recs = [{"date": d_iso, "ts_code": k, **v} for k, v in cells.items()]
@@ -291,10 +313,11 @@ def refresh_sw_raw(mids: list[tuple[str, str]]) -> None:
     for col in cols[2:]:
         merged[col] = pd.to_numeric(merged[col], errors="coerce").astype("float32")
     tbl = pa.Table.from_pandas(merged, schema=existing_schema, preserve_index=False) if existing_schema is not None else pa.Table.from_pandas(merged, preserve_index=False)
-    tmp = pq_path.with_suffix(".parquet.tmp")
+    tmp = pq_path.with_name(pq_path.name + f".tmp.{os.getpid()}")
     pq.write_table(tbl, tmp, compression="zstd")
     os.replace(tmp, pq_path)
     log(f"[sw_raw] Atomically updated {pq_path}: {len(merged)} rows, {merged['date'].nunique()} dates")
+    try_rebuild_catalog()
     del existing_df, new_df, merged
     gc.collect()
 
@@ -337,7 +360,7 @@ def refresh_ts202(mids: list[tuple[str, str]]) -> None:
         fdir.mkdir(parents=True, exist_ok=True)
         seq = len(list(fdir.glob("*.parquet")))
         out_p = fdir / ("base.parquet" if seq == 0 else f"delta-{seq:03d}.parquet")
-        tmp_p = out_p.with_suffix(".parquet.tmp")
+        tmp_p = out_p.with_name(out_p.name + f".tmp.{os.getpid()}")
         tbl = pa.Table.from_pandas(df[["trade_date", "ts_code", "factor_value"]], schema=TS_SCHEMA, preserve_index=False)
         pq.write_table(tbl, tmp_p, compression="zstd", compression_level=3, use_dictionary=["ts_code"])
         os.replace(tmp_p, out_p)

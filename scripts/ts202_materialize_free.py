@@ -4,11 +4,13 @@
 2026-11-05 P1 迁移: CSV 长表(6.2G)已转 per-factor Parquet(943M, 源归档 .csv.zst)。
 增量语义: Parquet 不可追加 → 每因子目录新增 delta-NNN.parquet + manifest 记账;
 读取层 fmdata.factor_store.FactorStore 透明合并。
-配额: 2026-11-05 起 Tushare Pro 付费 + 因子库权益, 无日配额 (DAILY_CALL_CAP=1e9), 限频实测 6.7 次/s 安全; 每日 06:11 cron 触发, 断点续跑(已有 factor×trade_date 跳过)。注意: 只拉月末(ME)截面, 不含月中(M15)——V7 bw_periods 的 M15 期用 prev_eom 值。
+配额: 2026-11-05 起 Tushare Pro 付费 + 因子库权益, 无日配额 (DAILY_CALL_CAP=1e9), 限频实测 6.7 次/s 安全; 每日 06:10 cron 触发, 断点续跑(已有 factor×trade_date 跳过)。注意: 只拉月末(ME)截面, 不含月中(M15)——V7 bw_periods 的 M15 期用 prev_eom 值。
 月末网格与 SW v2 对齐(2020-01=20200123); 含定向窗 2016-2020。
 """
 import json
 import os
+import subprocess
+import sys
 import time
 from datetime import datetime
 
@@ -22,6 +24,7 @@ import tushare as ts
 
 PARQUET_ROOT = "/data/fmdata/store/factors/ts202_parquet"
 MANIFEST = os.path.join(PARQUET_ROOT, "manifest.json")
+CATALOG_BUILDER = "/data/fmdata/store/scripts/build_factor_catalog.py"  # 写入成功后重建因子目录
 OUT = "/data/fmdata/store/factors/ts_factor_value_v2.csv"  # 已退役(2026-11-05), 保留常量防误引用
 DAILY_CALL_CAP = 10**9  # 2026-11-05 付费开通, 免日配额熔断; 限频熔断保留
 SLEEP = 0.16  # 6.7次/s 实测安全
@@ -94,6 +97,9 @@ def main():
     todo = [(f, d) for f in factors for d in month_ends if (f, d) not in have]
     log(f"factors={len(factors)} 月={len(month_ends)} 已有={len(have)} 待拉={len(todo)} (预计 {len(todo)/1000:.0f} 天免费配额)")
     calls = 0
+    err_count = 0
+    written_count = 0
+    rate_limited = False
     rows_buf = []
     for f, d in todo:
         if calls >= DAILY_CALL_CAP:
@@ -104,14 +110,17 @@ def main():
         except Exception as e:
             msg = str(e)
             if "频率" in msg or "配额" in msg or "每分钟" in msg:
+                rate_limited = True
                 log(f"配额/限频熔断于 {calls} 次: {msg[:80]}")
                 break
+            err_count += 1
             log(f"ERR {f}@{d}: {msg[:80]}")
             time.sleep(3)
             calls += 1
             continue
         calls += 1
         if df is not None and not df.empty:
+            written_count += 1
             rows_buf.append(pd.DataFrame({"factor_name": f, "trade_date": d,
                                           "ts_code": df["ts_code"], "factor_value": df["factor_value"]}))
         time.sleep(SLEEP)
@@ -119,11 +128,21 @@ def main():
             _flush(rows_buf); rows_buf = []
     if rows_buf:
         _flush(rows_buf)
-    log(f"TS202 批次完成: 本日 {calls} 次, 累计待拉剩 {max(0, len(todo)-calls)}")
+    # 2026-12-14: 不再吞异常静默 exit 0 —— 待拉 >0 却一个都没写成（全部报错或触发限频熔断）按失败退出
+    if len(todo) > 0 and written_count == 0 and (err_count > 0 or rate_limited):
+        log(f"FAIL: 待拉 {len(todo)} 项但 0 写入 (err={err_count}, 限频/配额熔断={rate_limited}) —— 不静默成功")
+        sys.exit(1)
+    log(f"TS202 批次完成: 本日 {calls} 次 (写入 {written_count}), 累计待拉剩 {max(0, len(todo)-calls)}")
+    if written_count > 0:
+        try:
+            r = subprocess.run([sys.executable, CATALOG_BUILDER], capture_output=True, text=True, timeout=600)
+            log(f"factor catalog 重建 rc={r.returncode}: {(r.stdout + r.stderr).strip().splitlines()[-1:]}")
+        except Exception as e:  # noqa: BLE001
+            log(f"factor catalog 重建失败(不影响数据): {str(e)[:120]}")
 
 
 def _flush(buf):
-    """按因子分组写 delta parquet + 原子更新 manifest。"""
+    """按因子分组写 delta parquet（原子写）+ 原子更新 manifest（含 n_factors 计数）。"""
     if not buf:
         return
     df = pd.concat(buf, ignore_index=True)
@@ -139,16 +158,19 @@ def _flush(buf):
         fname = "base.parquet" if seq == 0 else f"delta-{seq:03d}.parquet"
         tbl = pa.Table.from_pandas(g[["trade_date", "ts_code", "factor_value"]],
                                    schema=_SCHEMA, preserve_index=False)
-        pq.write_table(tbl, os.path.join(d, fname), compression="zstd",
+        tmp_p = os.path.join(d, f".{fname}.tmp.{os.getpid()}")   # 原子写: 同目录隐藏 tmp + os.replace
+        pq.write_table(tbl, tmp_p, compression="zstd",
                        compression_level=3, use_dictionary=["ts_code"],
                        write_statistics=True, row_group_size=65_536)
+        os.replace(tmp_p, os.path.join(d, fname))
         rec = facs.setdefault(f, {"files": [], "rows": 0, "min_date": None, "max_date": None})
         rec["files"].append(fname)
         rec["rows"] += int(len(g))
         rec["min_date"] = int(g["trade_date"].min()) if rec["min_date"] is None else min(rec["min_date"], int(g["trade_date"].min()))
         rec["max_date"] = int(g["trade_date"].max()) if rec["max_date"] is None else max(rec["max_date"], int(g["trade_date"].max()))
         log(f"flush {f}: {fname} +{len(g)}")
-    tmp = MANIFEST + ".tmp"
+    man["n_factors"] = len(facs)   # 同步维护因子计数（12-05 曾因此误判「停在 10-30」）
+    tmp = MANIFEST + f".tmp.{os.getpid()}"
     with open(tmp, "w") as fh:
         json.dump(man, fh, ensure_ascii=False)
     os.replace(tmp, MANIFEST)

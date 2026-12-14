@@ -1155,7 +1155,8 @@ def fetch_stale(max_age_hours: int = 24) -> list:
     now = datetime.now()
 
     for name, ds in datasets.items():
-        if ds.get("update_freq") == "on_demand":
+        # 2026-12-14(B3) 修: 同时跳过 "on_demand" 与 "ondemand" 两种拼法(历史数据集两种都有)
+        if ds.get("update_freq") in ("on_demand", "ondemand"):
             continue
         recipe = ds.get("recipe")
         if not recipe:

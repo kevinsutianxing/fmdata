@@ -6,6 +6,7 @@
   sw2  申万新因子库v2 共50列      ← factors/sw_chip_monthend_v2.parquet(筹码7)
                                     + sw_raw_monthend_v2.parquet(39=细分26+风格raw10+ML3,
                                       ML列2019-02起;风格raw与v1 z版非单调换基,R57实证)
+                                    + sw_neutral_monthend.parquet(风格中性化10列, 2026-12-14登记)
                                     + sw2_indrot_stock_*.parquet(个股级行业轮动4列,
                                       2026-11-06登记;行业级全史在factors/sw_ind_rot_monthend_v2.parquet)
   ts   tushare付费272因子(已物化) ← store/ts_factor_list_paid_20261105.csv
@@ -31,6 +32,7 @@ factor_id 命名空间：<source>.<factor_name>（sw.动量 / sw2.EP / ts.size /
 fmdata.factor_store.FactorStore().sw_panel 或 GET /data/sw_*_monthend_v2 静态端点）。
 原子写：tmp + os.replace。重跑全量覆盖。
 """
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -42,15 +44,36 @@ import pyarrow.parquet as pq
 STORE = Path(os.environ.get("FMDATA_STORE_DIR", "~/fmdata/store")).expanduser()
 OUT_CSV = STORE / "factors/factor_catalog.csv"
 
+# 入口文件锁：早间多条 cron（07:17 cons7 / 07:37 申万 / 07:43 华泰 / 07:53 VIT / 06:10 ts202 …）
+# 可能并发重建本目录。用**阻塞独占锁**排队等前一个写完再重建——重建全程 <1 秒，值得等；
+# 非阻塞抢不到就退 0 会让「刚写完新因子的那一班」直接跳过，新因子漏进目录（2026-12-14 复审修）。
+# FMDATA_CATALOG_LOCK 可覆写锁路径（测试用）。
+LOCK_PATH = Path(os.environ.get("FMDATA_CATALOG_LOCK", "/tmp/fmdata-factor-catalog.lock"))
+_lock_fh = open(LOCK_PATH, "w")
+fcntl.flock(_lock_fh, fcntl.LOCK_EX)
+
 SW_CSV = STORE / "factors/sw_factor_value.csv"
 # 2026-11-17 v1 活 CSV 退役改名;表头发现改读 RETIRED 副本(内容保留,catalog sw v1 段输出不变)
 SW_CSV = SW_CSV if SW_CSV.exists() else STORE / "factors/sw_factor_value.RETIRED-20261117.csv"
 SW2_CHIP_PQ = STORE / "factors/sw_chip_monthend_v2.parquet"
 SW2_RAW_PQ = STORE / "factors/sw_raw_monthend_v2.parquet"
+# 2026-12-14(B3): sw_neutral 10 个风格中性化因子入目录(月末截面, 全A含退市)
+SW2_NEUTRAL_PQ = STORE / "factors/sw_neutral_monthend.parquet"
 TS_PAID_CSV = STORE / "ts_factor_list_paid_20261105.csv"
 CONS_CSV = STORE / "fundamentals/consensus_factors.csv"
-CONS7_PQ = STORE / "csi1800_data/cons7_monthly_201801_202610.parquet"
-SW2_INDROT_PQ = STORE / "csi1800_data/sw2_indrot_stock_201801_202610.parquet"
+
+
+def _latest_or_fallback(directory: Path, pattern: str, fallback: Path) -> Path:
+    """目录里按 pattern 取字典序最新一份（cons7_monthly_201801_202612.parquet 这类名字越新越大）；
+    一份都没有再回退旧写死路径。不再写死 _201801_202610——换文件后目录指错库。"""
+    hits = sorted(directory.glob(pattern))
+    return hits[-1] if hits else fallback
+
+
+CONS7_PQ = _latest_or_fallback(STORE / "csi1800_data", "cons7_monthly_*.parquet",
+                               STORE / "csi1800_data/cons7_monthly_201801_202610.parquet")
+SW2_INDROT_PQ = _latest_or_fallback(STORE / "csi1800_data", "sw2_indrot_stock_*.parquet",
+                                    STORE / "csi1800_data/sw2_indrot_stock_201801_202610.parquet")
 
 
 def ym_span(parquet_path, col="ym"):
@@ -77,6 +100,20 @@ def pit_facts(parquet_path):
         return {}
     m15 = sum(1 for v in per.values() if "M15" in v)
     return {"start": min(per), "end": max(per), "n": len(per), "me": len(per) - m15, "m15": m15, "rows": len(t)}
+
+
+def months_with_values(tbl, date_col: str, col: str) -> int:
+    """宽表里某列有非空值的月份数（ML 列说明文字用）；读不了/全空返回 0。
+
+    月数从数据里数、不写死——写死的那个数一过就错（同 ym_span 的教训，台账 SZ3-095）。"""
+    try:
+        valid = pc.is_valid(tbl[col])
+        if not pc.sum(valid).as_py():
+            return 0
+        s = pc.filter(tbl[date_col], valid).to_pandas().astype(str)
+        return int(s.str[:7].nunique())
+    except Exception:  # noqa: BLE001
+        return 0
 
 # sw 16 因子的类别归属（10风格+4筹码+行业轮动+GBM量价，来源 docs/sw-mcp/RUNBOOK.md）
 SW_CATEGORY = {}
@@ -117,6 +154,19 @@ def trunc(s, n=160):
     return s[:n]
 
 
+def _ymd_window(start_v, end_v):
+    """8 位 YYYYMMDD 起点/终点 → 'YYYY-MM..YYYY-MM'；缺一侧给单侧，都缺给占位串。
+
+    universe 里的窗口从 manifest 动态生成、不写死——写死的那个月一过就错（台账 SZ3-095 同款教训）。"""
+    def _f(v):
+        v = str(v or "")
+        return f"{v[:4]}-{v[4:6]}" if len(v) >= 6 else ""
+    s, e = _f(start_v), _f(end_v)
+    if s and e:
+        return f"{s}..{e}"
+    return s or e or "窗口未登记"
+
+
 # ── sw v1（z-score，含 2026-08 口径拼接警示）──
 # 2026-11-25：v1 自 2026-11-06 全量 DEPRECATED、11-17 数据文件退役改名，目录不再登记。
 # 导火索：11-23 出现 62 字节残根 sw_factor_value.csv（只剩"估值"一列），让本段只吐出一条
@@ -149,7 +199,8 @@ for f in (sw_factors if SW_V1_IN_CATALOG else []):
 
 # ── sw2（新因子库 V1.62：筹码7 + raw39，月末快照，2026-11-06 起登记）──
 def _sw2_entries(pq_path, table):
-    """从 v2 parquet 实测列生成目录行；history_start 按各列首个非空月实算。"""
+    """从 v2 parquet 实测列生成目录行；history_start 按各列首个非空月实算。
+    table ∈ {chip, raw, neutral}: neutral=风格中性化月末表(2026-12-14 B3 补登 10 个 *_中性 列)。"""
     tbl = pq.read_table(pq_path)
     date_col = "date" if "date" in tbl.column_names else "ym"
     for c in tbl.column_names:
@@ -158,7 +209,16 @@ def _sw2_entries(pq_path, table):
         valid = pc.is_valid(tbl[c])
         h0 = (str(pc.min(pc.filter(tbl[date_col], valid)).as_py())[:7]
               if pc.sum(valid).as_py() else "")
-        if c.startswith("CN_ASHARE_CHIP__"):
+        if table == "neutral":
+            # 风格中性化(v2): 与 raw 风格列同源中性化后的月末截面
+            cat = "风格中性化(v2)"
+            desc = "申万风格中性化月末截面(全A含退市, 2016-01起; 对应 sw_neutral_monthend.parquet)"
+            warn = "回测前先读 docs/sw-mcp/RUNBOOK.md 的PIT说明;隔月diff验证完成前回测须注明"
+            if c in ("低波_中性", "反转_中性"):
+                # 与 raw 风格列"低波"/"反转"同款方向反转红线(中性化不改变合成方向问题)
+                warn += (";🔴合成方向与 v1 z 基相反(低波高分=高波动暴露,与IVOL20秩相关+0.82~0.88"
+                         "主会话实证);v1 习惯直接移植会翻转腿")
+        elif c.startswith("CN_ASHARE_CHIP__"):
             cat = "筹码(v2)"
             desc = ("新因子库筹码原始值(原版4+ADJUSTED/INDUSTRY_MV_NEUTRAL新3共7列);"
                     "与v1筹码列秩相关0.956,跨库可直接替换(R57b实证)")
@@ -175,7 +235,9 @@ def _sw2_entries(pq_path, table):
         elif c in SW2_ML:
             cat = "机器学习量价(v2)"
             extra = ";GBM为v1同名z版的raw重算" if c == "GBM量价" else ";RF/XGB为v2新增"
-            desc = f"新因子库ML量价原始值,2019-01起结构性起始(94月),用则锁2019+窗{extra}"
+            _mon = months_with_values(tbl, date_col, c)   # 有非空值的月数动态算,不再写死 (94月)
+            desc = (f"新因子库ML量价原始值,2019-01起结构性起始{f'({_mon}月)' if _mon else ''},"
+                    f"用则锁2019+窗{extra}")
             warn = "回测前先读 docs/sw-mcp/RUNBOOK.md 的PIT说明;隔月diff验证完成前回测须注明"
         else:
             cat = "细分小因子(v2)"
@@ -188,7 +250,7 @@ def _sw2_entries(pq_path, table):
             "pit_status": ("月末快照(日频表月末采样,as-of当日);服务端滞后~T+7;月末快照PIT待隔月"
                            "diff验证(未闭环);cron自愈(每月4日07:37刷新+每日09:07查补)"),
             "query_method": (f"fmdata.factor_store.FactorStore().sw_panel('{table}',month,columns)"
-                             f" 或 GET /data/sw_{table}_monthend_v2(宽表CSV);facade不支持sw2前缀"),
+                             f" 或 GET /data/sw_{table}_monthend_v2(宽表CSV);支持 POST /fetch/factor_query (sw2.*)"),
             "description": desc,
             "warning": warn,
         })
@@ -196,11 +258,17 @@ def _sw2_entries(pq_path, table):
 
 _sw2_entries(SW2_CHIP_PQ, "chip")
 _sw2_entries(SW2_RAW_PQ, "raw")
+# 2026-12-14(B3): sw_neutral 风格中性化 10 列入目录(10 个 *_中性 列名唯一, 不与 raw/chip 重复)
+if SW2_NEUTRAL_PQ.exists():
+    _sw2_entries(SW2_NEUTRAL_PQ, "neutral")
 
 # ── sw2 行业轮动 4 列（2026-11-06 收尾登记：行业级物化+个股级PIT广播，sw v1 至此 16/16 退役）──
+_ind_lo, _ind_hi, _ind_n = ym_span(STORE / "factors/sw_ind_rot_monthend_v2.parquet")
+_ind_mon = f"{_ind_n}月" if _ind_n else ""
 _INDROT_DESC = {
     "IND_ROT": ("行业轮动总得分,方向=原值透传(官方正向:得分高=次月配置优先);"
-                "行业级全史2017-01起118月×30申万一级(剔综合)另存 factors/sw_ind_rot_monthend_v2.parquet"),
+                f"行业级全史{_ind_lo or '2017-01'}起{_ind_mon}×30申万一级(剔综合)"
+                "另存 factors/sw_ind_rot_monthend_v2.parquet"),
     "IND_ROT_FUND": "行业轮动总得分的构成分项FUND(与IND_ROT同口径行业广播)",
     "IND_ROT_CAP": "行业轮动总得分的构成分项CAP(与IND_ROT同口径行业广播)",
     "IND_ROT_MOM": "行业轮动总得分的构成分项MOM(与IND_ROT同口径行业广播)",
@@ -301,8 +369,9 @@ if (SW2_SENTIMENT_DIR / "manifest.json").exists():
                 "warning": "全市场/宽基指数日频择时时序(非个股截面因子),勿直接用于个股选股截面",
             })
 
-# ── ts（试用202→付费272，2026-11-05 全量物化；源=付费清单）──
+# ── ts（试用202→付费，2026-11-05 全量物化；源=付费清单）──
 ts_paid = pd.read_csv(TS_PAID_CSV)
+_ts_n = len(ts_paid)   # 因子个数动态取清单行数,不再写死 272（清单换版目录就错）
 for _, f in ts_paid.iterrows():
     rows.append({
         "factor_id": f"ts.{f['factor_name']}", "factor_name": f["factor_name"], "source": "ts",
@@ -310,8 +379,9 @@ for _, f in ts_paid.iterrows():
         "frequency": "daily", "format": "long",
         "universe": "全A~5500(财务比率类剔除金融~113只)",
         "history_start": "2016-01-29(tushare原生2010起,物化窗口)",
-        "pit_status": ("Tushare Pro付费+因子库(2026-11-05),每日06:11 cron自动增量至最新月末(factors/ts202_parquet/ 272因子,"
-                       "manifest对账);口径混合:部分[0,1]排名标准化/部分原始值,逐因子核对"),
+        "pit_status": (f"Tushare Pro付费+因子库(2026-11-05),每日06:10 cron自动增量至最新月末"
+                       f"(factors/ts202_parquet/ {_ts_n}因子,manifest对账);"
+                       "口径混合:部分[0,1]排名标准化/部分原始值,逐因子核对"),
         "query_method": ("fmdata.factor_store.FactorStore().factor_history(<name>) 或 "
                          "factors/ts202_parquet/<name>/(base+delta);facade ts.*仍可按需直拉tushare"),
         "description": trunc(f.get("factor_desc", "")),
@@ -515,7 +585,8 @@ if (PIT_V7_DIR / "manifest.json").exists():
             "factor_id": f"pit.{_fname}", "factor_name": _fname, "source": "pit",
             "category_cn": f"V7纯PIT因子[{_ent.get('gate', '')}]",
             "frequency": "biweekly(M15+ME)", "format": "long-parquet",
-            "universe": "全A在市含退市(3477~5582只/期;2018-01..2026-11)",
+            "universe": (f"全A在市含退市(3477~5582只/期;"
+                         f"{_ymd_window(_ent.get('materialized_start'), _ent.get('materialized_end'))})"),
             "history_start": str(_ent.get("materialized_start", "20210115")),
             "pit_status": PIT_V7_DESC,
             "query_method": (
@@ -588,7 +659,7 @@ if dup:
     print(f"[warn] {dup} duplicated factor_id")
 
 OUT_CSV.parent.mkdir(parents=True, exist_ok=True)
-tmp = OUT_CSV.with_suffix(".csv.tmp")
+tmp = OUT_CSV.with_name(f".{OUT_CSV.name}.tmp.{os.getpid()}")   # 隐藏 tmp 带 PID, 并发不留残骸
 df.to_csv(tmp, index=False)
 os.replace(tmp, OUT_CSV)
 print(f"factor_catalog: {len(df)} factors "

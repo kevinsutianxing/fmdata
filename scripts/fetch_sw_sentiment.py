@@ -178,10 +178,15 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def write_table_atomic(out_dir: Path, stem: str, df: pd.DataFrame) -> dict[str, Any]:
-    """原子写 CSV + Parquet(zstd L3)，并返回单表元信息。"""
+def write_table_atomic(out_dir: Path, stem: str, df: pd.DataFrame, keep: str = "first") -> dict[str, Any]:
+    """原子写 CSV + Parquet(zstd L3)，并返回单表元信息。
+
+    keep 传给 drop_duplicates(2026-12-14 起)。合并写盘一律 keep="first"：
+    existing 在前、fetched 在后的 concat 里，已有历史 (trade_date, code) 行严格冻结，
+    上游重写/重放同一天不再覆盖本地已冻结值，只补漏行与新行。
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
-    df = df.drop_duplicates(subset=["trade_date", "code"], keep="last").sort_values(
+    df = df.drop_duplicates(subset=["trade_date", "code"], keep=keep).sort_values(
         ["trade_date", "code"], kind="mergesort"
     ).reset_index(drop=True)
 
@@ -226,6 +231,8 @@ def write_manifest_atomic(out_dir: Path, tables_meta: dict[str, dict[str, Any]],
             existing = json.loads(man_path.read_text(encoding="utf-8"))
         except Exception:  # noqa: BLE001
             existing = {}
+    # 合并写:本轮 WAIT_STALE/[FAIL] 未写盘的表不在 tables_meta 里 → 旧 manifest 中
+    # 该表的元信息原样保留,不把表从 manifest 里丢掉(2026-12-14 加固)。
     merged_tables = dict(existing.get("tables", {}))
     merged_tables.update(tables_meta)
     payload = {
@@ -310,6 +317,10 @@ def run(
                 log(f"[FAIL] {stem}: 首次拉取返回空表")
                 failed += 1
                 continue
+            if latest_closed is not None and local_max is not None and local_max < latest_closed:
+                # 防伪造 mtime:上游停更时不得刷新文件 mtime 骗过治理 Phase 4b 审计
+                log(f"WAIT_STALE {stem}: 上游无新行，本地停在 {local_max} < 应到 {latest_closed}（不刷新 mtime）")
+                continue
             meta = write_table_atomic(out_dir, stem, existing)
             meta["source_table"] = spec["source_table"]
             meta["category_cn"] = spec["category_cn"]
@@ -318,12 +329,47 @@ def run(
             log(f"NO_NEW_ROWS {stem}: 上游区间 {start_ymd}..{end_ymd} 无新行，保留本地至 {local_max}")
             continue
 
-        if mode == "FULL" or existing.empty:
+        # 期望代码护栏:FULL/首拉查整批,INC 查最新交易日,丢码(如 881001.WI)一律拒绝写入
+        expected_codes = spec.get("expected_codes") or []
+        if expected_codes:
+            if mode == "INC":
+                latest_day = str(fetched["trade_date"].max())
+                got = set(fetched.loc[fetched["trade_date"] == latest_day, "code"].astype(str).unique())
+            else:
+                got = set(fetched["code"].astype(str).unique())
+            missing_codes = set(expected_codes) - got
+            if missing_codes:
+                log(f"[FAIL] {stem} ({mode}): 期望代码缺失 {sorted(missing_codes)}，拒绝写入")
+                failed += 1
+                continue
+
+        # FULL 历史防删护栏:单年分块静默空返回会删掉一整年历史,行数骤减或起始日后移即拒绝覆写
+        if mode == "FULL" and not existing.empty:
+            too_small = len(fetched) < int(len(existing) * 0.90)
+            head_lost = str(fetched["trade_date"].min()) > str(existing["trade_date"].min())
+            if too_small or head_lost:
+                log(
+                    f"[FAIL] {stem} (FULL): 全量重拉异常 fetched={len(fetched)} rows / "
+                    f"{fetched['trade_date'].min()} vs existing={len(existing)} rows / "
+                    f"{existing['trade_date'].min()}，拒绝覆写已有历史"
+                )
+                failed += 1
+                continue
+
+        # INC 防伪造 mtime:上游只回旧窗口、最新交易日仍落后于应到日期时不刷 mtime
+        if mode == "INC" and not existing.empty:
+            new_max = str(fetched["trade_date"].max())
+            if (local_max is not None and new_max <= local_max
+                    and latest_closed is not None and local_max < latest_closed):
+                log(f"WAIT_STALE {stem}: 上游仍停在 {new_max} < 应到 {latest_closed}（不刷新 mtime）")
+                continue
+
+        if existing.empty:
             merged = fetched
         else:
             merged = pd.concat([existing, fetched], ignore_index=True)
 
-        meta = write_table_atomic(out_dir, stem, merged)
+        meta = write_table_atomic(out_dir, stem, merged, keep="first")
         meta["source_table"] = spec["source_table"]
         meta["category_cn"] = spec["category_cn"]
         meta["universe"] = spec["universe"]

@@ -176,7 +176,7 @@ def test_run_incremental_uses_lookback_and_merges_without_duplicates(tmp_path):
     seed_market_sentiment(out_dir, ["2026-12-09", "2026-12-10"], [1.0, 2.0])
     fake = FakeSentClient(rows_by_table={
         MS_TABLE: [
-            {"TRADE_DATE": "20261210", "CODE": "ALLA", "SENTIMENT": 9.9},  # 重叠日新值
+            {"TRADE_DATE": "20261210", "CODE": "ALLA", "SENTIMENT": 9.9},  # 重叠日上游重放值
             {"TRADE_DATE": "20261211", "CODE": "ALLA", "SENTIMENT": 3.3},  # 新日
         ],
     })
@@ -199,7 +199,7 @@ def test_run_incremental_uses_lookback_and_merges_without_duplicates(tmp_path):
     assert len(df) == 3  # 12-09 / 12-10 / 12-11，无重复行
     assert not df.duplicated(subset=["trade_date", "code"]).any()
     row_1210 = df.loc[df["trade_date"] == "2026-12-10", "SENTIMENT"].iloc[0]
-    assert row_1210 == 9.9  # keep='last'：上游新值覆盖本地旧值
+    assert row_1210 == 2.0  # 2026-12-14 起 keep='first'：已有历史行冻结，上游重放不覆盖本地值
     assert df.loc[df["trade_date"] == "2026-12-11", "SENTIMENT"].iloc[0] == 3.3
     man = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
     assert man["tables"]["market_sentiment"]["rows"] == 3
@@ -208,7 +208,8 @@ def test_run_incremental_uses_lookback_and_merges_without_duplicates(tmp_path):
 
 def test_run_sunday_triggers_full_refresh(tmp_path):
     out_dir = tmp_path / "out"
-    seed_market_sentiment(out_dir, ["2026-12-10", "2026-12-11"], [1.0, 2.0])
+    # 本地只留 1 天(全量重拉能覆盖它):行数骤减/起始日后移护栏只在「全量拉不齐历史」时拦截
+    seed_market_sentiment(out_dir, ["2026-12-11"], [2.0])
     fake = FakeSentClient(rows_by_table=default_rows_by_table())
     rc = sen.run(
         table_key="market_sentiment",
@@ -248,3 +249,161 @@ def test_run_first_fetch_empty_fails_without_writing_corrupt_file(tmp_path):
     assert not (out_dir / f"{MS_STEM}.csv").exists()
     assert not (out_dir / f"{MS_STEM}.parquet").exists()
     assert not (out_dir / "manifest.json").exists()
+
+
+# ── 2026-12-14 Batch 1 加固新增 ──────────────────────────────────────────
+
+def test_run_full_shrink_guard_refuses_to_overwrite_history(tmp_path, capsys):
+    """FULL 模式历史防删护栏:行数少于已有 90%(单年分块静默空返回形态)或起始日后移 → 拒绝覆写。"""
+    # 场景1: 已有 10 天历史,全量重拉只回 1 天
+    out_dir = tmp_path / "out1"
+    dates = [f"2026-12-{d:02d}" for d in range(1, 11)]
+    seed_market_sentiment(out_dir, dates, [float(i) for i in range(10)])
+    csv_path = out_dir / f"{MS_STEM}.csv"
+    before = csv_path.read_bytes()
+    fake = FakeSentClient(rows_by_table={
+        MS_TABLE: [{"TRADE_DATE": "20261211", "CODE": "ALLA", "SENTIMENT": 5.0}],
+    })
+    rc = sen.run(
+        table_key="market_sentiment", out_dir=out_dir, full=True, sleep_sec=0.0, cli=fake,
+        now_cst=dt.datetime(2026, 12, 14, 19, 15, tzinfo=sen.CST),
+        expected_latest="2026-12-11",
+    )
+    assert rc == 1
+    assert csv_path.read_bytes() == before          # 已有历史一字未动
+    assert "拒绝覆写已有历史" in capsys.readouterr().out
+    assert not (out_dir / "manifest.json").exists()  # 没写成 → 不更新 manifest
+
+    # 场景2: 行数够但起始日后移(早年历史丢失形态)
+    out_dir2 = tmp_path / "out2"
+    seed_market_sentiment(out_dir2, ["2026-12-08", "2026-12-09", "2026-12-10"], [1.0, 2.0, 3.0])
+    fake2 = FakeSentClient(rows_by_table={
+        MS_TABLE: [
+            {"TRADE_DATE": "20261210", "CODE": "ALLA", "SENTIMENT": 3.0},
+            {"TRADE_DATE": "20261211", "CODE": "ALLA", "SENTIMENT": 4.0},
+        ],
+    })
+    rc2 = sen.run(
+        table_key="market_sentiment", out_dir=out_dir2, full=True, sleep_sec=0.0, cli=fake2,
+        now_cst=dt.datetime(2026, 12, 14, 19, 15, tzinfo=sen.CST),
+        expected_latest="2026-12-11",
+    )
+    assert rc2 == 1
+    df = pd.read_csv(out_dir2 / f"{MS_STEM}.csv")
+    assert df["trade_date"].min() == "2026-12-08"    # 起始日没被后移
+    assert len(df) == 3
+
+
+def test_run_inc_merge_freezes_existing_rows_keep_first(tmp_path):
+    """INC 合并对已有 (trade_date, code) 保持原值(keep='first'),只补漏行和新行。"""
+    out_dir = tmp_path / "out"
+    seed_market_sentiment(out_dir, ["2026-12-08", "2026-12-09", "2026-12-10"], [1.0, 2.0, 3.0])
+    pq_before = (out_dir / f"{MS_STEM}.parquet").read_bytes()
+    fake = FakeSentClient(rows_by_table={
+        MS_TABLE: [
+            {"TRADE_DATE": "20261209", "CODE": "ALLA", "SENTIMENT": 99.0},  # 重叠:上游想改历史
+            {"TRADE_DATE": "20261210", "CODE": "ALLA", "SENTIMENT": 99.0},  # 重叠:上游想改历史
+            {"TRADE_DATE": "20261211", "CODE": "ALLA", "SENTIMENT": 4.0},   # 新日
+        ],
+    })
+    rc = sen.run(
+        table_key="market_sentiment", out_dir=out_dir, full=False, sleep_sec=0.0, cli=fake,
+        now_cst=dt.datetime(2026, 12, 15, 8, 0, tzinfo=sen.CST),
+        expected_latest="2026-12-11",
+    )
+    assert rc == 0
+    df = pd.read_csv(out_dir / f"{MS_STEM}.csv")
+    assert list(df["SENTIMENT"]) == [1.0, 2.0, 3.0, 4.0]   # 旧值全部冻结,只多出 12-11
+    assert df["trade_date"].tolist() == ["2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"]
+    parquet = pd.read_parquet(out_dir / f"{MS_STEM}.parquet")
+    assert sorted(parquet.loc[parquet["trade_date"] <= "2026-12-10", "SENTIMENT"].tolist()) == [1.0, 2.0, 3.0]
+
+
+def _seed_timing_daily(out_dir: Path) -> None:
+    df = pd.DataFrame({
+        "trade_date": ["2026-12-09", "2026-12-09", "2026-12-10", "2026-12-10"],
+        "code": ["000852.SH", "881001.WI", "000852.SH", "881001.WI"],
+        "SIGNAL": [1.0, 0.5, 1.1, 0.6],
+        "SCORE": [2.0, 1.0, 2.2, 1.1],
+    })
+    sen.write_table_atomic(out_dir, "sw_sentiment_timing_daily", df)
+
+
+def test_run_missing_expected_codes_fail_closed(tmp_path):
+    """期望代码缺失(FULL 首拉丢码 / INC 最新交易日丢码)一律 fail-closed 拒绝写入。"""
+    # 场景1: FULL 首拉只回 000852.SH,丢 881001.WI
+    out_dir = tmp_path / "out1"
+    fake = FakeSentClient(rows_by_table={
+        TD_TABLE: [{"TRADE_DATE": "20261211", "CODE": "000852.SH", "SIGNAL": 1.0, "SCORE": 2.0}],
+    })
+    rc = sen.run(
+        table_key="timing_daily", out_dir=out_dir, full=True, sleep_sec=0.0, cli=fake,
+        now_cst=dt.datetime(2026, 12, 14, 19, 15, tzinfo=sen.CST),
+        expected_latest="2026-12-11",
+    )
+    assert rc == 1
+    assert not (out_dir / "sw_sentiment_timing_daily.csv").exists()
+    assert not (out_dir / "sw_sentiment_timing_daily.parquet").exists()
+
+    # 场景2: INC 模式最新交易日(12-11)缺 881001.WI
+    out_dir2 = tmp_path / "out2"
+    _seed_timing_daily(out_dir2)
+    csv_path = out_dir2 / "sw_sentiment_timing_daily.csv"
+    before = csv_path.read_bytes()
+    fake2 = FakeSentClient(rows_by_table={
+        TD_TABLE: [
+            {"TRADE_DATE": "20261211", "CODE": "000852.SH", "SIGNAL": 1.2, "SCORE": 2.4},
+            {"TRADE_DATE": "20261210", "CODE": "881001.WI", "SIGNAL": 0.6, "SCORE": 1.1},
+        ],
+    })
+    rc2 = sen.run(
+        table_key="timing_daily", out_dir=out_dir2, full=False, sleep_sec=0.0, cli=fake2,
+        now_cst=dt.datetime(2026, 12, 15, 8, 0, tzinfo=sen.CST),
+        expected_latest="2026-12-11",
+    )
+    assert rc2 == 1
+    assert csv_path.read_bytes() == before
+
+
+def test_run_inc_stale_empty_upstream_does_not_touch_mtime(tmp_path, capsys):
+    """INC 上游无新行且本地落后于应到交易日 → WAIT_STALE,不重写 CSV(mtime 不变,不骗治理审计)。"""
+    out_dir = tmp_path / "out"
+    seed_market_sentiment(out_dir, ["2026-12-08", "2026-12-09"], [1.0, 2.0])   # 停在 12-09 < 应到 12-11
+    csv_path = out_dir / f"{MS_STEM}.csv"
+    old_ts = dt.datetime.now().timestamp() - 3600
+    os.utime(csv_path, (old_ts, old_ts))
+    fake = FakeSentClient(empty=True)
+    rc = sen.run(
+        table_key="market_sentiment", out_dir=out_dir, full=False, sleep_sec=0.0, cli=fake,
+        now_cst=dt.datetime(2026, 12, 14, 8, 0, tzinfo=sen.CST),
+        expected_latest="2026-12-11",
+    )
+    assert rc == 0                                   # WAIT_STALE 不算失败,等下一班
+    assert len(fake.calls) == 1                      # INC 只查了一个回看窗口
+    assert csv_path.stat().st_mtime == old_ts        # mtime 未被刷新
+    df = pd.read_csv(csv_path)
+    assert df["trade_date"].tolist() == ["2026-12-08", "2026-12-09"]
+    assert "WAIT_STALE" in capsys.readouterr().out
+    assert not (out_dir / "manifest.json").exists()  # manifest 也不动
+
+
+def test_run_inc_old_window_only_does_not_rewrite(tmp_path, capsys):
+    """INC 上游只回旧窗口(无新交易日)且本地落后 → WAIT_STALE 不刷 mtime。"""
+    out_dir = tmp_path / "out"
+    seed_market_sentiment(out_dir, ["2026-12-08", "2026-12-09"], [1.0, 2.0])
+    csv_path = out_dir / f"{MS_STEM}.csv"
+    old_ts = dt.datetime.now().timestamp() - 3600
+    os.utime(csv_path, (old_ts, old_ts))
+    fake = FakeSentClient(rows_by_table={
+        MS_TABLE: [{"TRADE_DATE": "20261209", "CODE": "ALLA", "SENTIMENT": 42.0}],  # 只有旧日
+    })
+    rc = sen.run(
+        table_key="market_sentiment", out_dir=out_dir, full=False, sleep_sec=0.0, cli=fake,
+        now_cst=dt.datetime(2026, 12, 14, 8, 0, tzinfo=sen.CST),
+        expected_latest="2026-12-11",
+    )
+    assert rc == 0
+    assert csv_path.stat().st_mtime == old_ts
+    df = pd.read_csv(csv_path)
+    assert df.loc[df["trade_date"] == "2026-12-09", "SENTIMENT"].iloc[0] == 2.0  # 内容也没动
+    assert "上游仍停在 2026-12-09" in capsys.readouterr().out

@@ -1,6 +1,6 @@
 _auto_fetch: false
 category: factors
-description: 申万金工 V1.62+ 市场情绪周频调仓择时策略(CN_ASHARE_SENTIMENT/SENTIMENT_TIMING_WEEKLY, 2018-01-04起, code=000852.SH中证1000/881001.WI万得全A): 周频/平滑调仓+日频盯市净值与仓位(18列)。由交易日19:12 cron fetch_sw_sentiment.py 维护
+description: "申万金工 V1.62+ 市场情绪周频调仓择时策略(CN_ASHARE_SENTIMENT/SENTIMENT_TIMING_WEEKLY, 2018-01-04起, code=000852.SH中证1000/881001.WI万得全A): 周频/平滑调仓+日频盯市净值与仓位(18列)。由交易日19:12 cron fetch_sw_sentiment.py 维护"
 fetch:
   func: factorlib_query_factor
   params:

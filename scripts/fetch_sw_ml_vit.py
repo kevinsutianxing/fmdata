@@ -140,6 +140,17 @@ def call_with_retry(
     raise RuntimeError(f"SW MCP 调用失败({retries}次): {type(last_err).__name__}: {last_err}")
 
 
+def _safe_float(val: Any) -> float:
+    """上游脏值兜底(2026-12-14):None / 空串 → NaN，非数字字符串 float() 失败也落 NaN，
+    不因单个脏字符串把整期截面炸掉(值列后续统一 pd.to_numeric(errors="coerce"))。"""
+    if val is None or val == "":
+        return np.nan
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return np.nan
+
+
 def fetch_anchor_cross_section(
     cli: Any,
     trade_date_int: int,
@@ -186,7 +197,7 @@ def fetch_anchor_cross_section(
             if not code:
                 continue
             val = row.get(SOURCE_COL)
-            records.append({"ts_code": str(code), "value": np.nan if val is None else float(val)})
+            records.append({"ts_code": str(code), "value": _safe_float(val)})
         if sleep_sec > 0 and idx == 0:
             time.sleep(sleep_sec)
 
@@ -329,6 +340,24 @@ def run(
         log(f"ALREADY_UP_TO_DATE（已有 {len(have_keys)} 期，最新 {latest}）")
         return 0
 
+    # 每期行数台账(相对覆盖护栏用):同 period_type 最近一期优先,退而取全表最近一期。
+    # 半发布形态:服务端把 2,400 行的期分两批各回 1,200 行,合计绕过 2,000 底线——
+    # 用「相对最近一期 <85%」把这类期判成 WAIT,等下一班补齐(2026-12-14 立)。
+    period_rows: dict[tuple[int, str], int] = {}
+    if not existing.empty:
+        for (td_, pt_), n_ in existing.groupby(["trade_date", "period_type"]).size().items():
+            period_rows[(int(td_), str(pt_))] = int(n_)
+
+    def _prev_rows(td: int, pt: str) -> int:
+        prior_dates = [t for (t, _p) in period_rows if t < td]
+        if not prior_dates:
+            return 0
+        t_last = max(prior_dates)
+        same_pt = [n for (t, p), n in period_rows.items() if t == t_last and p == pt]
+        if same_pt:
+            return same_pt[0]
+        return sum(n for (t, _p), n in period_rows.items() if t == t_last)
+
     if not universe_path.exists():
         log(f"[FAIL] universe 文件不存在: {universe_path}")
         return 1
@@ -359,15 +388,30 @@ def run(
             log(f"[WAIT] {td}({pt}) 非空仅 {non_null} < {min_valid_rows}，判为服务端未发齐，跳过不写")
             waited.append(f"{td}({pt})")
             continue
+        prev_rows = _prev_rows(td, pt)
+        if prev_rows >= 2000 and len(cs) < int(prev_rows * 0.85):
+            log(
+                f"[WAIT] {td}({pt}) 行数 {len(cs)} < 最近一期 {prev_rows} 的 85% "
+                f"({int(prev_rows * 0.85)})，判为半发布，等待下一班"
+            )
+            waited.append(f"{td}({pt})")
+            continue
         cs = cs.copy()
         cs["trade_date"] = np.int32(td)
         cs["ym"] = np.int32(ym_int)
         cs["period_type"] = pt
         new_frames.append(cs[["trade_date", "ym", "period_type", "ts_code", "value"]])
+        period_rows[(td, pt)] = len(cs)
         if idx % 20 == 0 or idx == len(missing):
             log(f"进度 {idx}/{len(missing)}: {td}({pt}) +{len(cs)} 行 (non_null={non_null})")
         if sleep_sec > 0:
             time.sleep(sleep_sec)
+
+    if full and failed > 0 and pq_path.exists():
+        # --full fail-closed:全量重拉里部分锚点失败时,写盘会拿「只有新锚点的部分结果」
+        # 覆盖掉已有生产 parquet(历史期全部丢失),宁可整班放弃等修好再全量(2026-12-14)。
+        log(f"[FAIL] --full 模式存在 {failed} 个失败锚点，拒绝覆盖已有生产文件")
+        return 1
 
     if new_frames:
         parts = [existing, *new_frames] if not existing.empty else new_frames

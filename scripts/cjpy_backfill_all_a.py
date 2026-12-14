@@ -317,8 +317,16 @@ def main() -> None:
             sys.path.insert(0, str(Path.home() / "claude-workspace" / "scripts"))
             from factor_refresh_common import rebuild_catalog  # noqa: E402  目录里的窗口是从各库 manifest 读的
             rebuild_catalog()
-    elif not waited:
+    elif not waited and not quota_hit:
+        # quota_hit 时绝不报 ALREADY_UP_TO_DATE（2026-12-14：配额/鉴权失败曾被误报成「本来就不用补」、exit 0 静默）
         print(f"ALREADY_UP_TO_DATE（已有到 {done_ym}）", flush=True)
+    if quota_hit:
+        if ckpt_dfs:
+            # 合并完已完成的月份，但仍有待补月没补完 → 退出 1 让 cron 告警
+            print("[FAIL] 本班触发配额/鉴权中断，仍有未补月份", flush=True)
+        else:
+            print("[FAIL] Tinysoft/cjpy 配额或鉴权失败（未补成），请检查额度或 token", flush=True)
+        failed = True
     if failed:
         sys.exit(1)
 

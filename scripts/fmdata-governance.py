@@ -861,7 +861,7 @@ def generate_report(scan_results, archived, freed_kb):
 # etf_monthly_close 5 个月假绿教训：健康检查必须打真实取数路径）。
 # ─────────────────────────────────────────────────────────
 
-FACTOR_CATALOG_BASELINE = 410  # 419 基线留 9 容差，跌破=丢源
+FACTOR_CATALOG_BASELINE = 470  # 2026-12-14 目录实际 493，取 470 留 23 容差；跌破=丢源（旧 410 差 83，太松）
 
 
 def audit_factor_library(send_alert=True):
@@ -879,7 +879,7 @@ def audit_factor_library(send_alert=True):
     for x in rows:
         srcs[x.get("source", "?")] = srcs.get(x.get("source", "?"), 0) + 1
     if rows and len(rows) < FACTOR_CATALOG_BASELINE:
-        issues.append(f"factor_catalog 只剩 {len(rows)} 因子(基线419): {srcs}")
+        issues.append(f"factor_catalog 只剩 {len(rows)} 因子(基线{FACTOR_CATALOG_BASELINE}): {srcs}")
     if rows:
         log(f"  catalog: {len(rows)} 因子 {srcs}")
 
@@ -897,7 +897,13 @@ def audit_factor_library(send_alert=True):
             # FactorStore 按 design 抛 KeyError——探针查它会天天误报)
             if x.get("query_method", "").startswith("仅快照") or "pending" in str(x.get("category_cn", "")):
                 continue
-            if s not in picks and s in ("ts", "sw2", "cons", "cjpy", "htsc") and fid:
+            # 情绪/择时的 39 列非个股条目在 catalog 里登记为 sw2.MARKET_SENTIMENT__* / sw2.SENTIMENT_TIMING_*
+            # （source 仍是 sw2），FactorStore 对它们没有 cross_section 口径——按 factor_id 关键词跳过，
+            # 下面单独探三张表，不在这里传进 cross_section_any
+            if any(k in str(fid) for k in ("MARKET_SENTIMENT__", "SENTIMENT_TIMING_")):
+                continue
+            # 2026-12-14: 补上 rce / pit / pit_v8 三个命名空间(此前只抽五源,新库没人探)
+            if s not in picks and s in ("ts", "sw2", "cons", "cjpy", "htsc", "rce", "pit", "pit_v8") and fid:
                 picks[s] = fid
         for src, fid in sorted(picks.items()):
             try:
@@ -913,6 +919,30 @@ def audit_factor_library(send_alert=True):
             except Exception as e:
                 log(f"  ❌ {fid} @{ym_probe}: {str(e)[:80]}", "WARN")
                 issues.append(f"{fid} 查询失败: {str(e)[:80]}")
+
+        # ②b sw_sentiment 三张非个股表各探 1 次（market_sentiment / timing_daily / timing_weekly，确认非空）
+        for tname in ("market_sentiment", "timing_daily", "timing_weekly"):
+            try:
+                df_s = fs.sw_sentiment(tname)
+                n_s = 0 if df_s is None else len(df_s)
+                log(f"  {'✅' if n_s else '❌'} sw_sentiment.{tname}: {n_s} 行")
+                if not n_s:
+                    issues.append(f"sw_sentiment.{tname} 空")
+            except Exception as e:
+                log(f"  ❌ sw_sentiment.{tname}: {str(e)[:80]}", "WARN")
+                issues.append(f"sw_sentiment.{tname} 查询失败: {str(e)[:80]}")
+
+        # ②c 新入库的申万 ML_VIT 双周量价因子探 1 次
+        try:
+            df_v = fs.cross_section_any("sw2.CN_ASHARE_ML_VIT", ym_probe)
+            n_v = 0 if df_v is None else len(df_v)
+            has_v = df_v is not None and n_v > 0 and df_v["value"].notna().any()
+            log(f"  {'✅' if has_v else '❌'} sw2.CN_ASHARE_ML_VIT @{ym_probe}: {n_v} 行")
+            if not has_v:
+                issues.append(f"sw2.CN_ASHARE_ML_VIT@{ym_probe} 截面空/全NaN")
+        except Exception as e:
+            log(f"  ❌ sw2.CN_ASHARE_ML_VIT @{ym_probe}: {str(e)[:80]}", "WARN")
+            issues.append(f"sw2.CN_ASHARE_ML_VIT 查询失败: {str(e)[:80]}")
 
         # ③ cjpy/htsc 默认直读校验（2026-11-26 围栏已按确认放开）
         for _open_src in ("cjpy", "htsc"):
@@ -953,7 +983,7 @@ def audit_factor_library(send_alert=True):
                 detail = "\n".join(issues[:10])
                 subprocess.run(
                     ["bash", os.path.join(HOME, ".openclaw", "scripts", "send_feishu_alert.sh"),
-                     "fmdata因子库日检", f"🔴 {len(issues)} 项异常:\n{detail}", "warning"],
+                     "fmdata因子库日检", f"【需处理】🔴 {len(issues)} 项异常:\n{detail}", "warning"],
                     capture_output=True, timeout=60)
                 log(f"  已发飞书告警({len(issues)} 问题)")
             except Exception as e:

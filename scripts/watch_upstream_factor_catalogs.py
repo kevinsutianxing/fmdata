@@ -19,6 +19,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -163,6 +164,26 @@ FETCHERS = {
     "sw2": fetch_sw2,
     "htsc": fetch_htsc,
 }
+# 走 SZ81→HK 远端 MCP 的两源偶发 ReadTimeout，抓取前带退避重试（2026-12-14）
+RETRY_SOURCES = {"sw2", "cjpy"}
+RETRY_TIMES, RETRY_BACKOFF = 3, 2.0
+
+
+def _call_with_retry(fn, retries: int = RETRY_TIMES, backoff: float = RETRY_BACKOFF, label: str = ""):
+    """跑一次抓取；失败按 backoff 秒退避重试 retries 次，最后一次仍失败就原样抛
+    （让 collect_snapshot 照旧记成 error）。单测里 monkeypatch time.sleep 可加速。"""
+    last: Exception | None = None
+    for k in range(retries):
+        try:
+            return fn()
+        except Exception as e:  # noqa: BLE001
+            last = e
+            if k < retries - 1 and backoff > 0:
+                if label:
+                    print(f"[retry] {label} 第 {k + 1} 次失败（{type(e).__name__}），{backoff}s 后重试", file=sys.stderr)
+                time.sleep(backoff)
+    assert last is not None
+    raise last
 
 
 def compute_diff(baseline: dict[str, Any], current: dict[str, Any]) -> dict[str, Any]:
@@ -275,7 +296,10 @@ def collect_snapshot(sources: list[str], env: dict[str, str]) -> dict[str, Any]:
     snap: dict[str, Any] = {"captured_at": now_cst_str(), "sources": {}}
     for src in sources:
         try:
-            snap["sources"][src] = FETCHERS[src](env)
+            if src in RETRY_SOURCES:
+                snap["sources"][src] = _call_with_retry(lambda s=src: FETCHERS[s](env), label=src)
+            else:
+                snap["sources"][src] = FETCHERS[src](env)
         except Exception as e:
             snap["sources"][src] = {"error": str(e)}
     return snap
@@ -341,6 +365,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     msg = format_diff_message(diffs, current)
+    # 行首分级标记：monitor-group-poll.py 只认行首标记，缺了会掉进 L2 未归类；
+    # 查询失败 → 【需处理】（L3 立即处置），正常新增/变动 → 【通知】（只进日报）
+    msg = ("【需处理】" if errors else "【通知】") + msg
     print(msg)
     level = "warning" if errors else "info"
     sent_ok = True
@@ -348,8 +375,14 @@ def main(argv: list[str] | None = None) -> int:
         title = "上游因子库目录监测异常" if errors else "上游因子库目录变动提醒"
         sent_ok = send_feishu(title, msg, level)
     if args.auto_update_baseline and not errors and sent_ok:
-        write_json_atomic(args.baseline, current)
-        print(f"[{now_cst_str()}] 基线已自动更新至 {args.baseline}")
+        # 合并更新而非整份覆写：本次只抓了 --sources 里那几个源，别把他源基线清空
+        merged_base = dict(baseline)
+        merged_sources = dict(baseline.get("sources", {}))
+        merged_sources.update(current.get("sources", {}))
+        merged_base["captured_at"] = current["captured_at"]
+        merged_base["sources"] = merged_sources
+        write_json_atomic(args.baseline, merged_base)
+        print(f"[{now_cst_str()}] 基线已合并更新至 {args.baseline}（保留 {len(merged_sources)} 个源）")
     return 1 if errors else 0
 
 

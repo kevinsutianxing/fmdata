@@ -20,12 +20,14 @@ CSI1800 cross-section, every other stock on the full all-A cross-section. Wideni
 V7..V12 research validated (CSI300 monthly IC 0.0235 -> 0.0142).
 
 Strictly excludes repurchase_raw_flag (snapshot table with look-ahead risk).
-Supports --full (rebuild all completed dates from 2021-01) and default incremental mode
-(computes only newly completed M15/ME dates with keep="first" immutable history freeze).
+Supports --full (rebuild all completed dates; default start 2018-01 unless --start-ym given)
+and default incremental mode (start 2021-01; computes only newly completed M15/ME dates with
+keep="first" immutable history freeze).
 """
 from __future__ import annotations
 
 import argparse
+import calendar
 import ctypes
 import gc
 import json
@@ -148,7 +150,12 @@ def read_gfclaw_range(
     eq_col: str | None = None,
     eq_val: str | None = None,
 ) -> pd.DataFrame:
-    """Stream gfclaw parquet partitions by period with column projection & immediate filtering."""
+    """Stream gfclaw parquet partitions by period with column projection & immediate filtering.
+
+    2026-12-14 fail-closed：不再吞所有异常。分区文件不存在（FileNotFoundError）才跳过；
+    已存在但读不了的损坏 Parquet 显式抛 RuntimeError —— 静默 continue 会把该分区当成
+    「没有分红/回购」，0 值随后被冻结成不可变历史（台账 Batch2A）。
+    """
     base = GF_ROOT / table
     frames = []
     code_pa = pa.array(sorted(code_set)) if code_set is not None else None
@@ -163,18 +170,25 @@ def read_gfclaw_range(
             continue
         try:
             avail = set(pq.read_schema(p).names)
-            use = [c for c in cols if c in avail]
-            if not use:
-                continue
-            df_p = read_pq_filtered(p, use, code_pa=code_pa, eq_col=eq_col, eq_val=eq_val)
-            if row_filter is not None and not df_p.empty:
-                df_p = row_filter(df_p)
-            if not df_p.empty:
-                frames.append(df_p)
-            if (i_p + 1) % 16 == 0:
-                release_mem()
-        except Exception:
+        except FileNotFoundError:
             continue
+        except Exception as e:
+            raise RuntimeError(f"gfclaw 分区损坏不可读: {p}: {e}") from e
+        use = [c for c in cols if c in avail]
+        if not use:
+            continue
+        try:
+            df_p = read_pq_filtered(p, use, code_pa=code_pa, eq_col=eq_col, eq_val=eq_val)
+        except FileNotFoundError:
+            continue
+        except Exception as e:
+            raise RuntimeError(f"gfclaw 分区损坏不可读: {p}: {e}") from e
+        if row_filter is not None and not df_p.empty:
+            df_p = row_filter(df_p)
+        if not df_p.empty:
+            frames.append(df_p)
+        if (i_p + 1) % 16 == 0:
+            release_mem()
     return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=cols)
 
 
@@ -214,6 +228,33 @@ def zscore_scoped(x: np.ndarray, in_scope: np.ndarray) -> np.ndarray:
     if m.any() and not m.all():
         out[m] = zscore_vec(arr[m])
     return out
+
+
+def calendar_anchors_for_month(ym: str) -> tuple[str | None, str | None]:
+    """统一交易日历里这个月真实的月中(M15)/月末(ME)交易日 ('YYYYMMDD','YYYYMMDD')；日历不可用返回 (None, None)。"""
+    try:
+        if "/home/ubuntu/fmdata/store/scripts" not in sys.path:
+            sys.path.insert(0, "/home/ubuntu/fmdata/store/scripts")
+        import trade_calendar  # noqa: WPS433 (懒加载; 测试环境可 stub)
+        y, m = int(ym[:4]), int(ym[5:7])
+        last = f"{y}-{m:02d}-{calendar.monthrange(y, m)[1]:02d}"
+        days = [str(d).replace("-", "") for d in
+                trade_calendar.trading_days("A_SHARE", f"{y}-{m:02d}-01", last)]
+        if not days:
+            return None, None
+        m15 = [d for d in days if int(d[6:8]) <= 15]
+        return (m15[-1] if m15 else None, days[-1])
+    except Exception:
+        return None, None
+
+
+def resolve_start_ym(start_ym: str | None, full: bool) -> str:
+    """--start-ym 未显式给时的回退：增量=2021-01（保持向后兼容），--full=2018-01。
+
+    旧版 --start-ym 写死 "2021-01"，--full 全量重建时会把 2018–2020 三年历史删掉只重物化 2021 起。"""
+    if start_ym:
+        return start_ym
+    return "2018-01" if full else "2021-01"
 
 
 def scan_completed_biweekly_dates(end_ym_limit: str | None = None, start_ym_limit: str = "2021-01") -> tuple[list[dict], dict[str, str]]:
@@ -257,6 +298,8 @@ def scan_completed_biweekly_dates(end_ym_limit: str | None = None, start_ym_limi
             continue
         ym_c = ym.replace("-", "")
         ym_int = int(ym_c)
+        # 统一交易日历里这个月真实的月中/月末交易日；日历读不到时为 None（无缝回退原逻辑）
+        cal_m15, cal_me = calendar_anchors_for_month(ym)
 
         # Completed M15: later day >= 16 exists in market bars OR later month exists OR CST clock passed 16th of month
         if m15_cands:
@@ -267,12 +310,19 @@ def scan_completed_biweekly_dates(end_ym_limit: str | None = None, start_ym_limi
                 or today_cst[:6] > ym_c
                 or (today_cst[:6] == ym_c and int(today_cst[6:8]) >= 16 and td_m15 <= max_td)
             )
+            # gfclaw 分区比日历晚 1 天时（还没出月中最后一个交易日），会把前一天冻成 M15 —— 等到齐再判完成
+            if m15_done and cal_m15 is not None and td_m15 != cal_m15:
+                m15_done = False
             if m15_done:
                 completed.append({"td": td_m15, "ym": ym, "ym_int": ym_int, "period_type": "M15"})
 
         # Completed ME: strictly later month exists in market bars OR CST clock rolled into next month
         td_me = tds_m[-1]
         me_done = max_td[:6] > ym_c or today_cst[:6] > ym_c
+        # gfclaw 晚 1 天时会把倒数第二个交易日冻成 ME，次日再追加真正的 ME → 同月重复 ts_code；
+        # 只有行情里已有日历真实月末交易日才判完成
+        if me_done and cal_me is not None and td_me != cal_me:
+            me_done = False
         if me_done:
             completed.append({"td": td_me, "ym": ym, "ym_int": ym_int, "period_type": "ME"})
 
@@ -1118,14 +1168,16 @@ def atomic_write_factor_parquet(fname: str, new_df: pd.DataFrame, full: bool) ->
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--full", action="store_true", help="Rebuild all completed dates from 2021-01")
+    ap.add_argument("--full", action="store_true", help="Rebuild all completed dates (default start 2018-01)")
     ap.add_argument("--skip-catalog", action="store_true", help="Skip refreshing factor_catalog.csv")
-    ap.add_argument("--start-ym", default="2021-01", help="Optional min YYYY-MM start (default 2021-01)")
+    ap.add_argument("--start-ym", default=None,
+                    help="Optional min YYYY-MM start (default: 2021-01 incremental / 2018-01 with --full)")
     ap.add_argument("--end-ym", default=None, help="Optional YYYY-MM cutoff")
     args = ap.parse_args()
+    start_ym = resolve_start_ym(args.start_ym, args.full)
 
     PIT_DIR.mkdir(parents=True, exist_ok=True)
-    completed, mids_all = scan_completed_biweekly_dates(end_ym_limit=args.end_ym, start_ym_limit=args.start_ym)
+    completed, mids_all = scan_completed_biweekly_dates(end_ym_limit=args.end_ym, start_ym_limit=start_ym)
     have_tds = set() if args.full else existing_frozen_dates()
     todo_items = [x for x in completed if x["td"] not in have_tds]
 

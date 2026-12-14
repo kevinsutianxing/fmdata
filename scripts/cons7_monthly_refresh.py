@@ -20,14 +20,19 @@ data/cons7_monthly_*.parquet（append-only，扩展 spine 与 coverage 同步）
 断言：新月行数==1800；rating 覆盖>0；pe_fwd_1y 覆盖>0。失败非零退出（由 .sh 发飞书告警）。
 用法：python3 cons7_monthly_refresh.py [YYYYMM]（缺省=运行日上月，TZ=Asia/Shanghai）
 """
+import calendar
 import glob
 import json
 import os
 import shutil
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # sw_pull_common 与本脚本同目录
+
 import numpy as np
 import pandas as pd
+
+from sw_pull_common import prune_old_backups
 
 DATA_DIR = os.environ.get("FMDATA_CSI1800_DATA", "/data/fmdata/store/csi1800_data")
 FUND = os.path.expanduser("~/fmdata/store/fundamentals")
@@ -69,11 +74,22 @@ def load_snap(datestr):
     return fy[0], fy[1], fy[2], br, np.log1p(org)
 
 
-_snap_files = sorted(p[9:-4] for p in os.listdir(SNAP) if p.startswith("snapshot_"))
-_last_of_month = {}
-for _d in _snap_files:
-    _last_of_month[_d[:6]] = _d  # 后写覆盖 => 每月最后
+_snap_files = None
+_last_of_month = None
 _snap_cache = {}
+
+
+def _refresh_snap_index():
+    """惰性建立月末快照索引（每月最后一份 snapshot_YYYYMMDD.csv）。
+
+    2026-12-14 起不在 import 时 listdir 生产目录（离线单测要先 import 本模块再 monkeypatch）。"""
+    global _snap_files, _last_of_month
+    if _last_of_month is None:
+        _snap_files = sorted(p[9:-4] for p in os.listdir(SNAP) if p.startswith("snapshot_"))
+        _last_of_month = {}
+        for _d in _snap_files:
+            _last_of_month[_d[:6]] = _d  # 后写覆盖 => 每月最后
+    return _snap_files, _last_of_month
 
 
 def fy_source(ym):
@@ -88,9 +104,10 @@ def fy_source(ym):
             die(f"panel has no ym={ym}")
         return (piv["consensus_fy0"].loc[ym], piv["consensus_fy1"].loc[ym],
                 piv["consensus_fy2"].loc[ym], "panel")
-    if ym not in _last_of_month:
+    _, lom = _refresh_snap_index()
+    if ym not in lom:
         die(f"目标月 {ym} 无月末快照(consensus_snapshots 周日 cron 产出)——不补假数据,失败告警")
-    d = _last_of_month[ym]
+    d = lom[ym]
     if d not in _snap_cache:
         _snap_cache[d] = load_snap(d)
     f0, f1, f2, _, _ = _snap_cache[d]
@@ -122,6 +139,62 @@ def month_end_close(ym):
     last_day = allx.trade_date.max()
     me = allx[allx.trade_date == last_day].set_index("ts_code")["close"]
     return me, last_day
+
+
+# ── 加固辅助（2026-12-14 Batch 2A）────────────────────────────────────
+def calendar_month_end_trading_day(ym):
+    """统一交易日历里这个月最后一个交易日('YYYYMMDD')；日历读不到返回 None（回退原逻辑）。"""
+    try:
+        if "/home/ubuntu/fmdata/store/scripts" not in sys.path:
+            sys.path.insert(0, "/home/ubuntu/fmdata/store/scripts")
+        import trade_calendar as tc
+        y, m = int(ym[:4]), int(ym[4:])
+        last = f"{y}-{m:02d}-{calendar.monthrange(y, m)[1]:02d}"
+        days = [str(d).replace("-", "") for d in
+                tc.trading_days("A_SHARE", f"{y}-{m:02d}-01", last)]
+        return days[-1] if days else None
+    except Exception:
+        return None
+
+
+def idempotence_status(ym, cons, spine):
+    """目标月幂等判定：'noop'（cons 且 spine 都已有该月）/ 'repair'（上次写盘中断遗留，
+    cons 有但 spine 缺或脊柱行数不足——绝不静默 NO-OP）/ 'fresh'（两边都没有，正常新增）。"""
+    n = int((cons.ym == ym).sum()) if len(cons) else 0
+    nsp = int((spine.ym == ym).sum()) if len(spine) else 0
+    if n and nsp >= 1800:
+        if n < 1800:
+            die(f"{ym} 已存在但行数={n} < 1800")
+        return "noop"
+    if n:
+        return "repair"
+    return "fresh"
+
+
+def atomic_write_parquet(df, path):
+    """tmp(带 PID) + os.replace 原子写 parquet，写盘中断不留半截文件。"""
+    tmp = f"{path}.tmp.{os.getpid()}"
+    df.to_parquet(tmp, index=False)
+    os.replace(tmp, path)
+
+
+def atomic_write_csv(df, path):
+    """tmp(带 PID) + os.replace 原子写 CSV。"""
+    tmp = f"{path}.tmp.{os.getpid()}"
+    df.to_csv(tmp, index=False)
+    os.replace(tmp, path)
+
+
+def try_rebuild_catalog():
+    """重建 factor_catalog.csv；失败只记日志，不影响主流程与退出码。"""
+    try:
+        if "/home/ubuntu/fmdata/store/scripts" not in sys.path:
+            sys.path.insert(0, "/home/ubuntu/fmdata/store/scripts")
+        import factor_refresh_common
+        factor_refresh_common.rebuild_catalog()
+        print("[catalog] factor_catalog.csv 重建 OK", flush=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"[catalog] 重建失败(不影响数据): {str(e)[:140]}", flush=True)
 
 
 # ── 脊柱月（300∪500∪1000 PIT 并集）──────────────────────────────────
@@ -165,17 +238,24 @@ def main():
     cons = pd.read_parquet(cons_pq)
     spine = pd.read_parquet(spine_pq)
 
-    # 幂等：已存在 → 校验后 no-op
-    if (cons.ym == ym).any():
-        n = (cons.ym == ym).sum()
-        nsp = (spine.ym == ym).sum() if ym in set(spine.ym) else 0
+    # 幂等：cons 与 spine（脊柱 ≥1800 行）都有目标月 → 校验后 no-op；
+    # cons 有而 spine 缺/不足 = 上次写盘中断遗留 → repair 重导并补写脊柱，绝不静默 NO-OP
+    status = idempotence_status(ym, cons, spine)
+    if status == "noop":
+        n = int((cons.ym == ym).sum())
+        nsp = int((spine.ym == ym).sum())
         print(f"[NO-OP] {ym} 已在 cons7 parquet (rows={n}, spine rows={nsp}) — 幂等退出")
-        if n < 1800:
-            die(f"{ym} 已存在但行数={n} < 1800")
         return
+    if status == "repair":
+        print(f"[REPAIR] {ym} cons 已有当月但 spine 缺当月/不足 1800 行(上次写盘中断遗留) — 本班重导并补写脊柱")
 
     spine_codes = spine_month(ym)
     me, last_day = month_end_close(ym)
+    # 日历可用时核对：日矩阵链的月末收盘必须停在当月真实月末交易日（缺最后一天会把前一日收盘价冻结进去）
+    cal_me = calendar_month_end_trading_day(ym)
+    if cal_me is not None and str(last_day) != cal_me:
+        die(f"{ym} 日矩阵月末收盘停在 {last_day},日历真实月末交易日是 {cal_me}"
+            f"(daily_matrix 缺最后一天)——先补日矩阵再重导,不冻结前一日收盘价")
     codes = sorted(set(me.index) | set(spine_codes))  # 全A在市+CSI1800脊柱并集
     f0, f1, f2, src = fy_source(ym)
     row = {
@@ -185,6 +265,7 @@ def main():
     pf0, _, _, _ = fy_source(prev_n(ym, 3))
     row["eps_rev_3m"] = (f0 / pf0.where(pf0 > 0.05) - 1).clip(-1, 1)
 
+    _refresh_snap_index()   # 惰性索引: 面板月分支不经 fy_source 建索引, 这里显式建一次
     d = _last_of_month[ym]
     _, _, _, br, cover = _snap_cache[d]
     row["rating_buy_ratio"] = br
@@ -213,16 +294,23 @@ def main():
     if cov["rating_buy_ratio"] <= 0 or cov["pe_fwd_1y"] <= 0 or cov["eps_fg_1y"] <= 0:
         die(f"覆盖异常(全A历史参照: rating~0.35+/eps~0.35+/pe~0.35+): {cov.to_dict()}")
 
-    # 备份 + append-only 重写（parquet 不可原位追加）
+    # 备份 + append-only 重写（parquet 不可原位追加；全部原子写 + 旧备份轮换 + 完成后重建因子目录）
     for p in (cons_pq, spine_pq):
         shutil.copy2(p, f"{p}.bak.{ym}")
-    cons_new = pd.concat([cons, out], ignore_index=True)[["ym", "ts_code"] + FACTORS]
-    cons_new.to_parquet(cons_pq, index=False)
-    spine_new = pd.concat([spine, pd.DataFrame({"ym": [ym] * len(spine_codes), "ts_code": spine_codes})],
+    cons_base = out.iloc[0:0] if status == "repair" else out   # repair: cons 当月行已在,只补 spine
+    cons_new = pd.concat([cons, cons_base], ignore_index=True)[["ym", "ts_code"] + FACTORS]
+    spine_base = spine[spine.ym != ym] if status == "repair" else spine   # repair: 丢弃残缺脊柱行重写
+    spine_new = pd.concat([spine_base, pd.DataFrame({"ym": [ym] * len(spine_codes), "ts_code": spine_codes})],
                           ignore_index=True)
-    spine_new.to_parquet(spine_pq, index=False)
+    cov_path = f"{DATA_DIR}/cons7_monthly_coverage.csv"
+    atomic_write_parquet(cons_new, cons_pq)
+    atomic_write_parquet(spine_new, spine_pq)
     cov_all = cons_new.groupby("ym")[FACTORS].apply(lambda g: g.notna().mean())
-    cov_all.to_csv(f"{DATA_DIR}/cons7_monthly_coverage.csv")
+    atomic_write_csv(cov_all, cov_path)
+    prune_old_backups(cons_pq, keep=3)
+    prune_old_backups(spine_pq, keep=3)
+    prune_old_backups(cov_path, keep=3)
+    try_rebuild_catalog()
 
     print(f"[OK] {ym} cons7 追加 {len(out)} 行(全A): cons7={len(cons_new)}行/{cons_new.ym.nunique()}月, "
           f"spine={len(spine_new)}行(+{len(spine_codes)}); 备份 .bak.{ym}; coverage 重生成")

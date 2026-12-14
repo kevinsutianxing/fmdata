@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import json
 import sys
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 import pytest
@@ -334,3 +336,87 @@ def test_fetch_anchor_raises_on_persistent_empty_half_batch(tmp_path, monkeypatc
     assert not (out_dir / "CN_ASHARE_ML_VIT.parquet").exists()
     assert not (out_dir / "coverage.csv").exists()
     assert not (out_dir / "manifest.json").exists()
+
+
+# ── 2026-12-14 Batch 1 加固新增 ──────────────────────────────────────────
+
+def _seed_period(out_dir: Path, codes: list, td: int, ym: int, pt: str) -> None:
+    """用生产写盘函数预置一期截面（parquet + coverage + manifest）。"""
+    df = pd.DataFrame({
+        "trade_date": np.full(len(codes), td, dtype="int32"),
+        "ym": np.full(len(codes), ym, dtype="int32"),
+        "period_type": pt,
+        "ts_code": codes,
+        "value": 1.0,
+    })
+    vit.write_artifacts_atomic(out_dir, df)
+
+
+def test_run_relative_row_guard_waits_when_below_85pct(tmp_path, monkeypatch, capsys):
+    """相对行数护栏:上一期 >= 2000 行时,新期行数 < 上一期 85% 判为半发布 → [WAIT] 不写入。"""
+    monkeypatch.setattr(vit.time, "sleep", lambda *_: None)
+    out_dir = tmp_path / "out"
+    codes2400 = [f"6{i:05d}.SH" for i in range(2400)]
+    uni = tmp_path / "sw_universe.csv"
+    pd.DataFrame({"ts_code": codes2400}).to_csv(uni, index=False)
+    _seed_period(out_dir, codes2400, 20261113, 202611, "M15")   # 最近一期 2400 行
+    pq_path = out_dir / "CN_ASHARE_ML_VIT.parquet"
+    sha_before = hashlib.sha256(pq_path.read_bytes()).hexdigest()
+
+    # 上游半发布形态:只回 2000 行(2000 >= min_valid_rows=2,但 < 2400*85%=2040) → WAIT
+    fake = FakeVitClient(default_value=1.0, only_codes=codes2400[:2000])
+    rc = run_vit(out_dir, uni, fake, dt.date(2026, 12, 14))
+    assert rc == 0                                              # WAIT 不算失败
+    assert hashlib.sha256(pq_path.read_bytes()).hexdigest() == sha_before
+    man = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert man["periods_total"] == 1                            # 没写成新期
+    out_text = capsys.readouterr().out
+    assert "[WAIT]" in out_text and "85%" in out_text
+
+    # 对照:下一班上游回全量 2400 行则正常写入
+    fake2 = FakeVitClient(default_value=1.0)
+    rc2 = run_vit(out_dir, uni, fake2, dt.date(2026, 12, 14))
+    assert rc2 == 0
+    df = pd.read_parquet(pq_path)
+    assert len(df) == 4800
+    assert int((df["trade_date"] == 20261130).sum()) == 2400
+
+
+def test_fetch_anchor_dirty_values_become_nan_without_crashing():
+    """单条记录 value=None / "" / "bad" 不崩整期,按 NaN 处理,其余行不受影响。"""
+    cli = FakeVitClient(
+        default_value=1.0,
+        values_by_date={"20261130": {CODES[0]: "", CODES[1]: "bad", CODES[3]: None}},
+    )
+    df = vit.fetch_anchor_cross_section(cli, 20261130, CODES, sleep_sec=0.0)
+    assert len(df) == 6                       # 行数不少
+    assert int(df["value"].isna().sum()) == 3
+    for i in (0, 1, 3):
+        assert bool(df.loc[df["ts_code"] == CODES[i], "value"].isna().iloc[0])
+    assert df.loc[df["ts_code"] == CODES[2], "value"].iloc[0] == 1.0
+    assert df.loc[df["ts_code"] == CODES[5], "value"].iloc[0] == 1.0
+
+
+def test_run_full_with_failed_anchor_does_not_overwrite_existing_parquet(tmp_path, monkeypatch, capsys):
+    """--full 有失败锚点时 fail-closed:拒绝用部分结果覆盖已有生产 parquet。"""
+    monkeypatch.setattr(vit.time, "sleep", lambda *_: None)
+    out_dir = tmp_path / "out"
+    universe = make_universe(tmp_path)
+    fake1 = FakeVitClient(default_value=2.0)
+    assert run_vit(out_dir, universe, fake1, dt.date(2026, 11, 20)) == 0   # 先落 1 期
+    pq_path = out_dir / "CN_ASHARE_ML_VIT.parquet"
+    sha_before = hashlib.sha256(pq_path.read_bytes()).hexdigest()
+
+    class PartialFailClient(FakeVitClient):
+        def call(self, tool, args, timeout=30):
+            if str(args.get("start")) == "20261130":
+                raise TimeoutError("simulated failure on second anchor")
+            return super().call(tool, args, timeout)
+
+    cli = PartialFailClient(default_value=3.0)
+    rc = run_vit(out_dir, universe, cli, dt.date(2026, 12, 14), full=True)
+    assert rc == 1
+    assert hashlib.sha256(pq_path.read_bytes()).hexdigest() == sha_before  # 一字未动
+    df = pd.read_parquet(pq_path)
+    assert len(df) == 6                        # 还是原来那 1 期,没被部分结果覆盖
+    assert "拒绝覆盖已有生产文件" in capsys.readouterr().out

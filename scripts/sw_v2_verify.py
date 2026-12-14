@@ -25,10 +25,13 @@ STOCK_GLOB = os.environ.get(
 )
 IND_SCORE_COLS = ["IND_ROT", "IND_ROT_FUND", "IND_ROT_CAP", "IND_ROT_MOM"]
 
-def month_end_str(period_offset=1):
-    """上一个完成月的月末日期串（CST）。offset=1 即上个月。"""
-    now = datetime.now(CST) - timedelta(days=28 * period_offset)
-    p = pd.Period(now.strftime("%Y-%m"), freq="M") - (period_offset - 1)
+def month_end_str(period_offset=1, now=None):
+    """上一个完成月的月末日期串（CST）。offset=1 即上个月、2 即上上个月。
+    旧版先减 28*offset 天又减 (offset-1) 个月，月份被减了两次（offset=2 给出上上上个月末，
+    3 月 31 日跑 offset=1 还停在 3 月末）；2026-12-14 改成只按 Period 减 offset 个月。
+    now 便于单测传固定日期。"""
+    now = now if now is not None else datetime.now(CST)
+    p = pd.Period(now.strftime("%Y-%m"), freq="M") - int(period_offset)
     return str(p.end_time.date())
 
 def check(path, expect_cols, label):
