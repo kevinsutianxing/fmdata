@@ -1,0 +1,7 @@
+_auto_fetch: false
+category: factors
+description: 申万金工 V1.62+ Vision Transformer个股量价因子(CN_ASHARE_ML/CN_ASHARE_ML_VIT, 2017-01起, 双周ME+M15长表parquet, 全A含退市)。由每日07:53 cron fetch_sw_ml_vit.py 增量补齐; 读取走 FactorStore().cross_section_any('sw2.CN_ASHARE_ML_VIT', ym)
+file: factors/sw_ml_vit/coverage.csv
+name: sw_ml_vit
+source: static
+update_freq: monthly

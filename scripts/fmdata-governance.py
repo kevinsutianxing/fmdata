@@ -115,6 +115,11 @@ EXTERNALLY_REFRESHED_BY_CRON = {
     # fetch_trading_calendar.py 重建；脚本未登记 AGENT_SCRIPT_ALLOWLIST → 治理 /fetch 必 502。
     # 新鲜度按 CSV mtime 判(weekly 档, Phase 4b 的 9 天门槛覆盖得住)。
     "trading_calendar",
+    # 2026-12-14: 申万情绪与情绪择时三张日频表由交易日 19:12 cron (fetch_sw_sentiment.py) 唯一写入；
+    # 配方 source: sw_mcp + _auto_fetch: false，Phase 4b 仍按 CSV mtime 审计，fmdata_daily_lag 按 trade_date 查滞后。
+    "sw_market_sentiment",
+    "sw_sentiment_timing_daily",
+    "sw_sentiment_timing_weekly",
 }
 
 # 跟着 A 股交易日走的配方（SZ3-039，2026-11-27）：休市日没有新数据，治理 /fetch 只是白调上游、占配额。
@@ -133,6 +138,7 @@ A_SHARE_SESSION_RECIPES = {
     "gvrm_adjusted_prices", "gvrm_north_activity",
     # fmdata 内置抓取函数
     "sw_tech_screen", "gvrm_a500_index",
+    "sw_market_sentiment", "sw_sentiment_timing_daily", "sw_sentiment_timing_weekly",
 }
 
 

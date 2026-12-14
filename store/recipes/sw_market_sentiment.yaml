@@ -1,0 +1,12 @@
+_auto_fetch: false
+category: factors
+description: 申万金工 V1.62+ 全A市场情绪日频指标(CN_ASHARE_SENTIMENT/MARKET_SENTIMENT, code=ALLA, 2011-03-15起): 含传统情绪(TRADITIONAL)、改进情绪(IMPROVED)与5日均线(IMPROVED_MA5)。由交易日19:12 cron fetch_sw_sentiment.py 增量更新+周日全量核对
+fetch:
+  func: factorlib_query_factor
+  params:
+    name: CN_ASHARE_SENTIMENT/MARKET_SENTIMENT
+  timeout: 180
+file: factors/sw_sentiment/sw_market_sentiment.csv
+name: sw_market_sentiment
+source: sw_mcp
+update_freq: daily

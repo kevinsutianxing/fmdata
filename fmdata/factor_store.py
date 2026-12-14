@@ -73,6 +73,14 @@ _PIT_V7_DIR = os.path.join(STORE, "pit_v7")
 #   store/factors/pit_v8/<name>.parquet 长表 trade_date/ym/period_type/ts_code/value
 _PIT_V8_DIR = os.path.join(STORE, "pit_v8")
 
+# 2026-12-14 SW V1.62+ CN_ASHARE_ML_VIT（双周 ME+M15 长表）与 CN_ASHARE_SENTIMENT 三张日频情绪/择时表（纯加法）
+_SW_ML_VIT_ALIASES = {"CN_ASHARE_ML_VIT", "VIT量价"}
+_SW_SENTIMENT_FILES = {
+    "market_sentiment": "sw_market_sentiment.parquet",
+    "timing_daily": "sw_sentiment_timing_daily.parquet",
+    "timing_weekly": "sw_sentiment_timing_weekly.parquet",
+}
+
 
 class FactorStore:
     def __init__(self, root=STORE):
@@ -189,6 +197,33 @@ class FactorStore:
             ds = t.column("date").to_pylist()
             self._sw_months_cache[table] = sorted({d[:7] for d in ds})
         return self._sw_months_cache[table]
+
+    def sw_sentiment(self, table="market_sentiment", start=None, end=None, code=None):
+        """申万 CN_ASHARE_SENTIMENT 市场情绪/择时日频表切片（非个股截面）。
+        table ∈ {'market_sentiment', 'timing_daily', 'timing_weekly'}；
+        start/end 支持 'YYYY-MM-DD' 或 'YYYYMMDD'；code 支持单个字符串或集合/列表。"""
+        if table not in _SW_SENTIMENT_FILES:
+            raise KeyError(
+                f"unknown sw_sentiment table: {table!r} (expect {sorted(_SW_SENTIMENT_FILES)})"
+            )
+        path = os.path.join(self.root, "sw_sentiment", _SW_SENTIMENT_FILES[table])
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"sw_sentiment parquet not found: {path}")
+        df = pd.read_parquet(path)
+        if start is not None:
+            s_digits = "".join(ch for ch in str(start) if ch.isdigit())[:8]
+            s_iso = f"{s_digits[:4]}-{s_digits[4:6]}-{s_digits[6:8]}"
+            df = df[df["trade_date"] >= s_iso]
+        if end is not None:
+            e_digits = "".join(ch for ch in str(end) if ch.isdigit())[:8]
+            e_iso = f"{e_digits[:4]}-{e_digits[4:6]}-{e_digits[6:8]}"
+            df = df[df["trade_date"] <= e_iso]
+        if code is not None:
+            if isinstance(code, str):
+                df = df[df["code"] == code]
+            else:
+                df = df[df["code"].isin(list(code))]
+        return df.sort_values(["trade_date", "code"], kind="mergesort").reset_index(drop=True)
 
     # ---------- 回测网格 ----------
 
@@ -398,6 +433,18 @@ class FactorStore:
             s = df.set_index("ym")["value"].sort_index()
             s.index = s.index.astype(str).str[:4] + "-" + s.index.astype(str).str[4:]
             return s
+        if factor_id.startswith(("sw.", "sw2.")):
+            name = factor_id.split(".", 1)[1]
+            if name in _SW_ML_VIT_ALIASES:
+                path = os.path.join(self.root, "sw_ml_vit", "CN_ASHARE_ML_VIT.parquet")
+                if not os.path.exists(path):
+                    raise KeyError("sw2.CN_ASHARE_ML_VIT not materialized (see sw_ml_vit/manifest.json)")
+                df = pd.read_parquet(path, filters=[("ts_code", "=", ts_code), ("period_type", "=", "ME")])
+                if df.empty:
+                    raise KeyError(f"sw2.CN_ASHARE_ML_VIT: no rows for {ts_code}")
+                s = df.set_index("ym")["value"].sort_index()
+                s.index = s.index.astype(str).str[:4] + "-" + s.index.astype(str).str[4:]
+                return s
         raise NotImplementedError(
             f"namespace of '{factor_id}' not in P1 unified layer; "
             f"ts 用 factor_history(factor, start, end)")
@@ -504,7 +551,16 @@ class FactorStore:
             name = factor_id.split(".", 1)[1]
             s = self.cross_section(ymm, [name])[name]
         elif factor_id.startswith(("sw.", "sw2.")):
-            s = self._sw_column_series(factor_id.split(".", 1)[1], ymm)
+            col = factor_id.split(".", 1)[1]
+            if col in _SW_ML_VIT_ALIASES:
+                s = self._pit_series(
+                    "sw_ml_vit.CN_ASHARE_ML_VIT",
+                    ym_s,
+                    base_dir=os.path.join(self.root, "sw_ml_vit"),
+                    label="sw_ml_vit",
+                )
+            else:
+                s = self._sw_column_series(col, ymm)
         elif factor_id.startswith(("cons.", "cjpy.", "htsc.", "rce.", "pit.", "pit_v8.")):
             s = self.cross_section_by_id(factor_id, ym_s, allow_nonpit=allow_nonpit)
         else:

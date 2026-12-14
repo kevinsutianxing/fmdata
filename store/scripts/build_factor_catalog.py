@@ -39,7 +39,7 @@ import pandas as pd
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-STORE = Path("~/fmdata/store").expanduser()
+STORE = Path(os.environ.get("FMDATA_STORE_DIR", "~/fmdata/store")).expanduser()
 OUT_CSV = STORE / "factors/factor_catalog.csv"
 
 SW_CSV = STORE / "factors/sw_factor_value.csv"
@@ -222,6 +222,84 @@ for _c in ("IND_ROT", "IND_ROT_FUND", "IND_ROT_CAP", "IND_ROT_MOM"):
         "description": _INDROT_DESC[_c],
         "warning": _w,
     })
+
+# ── sw2 ML_VIT（2026-12-14 接入：Vision Transformer 个股量价双周 ME+M15 因子）──
+SW2_ML_VIT_DIR = STORE / "factors/sw_ml_vit"
+SW2_ML_VIT_PQ = SW2_ML_VIT_DIR / "CN_ASHARE_ML_VIT.parquet"
+if SW2_ML_VIT_PQ.exists():
+    _vf = pit_facts(SW2_ML_VIT_PQ)
+    _vcov_desc = ""
+    if (SW2_ML_VIT_DIR / "coverage.csv").exists():
+        _vcov = pd.read_csv(SW2_ML_VIT_DIR / "coverage.csv")
+        if not _vcov.empty and "non_null" in _vcov.columns:
+            _vcov_desc = f";单期有效股{int(_vcov['non_null'].min())}~{int(_vcov['non_null'].max())}只"
+    _vstart = f"{_vf['start'][:4]}-{_vf['start'][4:6]}" if _vf else "2017-01"
+    rows.append({
+        "factor_id": "sw2.CN_ASHARE_ML_VIT",
+        "factor_name": "CN_ASHARE_ML_VIT",
+        "source": "sw2",
+        "category_cn": "机器学习量价(v2)",
+        "frequency": "biweekly(M15+ME)",
+        "format": "long-parquet",
+        "universe": "全A含退市",
+        "history_start": _vstart,
+        "pit_status": (
+            "日频表双周(ME+M15)采样本地冻结,as-of当日;PIT待隔月diff验证(未闭环);"
+            "每日07:53 cron增量补齐(fetch_sw_ml_vit.py)"
+        ),
+        "query_method": (
+            "fmdata.factor_store.FactorStore().cross_section_any('sw2.CN_ASHARE_ML_VIT',ym_or_date)"
+            "(支持YYYY-MM/YYYY-MM-M15/YYYYMMDD;别名sw2.VIT量价) 或 factors/sw_ml_vit/CN_ASHARE_ML_VIT.parquet"
+        ),
+        "description": trunc(
+            "申万新因子库Vision Transformer量价因子(CN_ASHARE_ML/CN_ASHARE_ML_VIT);"
+            + (
+                f"窗{_vf['start']}..{_vf['end']}共{_vf['n']}期(ME={_vf['me']}/M15={_vf['m15']},{_vf['rows']}行)"
+                if _vf else "双周(ME+M15)长表"
+            )
+            + _vcov_desc
+        ),
+        "warning": (
+            "数值为类概率分布(中位数~0.52,区间~0.27..0.70),量纲与GBM/RF/XGB零均值输出不同,"
+            "合成前须截面标准化;PIT待隔月diff验证"
+        ),
+    })
+
+# ── sw2 市场情绪与情绪择时（2026-12-14 接入：3 张日频全市场/宽基指数时序表，共 39 列）──
+SW2_SENTIMENT_DIR = STORE / "factors/sw_sentiment"
+if (SW2_SENTIMENT_DIR / "manifest.json").exists():
+    _sman = json.load(open(SW2_SENTIMENT_DIR / "manifest.json", encoding="utf-8"))
+    for _tkey, _meta in _sman.get("tables", {}).items():
+        _stem = _meta.get("stem", "")
+        _src_tbl = _meta.get("source_table", "")
+        _sdate = str(_meta.get("start_date") or "")
+        _edate = str(_meta.get("end_date") or "")
+        _codes = "/".join(_meta.get("codes", []))
+        for _col in _meta.get("columns", []):
+            rows.append({
+                "factor_id": f"sw2.{_col}",
+                "factor_name": _col,
+                "source": "sw2",
+                "category_cn": _meta.get("category_cn", "市场情绪(v2日频)"),
+                "frequency": "daily",
+                "format": "daily-timeseries",
+                "universe": _meta.get("universe", _codes or "全A市场"),
+                "history_start": _sdate[:7],
+                "pit_status": (
+                    "市场/宽基指数日频时序(非个股截面);交易日19:12 cron增量+周日全量核对;"
+                    "择时策略仓位T+1生效(TARGET_POSITION当日收盘计算,POSITION次日持仓执行)"
+                ),
+                "query_method": (
+                    f"fmdata.factor_store.FactorStore().sw_sentiment('{_tkey}')"
+                    f" 或 GET /data/{_stem} 或 factors/sw_sentiment/{_meta.get('parquet_file','')}"
+                    "(非个股截面,禁走cross_section_any)"
+                ),
+                "description": trunc(
+                    f"申万情绪/择时表[{_src_tbl}]指标列{_col};"
+                    f"窗{_sdate}..{_edate}共{_meta.get('rows', 0)}行;代码={_codes}"
+                ),
+                "warning": "全市场/宽基指数日频择时时序(非个股截面因子),勿直接用于个股选股截面",
+            })
 
 # ── ts（试用202→付费272，2026-11-05 全量物化；源=付费清单）──
 ts_paid = pd.read_csv(TS_PAID_CSV)
