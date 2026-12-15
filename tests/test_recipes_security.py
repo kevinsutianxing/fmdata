@@ -33,17 +33,17 @@ class TestRecipeSecurity:
             })
             assert resp.status_code == 400, f"expected 400 for name '{bad_name}', got {resp.status_code}"
 
-    def test_create_tushare_recipe_no_auth(self, client):
+    def test_create_tushare_recipe_no_auth(self, client, monkeypatch, tmp_path):
         """tushare recipe 不需要 auth（safe source）。"""
-        # Use a unique name to avoid conflicts
+        monkeypatch.setattr("fmdata.registry.RECIPES_DIR", tmp_path)
         resp = client.post("/recipes", json={
             "name": "test_safe_recipe_xyz",
             "source": "tushare",
             "fetch": {"func": "daily", "params": {"ts_code": "000001.SZ"}},
             "_auto_fetch": False,
         })
-        # Should succeed (201 or 200) or 409 if already exists
-        assert resp.status_code in (200, 409)
+        assert resp.status_code == 200
+        assert (tmp_path / "test_safe_recipe_xyz.yaml").is_file()
 
     def test_fetch_agent_requires_key(self, client):
         """POST /fetch/{name} 对 agent recipe 需要鉴权。"""
