@@ -165,3 +165,81 @@ def test_quoted_newline_cell_converts_fully(tmp_path):
     assert tbl.num_rows == 1
     assert tbl.column("b").to_pylist() == ["line1\nline2"]   # 内容完整,换行保留
     assert tbl.column("a").to_pylist() == [1]
+
+
+# ── 2026-12-15:第一块里整列为空的列 ─────────────────────────────────────────
+
+def _null_leading_csv(path, tail_rows):
+    """表头 6 列;前 26 万行(约 10MB,超过一个 8MB 读入块)后 4 列全空,
+    所以这 4 列在 pyarrow 类型推断的样本(第一块)里一个值都没有。tail_rows:末尾几行,每行 6 个字段。"""
+    fill = b"x" * 28
+    with open(path, "wb") as f:
+        f.write(b"id,filler,price,note,cnt,alln\n")
+        f.write(b"".join(b"%d,%s,,,,\n" % (i, fill) for i in range(260000)))
+        f.write(b"".join(tail_rows))
+    return str(path)
+
+
+def test_null_leading_columns_get_types_from_whole_column(tmp_path):
+    """第一块里整列为空的列不再 conversion error to null:整列扫一遍后按实际取值定型
+    (2026-12-15 report_rc_full_history.csv 的 max_price:前 8MB 全空,第 53947 行才有第一个 15.0)。"""
+    mod = _load()
+    p = _null_leading_csv(tmp_path / "sparse.csv", [
+        b"260000,%s,15.0,abc,7,\n" % (b"x" * 28),
+        b"260001,%s,3,,9,\n" % (b"x" * 28),
+        b"260002,%s,2.5,zz,,\n" % (b"x" * 28),
+    ])
+    status, rows = mod.convert(p)[:2]
+    assert (status, rows) == ("OK", 260003)
+    tbl = pq.read_table(p[:-4] + ".parquet")
+    assert [(f.name, str(f.type)) for f in tbl.schema] == [
+        ("id", "int64"), ("filler", "string"), ("price", "double"),
+        ("note", "string"), ("cnt", "int64"), ("alln", "null")]
+    assert tbl.column("price").to_pylist()[-3:] == [15.0, 3.0, 2.5]
+    assert tbl.column("price")[:260000].null_count == 260000
+    assert tbl.column("cnt").to_pylist()[-3:] == [7, 9, None]
+    assert tbl.column("note").to_pylist()[-3:] == ["abc", "", "zz"]
+    assert tbl.column("alln").null_count == 260003
+
+
+def test_null_leading_column_with_text_values_becomes_string(tmp_path):
+    """整列里数值和文字混着 → 定成 string:不报错、不丢值。"""
+    mod = _load()
+    p = _null_leading_csv(tmp_path / "mixed.csv", [
+        b"260000,%s,15.0,,,\n" % (b"x" * 28),
+        b"260001,%s,N/A,,,\n" % (b"x" * 28),
+    ])
+    status, rows = mod.convert(p)[:2]
+    assert (status, rows) == ("OK", 260002)
+    tbl = pq.read_table(p[:-4] + ".parquet")
+    assert str(tbl.schema.field("price").type) == "string"
+    assert tbl.column("price").to_pylist()[-2:] == ["15.0", "N/A"]
+
+
+def test_null_leading_column_with_out_of_range_integers_becomes_double(tmp_path):
+    """超出 int64 范围的整数 int64 装不下 → 定成 double。"""
+    mod = _load()
+    p = _null_leading_csv(tmp_path / "big.csv", [
+        b"260000,%s,99999999999999999999,,,\n" % (b"x" * 28),
+        b"260001,%s,7,,,\n" % (b"x" * 28),
+    ])
+    status, rows = mod.convert(p)[:2]
+    assert (status, rows) == ("OK", 260002)
+    tbl = pq.read_table(p[:-4] + ".parquet")
+    assert str(tbl.schema.field("price").type) == "double"
+    assert tbl.column("price").to_pylist()[-2:] == [1e20, 7.0]
+
+
+def test_null_leading_fix_does_not_mask_real_parse_errors(tmp_path):
+    """定型只解决「null 型」这一种失败:字段数不对照样 FAIL,已有 parquet 字节不动、不留 .tmp 半成品。"""
+    mod = _load()
+    p = _null_leading_csv(tmp_path / "brk.csv", [b"260000,%s,15.0,,,\n" % (b"x" * 28)])
+    assert mod.convert(p)[0] == "OK"
+    pq_path = p[:-4] + ".parquet"
+    sha_before = hashlib.sha256(Path(pq_path).read_bytes()).hexdigest()
+    with open(p, "ab") as f:
+        f.write(b"260001,%s,,,\n" % (b"x" * 28))      # 5 个字段,少一列
+    status = mod.convert(p, force=True)[0]
+    assert status.startswith("FAIL") and "conversion error to null" not in status
+    assert hashlib.sha256(Path(pq_path).read_bytes()).hexdigest() == sha_before
+    assert glob.glob(str(tmp_path / "*.tmp.*")) == []

@@ -18,6 +18,7 @@
 import argparse
 import json
 import os
+import re
 import sys
 import time
 
@@ -31,6 +32,13 @@ MANIFEST = "/data/fmdata/store/.parquet_manifest.json"
 # 这 3 个文件由 convert_monthly_to_parquet.py 按固定 schema 和排序单独维护,转换器不碰
 # (碰了会把申万月末表的列序/排序打乱,下游 FactorStore 按固定 schema 读)。
 EXCLUDED_FILES = {"sw_raw_monthend_v2.csv", "sw_chip_monthend_v2.csv", "sw_neutral_monthend.csv"}
+
+# 2026-12-15:pyarrow 的列类型只看第一块(8MB)。某列在第一块里整列为空,就被推成 null 型,后面一有值就报
+# "CSV conversion error to null"(report_rc_full_history.csv 的 max_price:前 8MB 全空,第 53947 行才有第一个 15.0)。
+# 这种列由 _resolve_null_types 按整列实际取值定型;下面三条只认 pyarrow 一定能解析的写法(不带空白、千分位)。
+_INT_RE = re.compile(r"^[+-]?\d+$")
+_NUM_RE = re.compile(r"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$")
+_INT64 = (-(2 ** 63), 2 ** 63 - 1)
 
 
 def iter_csvs(min_bytes):
@@ -81,6 +89,39 @@ def _is_valid_parquet(path: str) -> bool:
         return False
 
 
+def _null_typed_columns(csv_path, read_opts, parse_opts):
+    """第一块里整列为空、被 pyarrow 推成 null 型的列名(只读第一块,拿表头的类型推断结果)。"""
+    from pyarrow import csv as pacsv
+    with pacsv.open_csv(csv_path, read_options=read_opts, parse_options=parse_opts) as reader:
+        return [f.name for f in reader.schema if pa.types.is_null(f.type)]
+
+
+def _resolve_null_types(csv_path, names, read_opts, parse_opts):
+    """这些列整列按字符串扫一遍,按实际取值定型:整列都空 → null;全是 int64 范围内的整数 → int64;
+    全是数值 → double;否则 → string。只认 pyarrow 一定能解析的写法,所以正式转换时不会再报 conversion error。
+    只读这些列、按块消费,内存不随文件增长(2026-12-15 实测 report_rc 490MB:2.3 秒)。"""
+    from pyarrow import csv as pacsv
+    stat = {n: [0, True, True] for n in names}  # 非空值个数 / 全是整数 / 全是数值
+    conv = pacsv.ConvertOptions(include_columns=list(names), column_types={n: pa.string() for n in names})
+    with pacsv.open_csv(csv_path, read_options=read_opts, parse_options=parse_opts, convert_options=conv) as reader:
+        for batch in reader:
+            for n in names:
+                s = stat[n]
+                if not s[2]:  # 已经见到非数值,这列定下来是 string,不用再看
+                    continue
+                for v in batch.column(n).to_pylist():
+                    if not v:
+                        continue
+                    s[0] += 1
+                    if s[1] and not (_INT_RE.match(v) and _INT64[0] <= int(v) <= _INT64[1]):
+                        s[1] = False
+                    if not s[1] and not _NUM_RE.match(v):
+                        s[2] = False
+                        break
+    return {n: (pa.null() if seen == 0 else pa.int64() if is_int else pa.float64() if is_num else pa.string())
+            for n, (seen, is_int, is_num) in stat.items()}
+
+
 def convert(csv_path, force=False):
     """CSV -> .parquet(zstd),pyarrow 原生流式:内存恒定 ≈ block_size 级,不随文件增长。
 
@@ -91,6 +132,7 @@ def convert(csv_path, force=False):
       - 先写 .tmp.<pid> 临时文件,元数据校验通过才 os.replace 到正式名(失败零破坏,
         绝不删已有 parquet;损坏的旧 parquet 不再被 SKIP_FRESH 永久跳过,自动重转);
       - 单线程 8MB 块(600M~900M cgroup 下不再 OOM);每次转换后释放 Arrow 内存池。
+      - 2026-12-15:第一块里整列为空的列(前面全空的 max_price 这种)先按整列定型,不再 conversion error to null。
     """
     pq_path = csv_path[:-4] + ".parquet"
     csv_m = os.path.getmtime(csv_path)
@@ -108,7 +150,14 @@ def convert(csv_path, force=False):
         # 引号单元格里含换行(如 fundamentals/irm_qa.csv 互动易问答)时,
         # 默认 newlines_in_values=False 会报 "CSV parser got out of sync with chunker"(2026-12-14 演练抓到)
         parse_opts = pacsv.ParseOptions(newlines_in_values=True)
-        with pacsv.open_csv(csv_path, read_options=read_opts, parse_options=parse_opts) as reader:
+        # 2026-12-15:第一块里整列为空的列会被推成 null 型,后面一有值就 conversion error to null;先按整列定型
+        convert_opts = None
+        null_cols = _null_typed_columns(csv_path, read_opts, parse_opts)
+        if null_cols:
+            convert_opts = pacsv.ConvertOptions(
+                column_types=_resolve_null_types(csv_path, null_cols, read_opts, parse_opts))
+        with pacsv.open_csv(csv_path, read_options=read_opts, parse_options=parse_opts,
+                            convert_options=convert_opts) as reader:
             for batch in reader:
                 if writer is None:
                     writer = pq.ParquetWriter(tmp_pq, batch.schema, compression="zstd")
