@@ -6,10 +6,14 @@ from fmdata import recipe_fetcher as rf
 
 def test_agent_output_is_truthful(tmp_path, monkeypatch):
     monkeypatch.setattr(rf, 'STORE_DIR', tmp_path)
-    monkeypatch.setattr(rf, 'AGENT_SCRIPT_ALLOWLIST', {'test': '/tmp/test-fmdata.py'})
+    script = tmp_path / 'test-fmdata.py'
+    monkeypatch.setattr(rf, 'AGENT_SCRIPT_ALLOWLIST', {'test': str(script)})
     output = tmp_path / 'output.csv'
     recipe = {'file': 'output.csv'}
-    cfg = {'command': 'python3 /tmp/test-fmdata.py'}
+    cfg = {'command': f'python3 {script}'}
+    missing = rf.RecipeFetcher()._fetch_agent('x', recipe, cfg)
+    assert missing['status'] == 'error' and missing.get('http_status') == 410
+    script.write_text('# stub\n')
     def run(*args, **kwargs):
         return subprocess.CompletedProcess(args[0], 0, '', '')
     monkeypatch.setattr(rf.subprocess, 'run', run)

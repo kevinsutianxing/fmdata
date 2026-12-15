@@ -84,17 +84,25 @@ def scan(path, limit, full, tail, columns, code, symbol, start, end, date_col, s
         groups = _groups(pq, date, start, end)
         chunks = (b.to_pandas() for b in pq.iter_batches(batch_size=batch, columns=use, row_groups=groups))
     else:
-        types = {n: str for n in use if n.lower() in {"code", "stock_code", "security_code", "symbol"}}
+        types = {n: str for n in use if n.lower() in {"code", "stock_code", "security_code", "secucode", "ts_code", "symbol"}}
         chunks = pd.read_csv(path, chunksize=batch, usecols=use, dtype=types)
     parts, count = [], 0
     for df in chunks:
         if src:
             df = df[df[src] == source]
         if key:
-            values = df[key].astype(str).str.upper()
+            values = df[key].astype(str).str.strip().str.upper()
             if code is not None and re.fullmatch("[0-9]{6}", wanted):
                 values = values.str.replace(r"\..*$", "", regex=True).str.zfill(6)
-            df = df[values == wanted]
+                df = df[values == wanted]
+            elif code is not None and re.fullmatch(r"[0-9]{6}\.(SZ|SH|BJ)", wanted):
+                if values.str.contains(r"\.[A-Z]{2}$", regex=True, na=False).any():
+                    df = df[values == wanted]
+                else:
+                    norm = values.str.replace(r"\..*$", "", regex=True).str.zfill(6)
+                    df = df[norm == wanted.split(".", 1)[0]]
+            else:
+                df = df[values == wanted]
         if start or end:
             days = df[date].astype(str).str.replace("-", "", regex=False).str[:8]
             df = df[days.str.fullmatch("[0-9]{8}") & days.between(start or "00000000", end or "99999999")]

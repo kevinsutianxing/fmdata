@@ -431,6 +431,7 @@ def get_dataset_data(
     format: str = "json",
     limit: Optional[int] = Query(None, ge=1, le=200000, description="只读前 N 行（大表必须，避免整机 OOM）"),
     full: bool = Query(False, description="显式确认拉全量大表（>64MB 文件须显式声明）"),
+    validate_first: bool = Query(False, description="若传 code/ts_code，先校验股票代码有效性"),
 ):
     """Get data for any dataset by name. Works for all categories.
 
@@ -444,7 +445,7 @@ def get_dataset_data(
 
     from fmdata.data_slice import scan
     params = request.query_params
-    unknown = set(params) - set("code symbol ts_code source date_from date_to columns start end date_col tail format limit full".split())
+    unknown = set(params) - set("code symbol ts_code source date_from date_to columns start end date_col tail format limit full validate_first".split())
     if unknown or len(params.multi_items()) != len(set(params)):
         raise HTTPException(422, "unknown or repeated parameters: " + ",".join(sorted(unknown)))
     if format not in ("json", "csv") or sum(x is not None for x in (code, symbol, ts_code)) > 1:
@@ -452,6 +453,15 @@ def get_dataset_data(
     if (start and date_from) or (end and date_to):
         raise HTTPException(422, "conflicting date filters")
     start, end = start or date_from, end or date_to
+    target_code = ts_code if ts_code is not None else code
+    if validate_first and target_code:
+        from fmdata.reference import stock_list
+        c_norm = target_code.strip().upper()
+        c_ts = c_norm if "." in c_norm else (f"{c_norm}.SZ" if c_norm.startswith(("0", "3")) else f"{c_norm}.BJ" if c_norm.startswith(("4", "8", "92")) else f"{c_norm}.SH")
+        df_ref = stock_list()
+        stock_map = dict(zip(df_ref["ts_code"], df_ref["name"]))
+        if c_ts not in stock_map:
+            return JSONResponse(status_code=422, content={"error": "invalid_code", "message": f"{c_ts} 不在股票列表中，请先调 /validate 确认代码正确"})
     ds = dataset_meta(name)
     if not ds:
         return JSONResponse(status_code=404, content={"error": f"dataset '{name}' not found"})

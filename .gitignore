@@ -51,3 +51,4 @@ store/risk_v12/
 store/backups/
 store/csi1800_data/
 /.registry.json.lock
+.*.lock

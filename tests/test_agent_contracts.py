@@ -162,3 +162,42 @@ def test_group_bounds(tmp_path, days):
     assert _groups(pq, "date", "20261201", None) == [1]
     assert _groups(pq, "date", None, "20261031") == []
     assert _groups(pq, "date", "20261101", "20261201") == [0, 1]
+
+
+def test_slice_ts_code_against_6digit_and_suffixed(client, isolated):
+    pd.DataFrame({"SECURITY_CODE": ["000001", "600519"], "val": [1, 2]}).to_csv(isolated / "c6.csv", index=False)
+    pd.DataFrame({"ts_code": ["000001.SZ", "000001.SH"], "val": [10, 20]}).to_csv(isolated / "ts.csv", index=False)
+    registry.register_dataset("c6", {"file": "c6.csv"})
+    registry.register_dataset("ts", {"file": "ts.csv"})
+    assert client.get("/data/c6?code=000001.SZ").json()["data"] == [{"SECURITY_CODE": "000001", "val": 1}]
+    assert client.get("/data/ts?code=000001.SZ").json()["data"] == [{"ts_code": "000001.SZ", "val": 10}]
+    assert client.get("/data/ts?code=000001.SH").json()["data"] == [{"ts_code": "000001.SH", "val": 20}]
+
+
+def test_data_validate_first(client, isolated, monkeypatch):
+    from fmdata import reference
+    pd.DataFrame({"ts_code": ["000001.SZ"], "val": [1]}).to_csv(isolated / "v.csv", index=False)
+    registry.register_dataset("v", {"file": "v.csv"})
+    monkeypatch.setattr(reference, "stock_list", lambda: pd.DataFrame({"ts_code": ["000001.SZ"], "name": ["平安银行"]}))
+    assert client.get("/data/v?validate_first=true").status_code == 200
+    assert client.get("/data/v?code=000001&validate_first=true").status_code == 200
+    bad = client.get("/data/v?code=999999&validate_first=true")
+    assert bad.status_code == 422 and bad.json()["error"] == "invalid_code"
+
+
+def test_proxy_worker_preserves_masked_stderr(monkeypatch):
+    def fail(argv, **kw):
+        return rf.subprocess.CompletedProcess(argv, 1, "", "ProxyError via http://secretuser:secretpwd@1.2.3.4:8080")
+    monkeypatch.setattr(rf.subprocess, "run", fail)
+    res = rf.RecipeFetcher().fetch({"name": "demo", "source": "akshare"})
+    assert res["status"] == "error" and "exit 1" in res["message"]
+    assert "secretpwd" not in res["stderr"] and "//***@1.2.3.4:8080" in res["stderr"]
+
+
+def test_locked_reentrant_and_save_registry(isolated):
+    from fmdata.safe_io import locked
+    target = isolated / "registry.json"
+    with locked(target):
+        with locked(target):
+            registry.save_registry({"version": 2, "datasets": {"a": {"rows": 1}}})
+    assert registry.get_dataset("a")["rows"] == 1

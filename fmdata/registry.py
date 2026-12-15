@@ -54,8 +54,9 @@ def save_registry(reg: dict):
     # 原子写：先写临时文件再 rename，避免并发 load_registry() 读到截断 JSON
     # （4.2MB registry 非原子 open("w") 会让 truncate→dump 之间任何 reader 拿到不完整文件）
     # 临时文件名带 pid 与线程 id：并发 save 不共用同一个 tmp（共用会互相截断、写出撕裂的 registry）
+    from fmdata.safe_io import locked
     tmp = REGISTRY_FILE.with_name(f".{REGISTRY_FILE.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    with _REGISTRY_LOCK:
+    with _REGISTRY_LOCK, locked(REGISTRY_FILE):
         try:
             with open(tmp, "w") as f:
                 json.dump(reg, f, indent=2, ensure_ascii=False)

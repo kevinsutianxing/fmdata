@@ -485,8 +485,15 @@ class RecipeFetcher:
                     input=json.dumps(job, default=str), capture_output=True,
                     timeout=int(fetch_cfg.get("timeout", 600)) + 30)
                 if proc.returncode:
-                    return {"status": "error", "message": "proxy worker failed"}
-                return json.loads(proc.stdout)
+                    err = _mask_proxy((proc.stderr or "").strip())[-500:]
+                    logger.warning("proxy worker failed for %s (exit %s): %s", name, proc.returncode, err)
+                    return {"status": "error", "message": f"proxy worker failed (exit {proc.returncode})", "stderr": err}
+                try:
+                    return json.loads(proc.stdout)
+                except ValueError:
+                    err = _mask_proxy((proc.stderr or proc.stdout or "").strip())[-500:]
+                    logger.warning("proxy worker invalid JSON for %s: %s", name, err)
+                    return {"status": "error", "message": "proxy worker invalid output", "stderr": err}
             proxy_url = None
             if needs_proxy:
                 proxy_url = _get_qg_proxy()
@@ -609,7 +616,7 @@ class RecipeFetcher:
             return {"status": "empty", "message": f"{func_name} returned no data"}
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        rows = save_csv(output_path, df, history=name == "daily_basic_hist")
+        rows = save_csv(output_path, df, history=fetch_cfg.get("mode") == "append")
         logger.info(f"saved {name}: {len(df)} rows to {output_path}")
 
         return {"status": "ok", "rows": rows, "file": str(output_path)}
