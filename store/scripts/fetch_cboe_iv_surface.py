@@ -240,6 +240,8 @@ def _regular_close(ticker: str, info: dict) -> tuple[str, float]:
 
 NASDAQ_INFO_SAMPLES = 3             # info 取几次 (见 nasdaq_underlying)
 NASDAQ_FORWARD_TOLERANCE = 0.01     # 收盘价离期权链平价远期最多差这么多 (2026-12-08 实测 36 只都在 ±0.45% 内)
+NASDAQ_FORWARD_TOLERANCE_HARD = 0.05  # 期权链自带的末笔给收盘价背了书 (见 _close_vouched_for) 才放宽到这么多
+_LAST_TRADE_RE = re.compile(r"LAST TRADE:\s*\$([\d,.]+)\s*\(AS OF ([A-Za-z]{3} \d{1,2}, \d{4})")
 
 
 def nasdaq_underlying(ticker: str) -> list[tuple[str, float]]:
@@ -316,6 +318,33 @@ def _parity_forward(strikes: dict):
     return min(pts, key=lambda p: abs(p[1]))[0]
 
 
+def _chain_last_trade(chain: dict) -> tuple[str, float] | None:
+    """期权链响应顶层的 lastTrade ('LAST TRADE: $132.66 (AS OF DEC 15, 2026)') → (归属日 YYYYMMDD, 末笔价)。
+    没有这一行、或认不出 (格式变了、价格 / 日期不是数) 返回 None。"""
+    found = _LAST_TRADE_RE.search(str((chain or {}).get("lastTrade") or ""))
+    if not found:
+        return None
+    try:
+        day = dt.datetime.strptime(found.group(2), "%b %d, %Y").date().strftime("%Y%m%d")
+    except ValueError:
+        return None
+    price = _num(found.group(1))
+    return (day, price) if price and price > 0 else None
+
+
+def _close_vouched_for(snap: dt.date, close: float, chain: dict, forward: float) -> bool:
+    """收盘价离平价远期超过了 NASDAQ_FORWARD_TOLERANCE 时, 看期权链自带的末笔能不能给这个收盘价背书
+    (2026-12-16): 链的归属日就是这一天、末笔价就是这个收盘价 → 收盘价没错, 是期权的收盘报价没跟上股价尾盘的
+    急涨急跌 (冷门合约; 12-09 / 12-10 / 12-15 的 KLAC、SOXQ、CRDO 都是这样: 收盘价和官方日线一致, 远期差
+    1.1%~2.0%, 原先一律当错值扔掉、缺一期)。曲面本来就按各到期日的平价远期算, 收盘价只是记在行里, 这种链照用。
+    返回 True 的条件: 背书成立, 且没差到 NASDAQ_FORWARD_TOLERANCE_HARD 以外。链里没有这一行、认不出、
+    日期或价格对不上、差得离谱 → False (调用处照旧不要这个链)。"""
+    last = _chain_last_trade(chain)
+    if last is None or last[0] != snap.strftime("%Y%m%d") or abs(last[1] - close) >= 0.005:
+        return False
+    return abs(close / forward - 1) <= NASDAQ_FORWARD_TOLERANCE_HARD
+
+
 def archive_rejected_nasdaq(ticker, snap, expiry, candidates, close, forward, chain):
     """Keep one diagnostic record per ticker and session, outside the accepted archive."""
     if not re.fullmatch(r"[A-Z0-9._-]{1,16}", ticker):
@@ -389,12 +418,16 @@ def nasdaq_chain(ticker: str) -> dict:
             continue
         if not forward_checked:
             # 最近一个算得出远期的到期日应和收盘价挨着 (2026-12-08 实测 36 只都在 ±0.45% 内; 那天 ASML 的
-            # 错值差 1.33%)。候选里离它最近的才是常规收盘价; 连最近的都差得远, 这个链不要。
+            # 错值差 1.33%)。候选里离它最近的才是常规收盘价; 连最近的都差得远, 这个链不要 ——
+            # 期权链自带的末笔给收盘价背了书的除外 (2026-12-16, 见 _close_vouched_for)。
             forward_checked = True
             session, close = min(candidates, key=lambda c: abs(c[1] / forward - 1))
             if session != snap.strftime("%Y%m%d"):
                 raise RuntimeError(f"{ticker} 离平价远期最近的收盘价属于 {session}, 不是 {snap:%Y%m%d}, 不要")
-            if abs(close / forward - 1) > NASDAQ_FORWARD_TOLERANCE:
+            if abs(close / forward - 1) > NASDAQ_FORWARD_TOLERANCE and _close_vouched_for(snap, close, chain, forward):
+                log(f"  [fallback-lag] {ticker}: 收盘价 {close} 离 {expiry:%Y-%m-%d} 到期的平价远期 {forward:.4f} "
+                    f"差 {abs(close / forward - 1):.2%}, 期权链自带的末笔对得上, 照用")
+            elif abs(close / forward - 1) > NASDAQ_FORWARD_TOLERANCE:
                 try:
                     archive_rejected_nasdaq(ticker, snap, expiry, candidates, close, forward, chain)
                 except (OSError, ValueError, TypeError) as exc:

@@ -440,9 +440,18 @@ def _stub_nasdaq_seq(monkeypatch, infos, chain):
     monkeypatch.setattr(mod.time, "sleep", lambda s: None)
 
 
-def _chain_rows():
-    """两个到期日 × 三档行权价; 认购减认沽的中间价 = 142.55 − 行权价 (平价给的远期就是 142.55)。"""
-    mids = {135.0: (8.10, 0.55), 140.0: (2.85, 0.30), 145.0: (0.40, 2.85)}
+def _stub_nasdaq_chain(monkeypatch, info, chain, last_trade=None):
+    """info 固定; 期权链固定, 顶层带 lastTrade (None = 链里没有这一行)。"""
+    def fake(url, params, timeout=40, retries=2):
+        return info if url.endswith("/info") else {"lastTrade": last_trade, "table": {"rows": chain}}
+    monkeypatch.setattr(mod, "_nasdaq_get", fake)
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+
+
+def _chain_rows(mids=None):
+    """两个到期日 × 若干档行权价; 认购减认沽的中间价 = 142.55 − 行权价 (平价给的远期就是 142.55)。"""
+    if mids is None:
+        mids = {135.0: (8.10, 0.55), 140.0: (2.85, 0.30), 145.0: (0.40, 2.85)}
     rows = []
     for group in ("April 16, 2027", "June 18, 2027"):
         rows.append({"expirygroup": group})
@@ -455,6 +464,9 @@ def _chain_rows():
 
 _GOOD = ("20270309", 142.55)      # info 正常时给的常规收盘 (链的平价远期也是它)
 _GLITCH = ("20270309", 144.30)    # 接口偶发塞进 secondaryData 的错值: 一样标着 Closed at, 差 1.2%
+_LAG_MIDS = {135.0: (10.10, 0.55), 140.0: (4.85, 0.30), 145.0: (2.40, 2.85)}   # 认购高 2.00: 远期 144.55, 离收盘价 1.38%
+_FAR_MIDS = {140.0: (10.85, 0.30), 145.0: (8.40, 2.85), 150.0: (5.95, 5.40), 155.0: (3.50, 7.95)}   # 远期 150.55, 5.31%
+_VOUCH = "LAST TRADE: $142.55 (AS OF MAR 9, 2027)"     # 链响应顶层自带的一行, 照真实格式写 (月份大写)
 
 
 @pytest.mark.parametrize("ts, price, secondary, want", [
@@ -552,6 +564,71 @@ def test_nasdaq_chain_rejects_close_of_another_session(monkeypatch):
     _stub_nasdaq_seq(monkeypatch, [other, other, good], _chain_rows())
     with pytest.raises(RuntimeError, match="不是 20270309, 不要"):
         mod.nasdaq_chain("KLAC")
+
+
+# ---------- E2. 期权的收盘报价滞后于股价 (2026-12-16) ----------
+# 收盘价离平价远期超过了 1%, 但链响应顶层自带的末笔 ('LAST TRADE: $x (AS OF <日期>)') 的日期和价格都对得上:
+# 收盘价没错, 是冷门合约的收盘报价没跟上尾盘 —— 照用。背书对不上、或差得离谱, 照旧不要。
+
+
+@pytest.mark.parametrize("text, want", [
+    ("LAST TRADE: $132.66 (AS OF DEC 15, 2026)", ("20261215", 132.66)),       # 真实格式 (月份大写)
+    ("LAST TRADE: $1,271.90 (AS OF DEC 15, 2026)", ("20261215", 1271.9)),      # 千分位
+    ("LAST TRADE: $84.3 (AS OF Mar 9, 2027 4:00 PM ET)", ("20270309", 84.3)),  # 带时刻的也认日期
+    ("LAST TRADE: $-- (AS OF DEC 15, 2026)", None),      # 价格不是数
+    ("LAST TRADE: $132.66 (AS OF DEC 32, 2026)", None),  # 日期不是数
+    ("LAST TRADE: $132.66", None),                       # 没有日期
+    ("", None),
+    (None, None),
+])
+def test_chain_last_trade_parses_header(text, want):
+    assert mod._chain_last_trade({"lastTrade": text}) == want
+    assert mod._chain_last_trade({}) is None
+
+
+def test_nasdaq_chain_keeps_chain_when_last_trade_vouches_for_close(monkeypatch, capsys):
+    # 2026-12-15 的 KLAC: 收盘价 132.66 是对的, 链的平价远期 134.41 (差 1.3%) —— 原先当错值扔掉、缺一期
+    _stub_nasdaq_chain(monkeypatch, _info("Mar 9, 2027 6:40 PM ET", "$145.20", _CLOSE), _chain_rows(_LAG_MIDS), _VOUCH)
+    chain = mod.nasdaq_chain("KLAC")
+    assert chain["_origin"]["session_date"] == "20270309" and chain["data"]["close"] == 142.55
+    assert len(chain["data"]["options"]) == 12 and all(o["iv"] > 0 for o in chain["data"]["options"])
+    out = capsys.readouterr()
+    assert ("  [fallback-lag] KLAC: 收盘价 142.55 离 2027-04-16 到期的平价远期 144.5500 差 1.38%, "
+            "期权链自带的末笔对得上, 照用") in out.out
+    assert out.err == ""
+
+
+@pytest.mark.parametrize("last_trade", [
+    None,                                                   # 链里没有这一行
+    "LAST TRADE: $142.55 (AS OF MAR 10, 2027)",             # 归属日不是这一天
+    "LAST TRADE: $143.90 (AS OF MAR 9, 2027)",              # 末笔价不是这个收盘价
+    "LAST TRADE: $0 (AS OF MAR 9, 2027)",                   # 价格不是正数
+    "garbage",                                              # 格式认不出
+])
+def test_nasdaq_chain_still_rejects_when_vouch_does_not_match(monkeypatch, capsys, last_trade):
+    _stub_nasdaq_chain(monkeypatch, _info("Mar 9, 2027 6:40 PM ET", "$145.20", _CLOSE), _chain_rows(_LAG_MIDS), last_trade)
+    with pytest.raises(RuntimeError, match="离期权链平价远期 144.55"):
+        mod.nasdaq_chain("KLAC")
+    out = capsys.readouterr()
+    assert "fallback-lag" not in out.out and out.err == ""
+    assert (mod.STORE / "rejected_nasdaq" / "KLAC_20270309.json.gz").exists()   # 拒绝的证据照旧留档
+
+
+def test_nasdaq_chain_rejects_absurd_gap_even_with_vouch(monkeypatch, capsys):
+    # 末笔背了书, 可远期比收盘价高了 5.31%: 不是报价滞后能解释的, 照旧不要
+    _stub_nasdaq_chain(monkeypatch, _info("Mar 9, 2027 6:40 PM ET", "$145.20", _CLOSE), _chain_rows(_FAR_MIDS), _VOUCH)
+    with pytest.raises(RuntimeError, match="离期权链平价远期 150.55"):
+        mod.nasdaq_chain("KLAC")
+    assert "fallback-lag" not in capsys.readouterr().out
+
+
+def test_use_fallback_switches_when_chain_lags_but_last_trade_vouches(monkeypatch, capsys):
+    _stub_nasdaq_chain(monkeypatch, _info("Mar 9, 2027 6:40 PM ET", "$145.20", _CLOSE), _chain_rows(_LAG_MIDS), _VOUCH)
+    out = mod.use_fallback("KLAC", _CBOE, "20270309")
+    assert out is not _CBOE and out["_origin"]["session_date"] == "20270309" and out["data"]["close"] == 142.55
+    logged = capsys.readouterr()
+    assert "[fallback-lag] KLAC" in logged.out and "改用 Nasdaq 期权链 (20270309)" in logged.out
+    assert logged.err == ""
 
 
 def test_use_fallback_switches_when_after_hours_chain_matches(monkeypatch, capsys):
