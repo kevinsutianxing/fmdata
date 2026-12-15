@@ -437,9 +437,21 @@ def health_data(
                 empty.append({"name": name, "category": ds.get("category", ""), "lifecycle": tier, "has_recipe": bool(recipe)})
                 continue
 
-        # Stale or never updated (check actual file mtime fallback for externally synced datasets)
-        last_updated = ds.get("last_updated")
-        if recipe and not last_updated and not (tier == "external" and fpath is not None and fpath.is_file()):
+        # Freshness check: prefer actual disk mtime over static registry last_updated
+        import time as _time
+        freq = str((recipe or {}).get("update_freq") or ds.get("update_freq") or "").lower()
+        max_age_days = {"daily": 7, "weekly": 16, "monthly": 45}.get(freq)
+        if fpath is not None and fpath.is_file():
+            if max_age_days is not None:
+                age_days = (_time.time() - fpath.stat().st_mtime) / 86400.0
+                if age_days > max_age_days:
+                    stale_or_unknown.append({
+                        "name": name,
+                        "category": ds.get("category", ""),
+                        "lifecycle": tier,
+                        "reason": f"file_mtime_stale ({age_days:.1f}d > {max_age_days}d)",
+                    })
+        elif recipe and not ds.get("last_updated"):
             stale_or_unknown.append({"name": name, "category": ds.get("category", ""), "lifecycle": tier, "reason": "never_fetched"})
 
     return {

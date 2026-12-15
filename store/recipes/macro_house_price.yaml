@@ -5,3 +5,4 @@ fetch:
 file: macro/macro_house_price.csv
 name: macro_house_price
 source: akshare
+update_freq: monthly

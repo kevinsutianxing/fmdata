@@ -6,3 +6,4 @@ fetch:
 file: market/comps_db_market_test.csv
 name: comps_db_market_test
 source: tushare
+lifecycle: archived

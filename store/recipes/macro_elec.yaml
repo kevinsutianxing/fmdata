@@ -5,3 +5,4 @@ fetch:
 file: macro/macro_elec.csv
 name: macro_elec
 source: akshare
+update_freq: monthly

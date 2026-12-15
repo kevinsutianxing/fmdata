@@ -5,7 +5,7 @@ fetch:
   func: query_funds
   params: {}
   timeout: 1800
-file: soochow/soochow_qdii_status.csv
+file: data/soochow/soochow_qdii_status.csv
 name: soochow_qdii_status
 source: soochow_mcp
 update_freq: daily

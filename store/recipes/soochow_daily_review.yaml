@@ -5,7 +5,7 @@ fetch:
   func: get_latest_review
   params: {}
   timeout: 300
-file: soochow/soochow_daily_review.csv
+file: data/soochow/soochow_daily_review.csv
 name: soochow_daily_review
 source: soochow_mcp
 update_freq: daily

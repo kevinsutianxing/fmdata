@@ -5,7 +5,7 @@ fetch:
   func: macro_model_get
   params: {}
   timeout: 1800
-file: soochow/soochow_macro_model.csv
+file: data/soochow/soochow_macro_model.csv
 name: soochow_macro_model
 source: soochow_mcp
 update_freq: monthly

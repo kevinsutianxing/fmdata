@@ -5,7 +5,7 @@ fetch:
   func: hist_section
   params: {}
   timeout: 1800
-file: soochow/soochow_timing_section.csv
+file: data/soochow/soochow_timing_section.csv
 name: soochow_timing_section
 source: soochow_mcp
 update_freq: daily

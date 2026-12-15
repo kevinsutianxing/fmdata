@@ -5,3 +5,4 @@ fetch:
 file: macro/macro_unemployment.csv
 name: macro_unemployment
 source: akshare
+update_freq: monthly

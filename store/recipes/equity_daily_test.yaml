@@ -8,3 +8,4 @@ fetch:
 file: market/equity_daily_test.csv
 name: equity_daily_test
 source: tushare
+lifecycle: archived

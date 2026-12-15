@@ -5,7 +5,7 @@ fetch:
   func: get_latest_multi_news
   params: {}
   timeout: 300
-file: soochow/soochow_multi_news.csv
+file: data/soochow/soochow_multi_news.csv
 name: soochow_multi_news
 source: soochow_mcp
 update_freq: daily

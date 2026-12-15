@@ -8,3 +8,4 @@ fetch:
 file: market/csi_cb_tushare_probe.csv
 name: csi_cb_tushare_probe
 source: tushare
+lifecycle: archived

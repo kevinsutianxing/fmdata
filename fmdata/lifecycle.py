@@ -11,6 +11,7 @@ _STATEMENT_BY_CODE = re.compile(r"^(income|balancesheet|cashflow|fina_indicator|
 _DATED_SNAPSHOT = re.compile(r"^[a-z0-9_]+_\d{8}$", re.IGNORECASE)
 _MONTHLY_SNAPSHOT = re.compile(r"^[a-z0-9_]+_\d{6}$", re.IGNORECASE)
 _TEMP_PREFIXES = ("_tmp_", "tmp_", "probe_", "_p_", "test_")
+_TEMP_SUFFIXES = ("_test", "_probe")
 _ARCHIVED_PREFIXES = ("distress_",)
 _FROZEN_PREFIXES = ("equity_etf_",)
 _FROZEN_NAMES = {"etf_master", "etf_monthly_aum"}
@@ -56,6 +57,7 @@ def resolve_lifecycle(name: str, ds: dict[str, Any] | None = None, recipe: dict[
         tier = "deprecated"
     elif (
         name.startswith(_TEMP_PREFIXES)
+        or name.endswith(_TEMP_SUFFIXES)
         or name.startswith(_ARCHIVED_PREFIXES)
         or _CODE_PURE.match(name)
         or _STATEMENT_BY_CODE.match(name)

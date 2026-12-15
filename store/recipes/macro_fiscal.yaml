@@ -5,3 +5,4 @@ fetch:
 file: macro/macro_fiscal.csv
 name: macro_fiscal
 source: akshare
+update_freq: monthly

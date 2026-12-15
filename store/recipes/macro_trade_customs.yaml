@@ -5,3 +5,4 @@ fetch:
 file: macro/macro_trade_customs.csv
 name: macro_trade_customs
 source: akshare
+update_freq: monthly

@@ -5,7 +5,7 @@ fetch:
   func: query_sentiment_by_date
   params: {}
   timeout: 1800
-file: soochow/soochow_sentiment_matrix.csv
+file: data/soochow/soochow_sentiment_matrix.csv
 name: soochow_sentiment_matrix
 source: soochow_mcp
 update_freq: daily

@@ -5,7 +5,7 @@ fetch:
   func: get_unlock_report
   params: {}
   timeout: 1800
-file: soochow/soochow_weekly_reports.csv
+file: data/soochow/soochow_weekly_reports.csv
 name: soochow_weekly_reports
 source: soochow_mcp
 update_freq: weekly

@@ -6,7 +6,7 @@ fetch:
   params:
     market: all
   timeout: 300
-file: soochow/soochow_signal_pool.csv
+file: data/soochow/soochow_signal_pool.csv
 name: soochow_signal_pool
 source: soochow_mcp
 update_freq: daily
