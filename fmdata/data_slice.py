@@ -15,6 +15,28 @@ def day(value):
         raise HTTPException(422, "invalid date")
 
 
+def _groups(pq, date, start, end):
+    """Skip only groups whose ISO or compact day bounds prove no overlap."""
+    if not date or not (start or end):
+        return None
+    if pq.schema.names.count(date) != 1:
+        return None
+    idx = pq.schema.names.index(date)
+    keep = []
+    for i in range(pq.num_row_groups):
+        stats = pq.metadata.row_group(i).column(idx).statistics
+        if stats and stats.has_min_max and not stats.null_count == pq.metadata.row_group(i).num_rows:
+            lo, hi = str(stats.min), str(stats.max)
+            if (re.fullmatch("[0-9]{8}", lo) and re.fullmatch("[0-9]{8}", hi)) or (
+                re.fullmatch("[0-9]{4}-[0-9]{2}-[0-9]{2}", lo) and
+                re.fullmatch("[0-9]{4}-[0-9]{2}-[0-9]{2}", hi)
+            ):
+                if (start and hi.replace("-", "") < start) or (end and lo.replace("-", "") > end):
+                    continue
+        keep.append(i)
+    return keep
+
+
 def scan(path, limit, full, tail, columns, code, symbol, start, end, date_col, source=None):
     if limit and tail:
         raise HTTPException(422, "choose limit or tail")
@@ -59,7 +81,8 @@ def scan(path, limit, full, tail, columns, code, symbol, start, end, date_col, s
     use = list(dict.fromkeys(selected + [k for k in (key, date, src) if k]))
     batch = max(1, min(32768, 500000 // len(use)))
     if pq is not None:
-        chunks = (b.to_pandas() for b in pq.iter_batches(batch_size=batch, columns=use))
+        groups = _groups(pq, date, start, end)
+        chunks = (b.to_pandas() for b in pq.iter_batches(batch_size=batch, columns=use, row_groups=groups))
     else:
         types = {n: str for n in use if n.lower() in {"code", "stock_code", "security_code", "symbol"}}
         chunks = pd.read_csv(path, chunksize=batch, usecols=use, dtype=types)
@@ -70,7 +93,7 @@ def scan(path, limit, full, tail, columns, code, symbol, start, end, date_col, s
         if key:
             values = df[key].astype(str).str.upper()
             if code is not None and re.fullmatch("[0-9]{6}", wanted):
-                values = values.str.split(".", regex=False).str[0].str.zfill(6)
+                values = values.str.replace(r"\..*$", "", regex=True).str.zfill(6)
             df = df[values == wanted]
         if start or end:
             days = df[date].astype(str).str.replace("-", "", regex=False).str[:8]

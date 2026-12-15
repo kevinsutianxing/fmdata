@@ -150,3 +150,15 @@ def test_discovery(client, isolated):
     registry.register_dataset("factor_catalog", {"file": "catalog.csv", "rows": 0})
     assert client.get("/search?q=factor_catalog").json()["results"][0]["rows"] == 2
     assert client.get("/data/factor_catalog?source=sw2").json()["rows"] == 1
+
+
+@pytest.mark.parametrize("days", [["20261101","20261201"], [20261101,20261201], ["2026-11-01","2026-12-01"]])
+def test_group_bounds(tmp_path, days):
+    from fmdata.data_slice import _groups
+    from pyarrow.parquet import ParquetFile
+    path = tmp_path / "bounds.parquet"
+    pd.DataFrame({"date": days}).to_parquet(path, row_group_size=1)
+    pq = ParquetFile(path)
+    assert _groups(pq, "date", "20261201", None) == [1]
+    assert _groups(pq, "date", None, "20261031") == []
+    assert _groups(pq, "date", "20261101", "20261201") == [0, 1]
