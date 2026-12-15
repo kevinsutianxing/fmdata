@@ -5,3 +5,6 @@ fetch:
 file: macro/macro_real_estate.csv
 name: macro_real_estate
 source: akshare
+lifecycle: deprecated
+replaced_by: reit_dev_invest
+deprecated_reason: 统计局源停更于 2025-12，请改用 reit_dev_invest

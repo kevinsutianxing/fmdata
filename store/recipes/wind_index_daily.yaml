@@ -10,3 +10,4 @@ file: market/wind_index_daily.csv
 name: wind_index_daily
 source: agent
 update_freq: monthly_manual
+lifecycle: frozen

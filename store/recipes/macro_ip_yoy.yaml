@@ -5,3 +5,6 @@ fetch:
 file: macro/macro_ip_yoy.csv
 name: macro_ip_yoy
 source: akshare
+lifecycle: deprecated
+replaced_by: macro_ip2
+deprecated_reason: 金十工业增加值源停更于 2025-08-15（尾部今值为空），请改用 macro_ip2

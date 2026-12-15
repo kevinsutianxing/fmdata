@@ -5,3 +5,6 @@ fetch:
 file: macro/macro_imports.csv
 name: macro_imports
 source: akshare
+lifecycle: deprecated
+replaced_by: macro_trade_customs
+deprecated_reason: 金十进口同比源停更于 2025-08-07（尾部今值为空），请改用 macro_trade_customs

@@ -190,8 +190,10 @@ def _classify_dataset(name: str) -> str:
 
 
 def _catalog_entry(name: str, ds: dict, recipes: dict) -> dict:
+    from fmdata.lifecycle import resolve_lifecycle
     recipe = recipes.get(name, {})
-    return {
+    lc = resolve_lifecycle(name, ds, recipe)
+    entry = {
         "name": name,
         "description": recipe.get("description") or ds.get("description", ""),
         "category": ds.get("category", recipe.get("category", "")),
@@ -200,9 +202,13 @@ def _catalog_entry(name: str, ds: dict, recipes: dict) -> dict:
         "has_recipe": bool(recipe),
         "update_freq": recipe.get("update_freq", ""),
         "fetch_method": _method(recipe),
+        "lifecycle": lc["lifecycle"],
         "available": ds.get("available"),
         "endpoint": f"/data/{name}",
     }
+    if lc.get("replaced_by"):
+        entry["replaced_by"] = lc["replaced_by"]
+    return entry
 
 
 @app.get("/catalog")
@@ -310,8 +316,10 @@ def search_datasets(
 
     scored.sort(key=lambda x: (-x[0], x[1]))
     results = []
+    from fmdata.lifecycle import resolve_lifecycle
     for score, name, ds, recipe, desc, cat in scored[:30]:
-        results.append({
+        lc = resolve_lifecycle(name, ds, recipe)
+        item = {
             "name": name,
             "description": desc,
             "category": cat,
@@ -319,8 +327,12 @@ def search_datasets(
             "rows": ds.get("rows", 0),
             "endpoint": f"/data/{name}",
             "fetch_method": _method(recipe),
+            "lifecycle": lc["lifecycle"],
             "available": ds.get("available"),
-        })
+        }
+        if lc.get("replaced_by"):
+            item["replaced_by"] = lc["replaced_by"]
+        results.append(item)
 
     return {
         "query": q,
@@ -355,6 +367,10 @@ def _method(recipe):
         return "static file"
     if recipe.get("retired"):
         return "retired"
+    if recipe.get("lifecycle") == "deprecated" or recipe.get("replaced_by"):
+        return "deprecated"
+    if recipe.get("lifecycle") == "external":
+        return "external sync"
     if recipe.get("manual_only"):
         return "manual only"
     if recipe.get("update_freq", "").replace("_", "").lower() in ("", "manual", "ondemand"):
@@ -371,53 +387,72 @@ def health_check():
 
 
 @app.get("/health/data")
-def health_data(category: Optional[str] = Query(None, description="Filter by category")):
-    """Data quality report: empty datasets, stale datasets, fetch errors."""
+def health_data(
+    category: Optional[str] = Query(None, description="Filter by category"),
+    include_non_active: bool = Query(False, description="是否将 frozen/archived/deprecated 纳入过期与空表告警"),
+):
+    """Data quality report with unified 5-tier lifecycle filtering."""
     from fmdata.config import STORE_DIR
+    from fmdata.lifecycle import resolve_lifecycle
+
     datasets = list_datasets()
+    recipes = load_all_recipes()
 
     empty = []
     stale_or_unknown = []
     file_missing = []
+    by_lifecycle: dict[str, int] = {}
+    deprecated_list = []
     total = 0
 
     for name, ds in datasets.items():
         if category and ds.get("category") != category:
             continue
         total += 1
+        recipe = recipes.get(name) or (ds.get("recipe") if isinstance(ds.get("recipe"), dict) else None)
+        lc = resolve_lifecycle(name, ds, recipe)
+        tier = lc["lifecycle"]
+        by_lifecycle[tier] = by_lifecycle.get(tier, 0) + 1
+        if tier == "deprecated":
+            deprecated_list.append({"name": name, "replaced_by": lc.get("replaced_by"), "reason": lc.get("reason")})
+
+        monitored = tier in ("active", "external") or include_non_active
+        if not monitored:
+            continue
 
         # File missing on disk
-        file_rel = ds.get("file", "")
-        if file_rel:
-            fpath = STORE_DIR / file_rel
-            if not fpath.exists():
-                file_missing.append({"name": name, "file": file_rel})
-                continue
+        file_rel = (recipe or {}).get("file") or ds.get("file", "")
+        fpath = STORE_DIR / file_rel if file_rel else None
+        if file_rel and fpath is not None and not fpath.exists():
+            file_missing.append({"name": name, "file": file_rel, "lifecycle": tier})
+            continue
 
         if not ds.get("rows"):
             is_empty = True
-            if file_rel and fpath.is_file() and fpath.suffix == ".csv":
+            if file_rel and fpath is not None and fpath.is_file() and fpath.suffix == ".csv":
                 with fpath.open("rb") as stream:
                     next(stream, None)
                     is_empty = not next(stream, None)
             if is_empty:
-                empty.append({"name": name, "category": ds.get("category", ""), "has_recipe": "recipe" in ds})
+                empty.append({"name": name, "category": ds.get("category", ""), "lifecycle": tier, "has_recipe": bool(recipe)})
                 continue
 
-        # Stale or never updated
+        # Stale or never updated (check actual file mtime fallback for externally synced datasets)
         last_updated = ds.get("last_updated")
-        has_recipe = "recipe" in ds
-        if has_recipe and not last_updated:
-            stale_or_unknown.append({"name": name, "category": ds.get("category", ""), "reason": "never_fetched"})
+        if recipe and not last_updated and not (tier == "external" and fpath is not None and fpath.is_file()):
+            stale_or_unknown.append({"name": name, "category": ds.get("category", ""), "lifecycle": tier, "reason": "never_fetched"})
 
     return {
         "total_datasets": total,
+        "by_lifecycle": by_lifecycle,
         "empty_count": len(empty),
         "stale_count": len(stale_or_unknown),
         "file_missing_count": len(file_missing),
+        "deprecated_count": len(deprecated_list),
         "empty_datasets": empty[:50],
         "stale_datasets": stale_or_unknown[:50],
         "file_missing": file_missing[:20],
+        "deprecated_datasets": deprecated_list[:50],
     }
 
 
@@ -512,7 +547,13 @@ def get_dataset_data(
         if format == "csv":
             from fastapi.responses import Response
             return Response(df.to_csv(index=False), media_type="text/csv")
-        return _df_to_json(df, allow_oversize=full)
+        from fmdata.lifecycle import resolve_lifecycle
+        recipe_obj = load_recipe(name)
+        lc = resolve_lifecycle(name, ds, recipe_obj)
+        extra_meta = None
+        if lc["lifecycle"] in ("deprecated", "archived", "frozen") or lc.get("replaced_by"):
+            extra_meta = {"dataset_meta": lc}
+        return _df_to_json(df, extra_meta=extra_meta, allow_oversize=full)
     except HTTPException:
         raise
     except Exception:

@@ -185,6 +185,115 @@ def _empty(sources: list[str], why: str) -> dict[str, Any]:
     return _section("empty", {"reason": why}, sources)
 
 
+_DEFAULT_SCAN_BIG = _scan_big
+
+
+def _today_shanghai_ymd() -> str:
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d")
+    except Exception:  # noqa: BLE001
+        return date.today().strftime("%Y%m%d")
+
+
+def _is_historical_as_of(as_of: str) -> bool:
+    return as_of.replace("-", "")[:8] < _today_shanghai_ymd()
+
+
+def _snapshot_blocked(as_of: str) -> dict[str, Any]:
+    return {
+        "status": "unavailable_for_historical_as_of",
+        "reason": "current_snapshot_only_not_pit",
+        "as_of": as_of,
+    }
+
+
+def _staleness_meta(cutoff_val: Any, as_of: str, max_gap_days: int) -> dict[str, Any]:
+    if cutoff_val is None or pd.isna(cutoff_val):
+        return {"data_cutoff": None, "stale": True, "stale_reason": "no_data_cutoff"}
+    c_str = str(cutoff_val).replace("-", "").strip()[:8]
+    a_str = as_of.replace("-", "").strip()[:8]
+    if len(c_str) != 8 or not c_str.isdigit() or len(a_str) != 8 or not a_str.isdigit():
+        return {"data_cutoff": str(cutoff_val), "stale": False}
+    gap = (datetime.strptime(a_str, "%Y%m%d") - datetime.strptime(c_str, "%Y%m%d")).days
+    out: dict[str, Any] = {"data_cutoff": c_str, "stale": gap > max_gap_days}
+    if gap > max_gap_days:
+        out["stale_reason"] = f"data_cutoff {c_str} lags as_of {a_str} by {gap}d (>{max_gap_days}d)"
+    return out
+
+
+def _gfclaw_daily_prices(ts: str, as_of: str) -> pd.DataFrame:
+    if _scan_big is not _DEFAULT_SCAN_BIG:
+        return pd.DataFrame()
+    try:
+        from fmdata import gfclaw_store as g
+        ref = datetime.strptime(as_of.replace("-", "")[:8], "%Y%m%d")
+        start = (ref - timedelta(days=550)).strftime("%Y-%m-%d")
+        end = ref.strftime("%Y-%m-%d")
+        res = g.query(
+            "eq_quote_daily",
+            ticker_id=ts,
+            start=start,
+            end=end,
+            columns=[
+                "ticker_id", "mark_day", "day_first_px", "day_peak_px",
+                "day_floor_px", "day_last_px", "deal_unit_qty", "deal_cash_sum",
+                "restated_last_px",
+            ],
+            limit=600,
+        )
+        rows = res.get("data") or []
+        if not rows:
+            return pd.DataFrame()
+        df = pd.DataFrame(rows)
+        df["trade_date"] = df["mark_day"].astype(str).str.replace("-", "", regex=False).str[:8].astype(int)
+        df = df.sort_values("trade_date").drop_duplicates("trade_date", keep="last").reset_index(drop=True)
+        px_col = "restated_last_px" if "restated_last_px" in df.columns and df["restated_last_px"].notna().any() else "day_last_px"
+        df["pct_chg"] = (pd.to_numeric(df[px_col], errors="coerce").pct_change() * 100.0).round(4)
+        return pd.DataFrame({
+            "ts_code": df["ticker_id"].astype(str),
+            "trade_date": df["trade_date"],
+            "open": pd.to_numeric(df["day_first_px"], errors="coerce"),
+            "high": pd.to_numeric(df["day_peak_px"], errors="coerce"),
+            "low": pd.to_numeric(df["day_floor_px"], errors="coerce"),
+            "close": pd.to_numeric(df["day_last_px"], errors="coerce"),
+            "pct_chg": df["pct_chg"],
+            "vol": pd.to_numeric(df["deal_unit_qty"], errors="coerce"),
+            "amount": pd.to_numeric(df["deal_cash_sum"], errors="coerce"),
+        })
+    except Exception:  # noqa: BLE001
+        return pd.DataFrame()
+
+
+def _gfclaw_statement(table: str, ts: str, as_of: str, col_map: dict[str, str]) -> pd.DataFrame:
+    if _scan_big is not _DEFAULT_SCAN_BIG:
+        return pd.DataFrame()
+    try:
+        from fmdata import gfclaw_store as g
+        ref = datetime.strptime(as_of.replace("-", "")[:8], "%Y%m%d")
+        start = (ref - timedelta(days=365 * 5)).strftime("%Y-%m-%d")
+        end = ref.strftime("%Y-%m-%d")
+        want_cols = list(dict.fromkeys(["ticker_id", "post_day", "cutoff_day", "scope_tag"] + list(col_map.keys())))
+        res = g.query(table, ticker_id=ts, start=start, end=end, columns=want_cols, limit=80, date_col="post_day")
+        rows = res.get("data") or []
+        if not rows:
+            return pd.DataFrame()
+        df = pd.DataFrame(rows)
+        if "scope_tag" in df.columns and (df["scope_tag"].astype(str) == "408001000").any():
+            df = df[df["scope_tag"].astype(str) == "408001000"]
+        out = pd.DataFrame({
+            "ts_code": df["ticker_id"].astype(str),
+            "end_date": df["cutoff_day"].astype(str).str.replace("-", "", regex=False).str[:8],
+            "ann_date": df["post_day"].astype(str).str.replace("-", "", regex=False).str[:8],
+        })
+        for src_col, dst_col in col_map.items():
+            if src_col in df.columns:
+                out[dst_col] = pd.to_numeric(df[src_col], errors="coerce")
+        return _through(out, "ann_date", as_of)
+    except Exception:  # noqa: BLE001
+        return pd.DataFrame()
+
+
 # ── section builders ───────────────────────────────────────────────────
 
 
@@ -213,15 +322,15 @@ def _sec_identity(ts: str, c6: str, as_of: str) -> dict[str, Any]:
                 rec.setdefault(k, v)
     names = _read_small("namechange")
     if not names.empty:
-        rec["name_history"] = _records(
-            names[_code_mask(names["ts_code"], c6, ts)].sort_values("start_date"), 8
-        )
+        nf = _through(names[_code_mask(names["ts_code"], c6, ts)], "start_date", as_of)
+        rec["name_history"] = _records(nf.sort_values("start_date"), 8) if not nf.empty else []
     susp = _read_small("suspend_d", usecols=["ts_code", "trade_date", "suspend_timing", "suspend_type"])
-    susp_f = susp[_code_mask(susp["ts_code"], c6, ts)] if not susp.empty else pd.DataFrame()
+    susp_f = _through(susp[_code_mask(susp["ts_code"], c6, ts)], "trade_date", as_of) if not susp.empty else pd.DataFrame()
     rec["recent_suspensions"] = _records(susp_f, 10, "trade_date")
     list_date = str(rec.get("list_date") or "")
+    ref_day = datetime.strptime(as_of.replace("-", "")[:8], "%Y%m%d").date()
     rec["days_since_listing"] = (
-        (date.today() - datetime.strptime(list_date, "%Y%m%d").date()).days
+        (ref_day - datetime.strptime(list_date, "%Y%m%d").date()).days
         if list_date and len(list_date) == 8
         else None
     )
@@ -259,49 +368,84 @@ def _sec_ipo(ts: str, c6: str, as_of: str) -> dict[str, Any]:
 
 
 def _sec_financials(ts: str, c6: str, as_of: str) -> dict[str, Any]:
-    src = ["income", "balancesheet", "cashflow", "fina_indicator_combined"]
+    used_sources: list[str] = []
     out: dict[str, Any] = {}
+    max_ann_dates: list[str] = []
     specs = {
         "income": (
             ["ts_code", "end_date", "ann_date", "total_revenue", "revenue", "operate_profit", "n_income", "n_income_attr_p"],
             "利润表",
+            "fdm_income_core",
+            {
+                "total_revenue_amt": "total_revenue",
+                "revenue_amt": "revenue",
+                "oper_profit_amt": "operate_profit",
+                "net_profit_total_amt": "n_income",
+                "net_profit_parent_amt": "n_income_attr_p",
+            },
         ),
         "balancesheet": (
             ["ts_code", "end_date", "ann_date", "total_cur_assets", "total_assets", "total_cur_liab", "total_liab", "inventories", "accounts_receiv"],
             "资产负债表",
+            "fdm_balance_core",
+            {
+                "cur_asset_total_amt": "total_cur_assets",
+                "total_asset_amt": "total_assets",
+                "cur_liab_total_amt": "total_cur_liab",
+                "inventory_amt": "inventories",
+                "accounts_receivable_amt": "accounts_receiv",
+            },
         ),
         "cashflow": (
             ["ts_code", "end_date", "ann_date", "n_cashflow_act", "n_cashflow_inv_act", "free_cashflow", "end_bal_cash"],
             "现金流量表",
+            "fdm_cashflow_core",
+            {
+                "oper_net_cash_amt": "n_cashflow_act",
+                "invest_net_cash_amt": "n_cashflow_inv_act",
+                "cash_end_amt": "end_bal_cash",
+            },
         ),
     }
-    for name, (cols, label) in specs.items():
+    for name, (cols, label, gf_table, gf_map) in specs.items():
         try:
-            df = _scan_big(name, lambda ch: _code_mask(ch["ts_code"], c6, ts), usecols=cols, cache_id=ts)
+            df = _gfclaw_statement(gf_table, ts, as_of, gf_map)
+            if not df.empty:
+                used_sources.append(f"gfclaw:{gf_table}")
+            else:
+                used_sources.append(name)
+                df = _scan_big(name, lambda ch: _code_mask(ch["ts_code"], c6, ts), usecols=cols, cache_id=ts)
+                df = _through(df, "ann_date", as_of)
+            if not df.empty and "ann_date" in df.columns:
+                max_ann_dates.append(str(df["ann_date"].astype(str).str.replace("-", "", regex=False).str[:8].max()))
             df = _latest(df, "ann_date")
             out[label] = _records(_tail(df, "end_date", 12), 12)
         except Exception as exc:  # noqa: BLE001
             out[label] = {"error": str(exc)[:200]}
     try:
+        used_sources.append("fina_indicator_combined")
         fina = _scan_big(
             "fina_indicator_combined",
             lambda ch: _code_mask(ch["ts_code"], c6, ts),
             usecols=["ts_code", "ann_date", "end_date", "roe", "roe_yoy", "eps", "dt_eps", "bps", "or_yoy", "dt_netprofit_yoy", "basic_eps_yoy"],
             cache_id=ts,
         )
+        fina = _through(fina, "ann_date", as_of)
         out["财务指标"] = _records(_tail(_latest(fina, "ann_date"), "end_date", 12), 12)
     except Exception as exc:  # noqa: BLE001
         out["财务指标"] = {"error": str(exc)[:200]}
     try:
         ext = _read_small("stock_fina_extended",
                           usecols=["ts_code", "end_date", "ann_date", "gross_margin", "netprofit_margin", "q_roe", "ocf_yoy", "op_yoy", "assets_turn"])
-        ef = ext[_code_mask(ext["ts_code"], c6, ts)] if not ext.empty else pd.DataFrame()
+        ef = _through(ext[_code_mask(ext["ts_code"], c6, ts)], "ann_date", as_of) if not ext.empty else pd.DataFrame()
         out["盈利质量扩展"] = _records(_tail(ef, "end_date", 8), 8)
     except Exception as exc:  # noqa: BLE001
         out["盈利质量扩展"] = {"error": str(exc)[:200]}
     if not any(out.values()):
-        return _empty(src, "no statement rows")
-    return _section("ok", out, src)
+        return _empty(used_sources, "no statement rows")
+    cutoff = max(max_ann_dates) if max_ann_dates else None
+    out.update(_staleness_meta(cutoff, as_of, max_gap_days=200))
+    return _section("ok", out, used_sources)
 
 
 def _sec_earnings(ts: str, c6: str, as_of: str) -> dict[str, Any]:
@@ -311,34 +455,49 @@ def _sec_earnings(ts: str, c6: str, as_of: str) -> dict[str, Any]:
     # 「半年报追踪」（semiannual_tracker）2026-11-28 退役：半年报日报线用户定不要了（数据停在 10-27）
     try:
         pe = _read_small("performance_express")
-        out["业绩快报"] = _records(pe[_code_mask(pe["股票代码"], c6, ts)] if not pe.empty else pe, 4)
+        pf = pe[_code_mask(pe["股票代码"], c6, ts)] if not pe.empty else pd.DataFrame()
+        date_col = next((c for c in ("公告日期", "ann_date", "最新公告日期") if c in pf.columns), None)
+        if date_col:
+            pf = _through(pf, date_col, as_of)
+            out["业绩快报"] = _records(_tail(pf, date_col, 4), 4)
+        elif _is_historical_as_of(as_of):
+            out["业绩快报"] = _snapshot_blocked(as_of)
+        else:
+            out["业绩快报"] = _records(pf, 4)
     except Exception as exc:  # noqa: BLE001
         out["业绩快报"] = {"error": str(exc)[:200]}
     try:
         inc = _scan_big("income_full", lambda ch: _code_mask(ch["ts_code"], c6, ts), usecols=["ts_code", "ann_date", "end_date", "归母净利润_元", "营收_元"], cache_id=ts)
+        inc = _through(inc, "ann_date", as_of)
         out["正式财报"] = _records(_tail(inc, "ann_date", 6), 6)
     except Exception as exc:  # noqa: BLE001
         out["正式财报"] = {"error": str(exc)[:200]}
     try:
-        af = _read_small("actual_financials")
-        f = af[_code_mask(af["SECURITY_CODE"], c6, ts)] if not af.empty else pd.DataFrame()
-        out["近四季业绩报表"] = _records(_tail(f, "REPORTDATE", 4), 4)
+        if _is_historical_as_of(as_of):
+            out["近四季业绩报表"] = _snapshot_blocked(as_of)
+        else:
+            af = _read_small("actual_financials")
+            f = af[_code_mask(af["SECURITY_CODE"], c6, ts)] if not af.empty else pd.DataFrame()
+            out["近四季业绩报表"] = _records(_tail(f, "REPORTDATE", 4), 4)
     except Exception as exc:  # noqa: BLE001
         out["近四季业绩报表"] = {"error": str(exc)[:200]}
     return _section("ok", out, src, note="合并优先级: 财报>快报>预告 (fdm规则；业绩预告、半年报追踪 2026-11-28 已退役，本页不再出)")
 
 
 def _sec_price_volume(ts: str, c6: str, as_of: str) -> dict[str, Any]:
-    src = ["daily", "tech_signals"]
-    try:
-        px = _scan_big(
-            "daily",
-            lambda ch: _code_mask(ch["ts_code"], c6, ts),
-            usecols=["ts_code", "trade_date", "open", "high", "low", "close", "pct_chg", "vol", "amount"],
-            cache_id=ts,
-        )
-    except Exception as exc:  # noqa: BLE001
-        return _fail(f"daily scan: {exc}", src)
+    src = ["gfclaw:eq_quote_daily", "tech_signals"]
+    px = _gfclaw_daily_prices(ts, as_of)
+    if px.empty:
+        src = ["daily", "tech_signals"]
+        try:
+            px = _scan_big(
+                "daily",
+                lambda ch: _code_mask(ch["ts_code"], c6, ts),
+                usecols=["ts_code", "trade_date", "open", "high", "low", "close", "pct_chg", "vol", "amount"],
+                cache_id=ts,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return _fail(f"daily scan: {exc}", src)
     px = _through(px, "trade_date", as_of)
     if px.empty:
         return _empty(src, f"no daily rows for {ts}")
@@ -366,8 +525,9 @@ def _sec_price_volume(ts: str, c6: str, as_of: str) -> dict[str, Any]:
                                       "capture_ts": str(r0.get("capture_ts", ""))[:19]}
     except Exception:  # noqa: BLE001
         pass
-    return _section("ok", {"price": summary, "recent_daily": _records(tail250, 10)}, src,
-                    note="daily 为历史快照(非实时), spot_latest 为最近盘中快照")
+    stale_info = _staleness_meta(summary["latest"].get("trade_date"), as_of, max_gap_days=14)
+    return _section("ok", {"price": summary, "recent_daily": _records(tail250, 10), **stale_info}, src,
+                    note="优先读 gfclaw eq_quote_daily 日频行情(回退 daily), spot_latest 为当日盘中快照")
 
 
 def _sec_valuation(ts: str, c6: str, as_of: str) -> dict[str, Any]:
@@ -595,7 +755,7 @@ def _sec_index_membership(ts: str, c6: str, as_of: str) -> dict[str, Any]:
     ):
         try:
             w = _read_small(name, usecols=["con_code", "trade_date", "weight"])
-            f = w[_code_mask(w["con_code"], c6, ts)] if not w.empty else pd.DataFrame()
+            f = _through(w[_code_mask(w["con_code"], c6, ts)], "trade_date", as_of) if not w.empty else pd.DataFrame()
             if f.empty:
                 out[label] = {"member": False}
             else:
@@ -612,26 +772,32 @@ def _sec_index_membership(ts: str, c6: str, as_of: str) -> dict[str, Any]:
 
 
 def _sec_consensus(ts: str, c6: str, as_of: str) -> dict[str, Any]:
-    src = ["analyst_consensus", "analyst_eps_forecast", "consensus_detail"]
+    src = ["analyst_consensus", "analyst_eps_forecast", "consensus_detail", "consensus_history"]
     out: dict[str, Any] = {}
-    try:
-        ac = _read_small("analyst_consensus")
-        f = ac[_code_mask(ac["SECURITY_CODE"], c6, ts)] if not ac.empty else pd.DataFrame()
-        out["机构评级"] = _records(f, 3)
-    except Exception as exc:  # noqa: BLE001
-        out["机构评级"] = {"error": str(exc)[:200]}
-    try:
-        ef = _read_small("analyst_eps_forecast")
-        f = ef[_code_mask(ef["代码"], c6, ts)] if not ef.empty else pd.DataFrame()
-        out["EPS预测"] = _records(f, 2)
-    except Exception as exc:  # noqa: BLE001
-        out["EPS预测"] = {"error": str(exc)[:200]}
-    try:
-        cd = _read_small("consensus_detail")
-        f = cd[_code_mask(cd["SECURITY_CODE"], c6, ts)] if not cd.empty else cd
-        out["一致预期明细"] = _records(f, 8)
-    except Exception as exc:  # noqa: BLE001
-        out["一致预期明细"] = {"error": str(exc)[:200]}
+    historical = _is_historical_as_of(as_of)
+    if historical:
+        out["机构评级"] = _snapshot_blocked(as_of)
+        out["EPS预测"] = _snapshot_blocked(as_of)
+        out["一致预期明细"] = _snapshot_blocked(as_of)
+    else:
+        try:
+            ac = _read_small("analyst_consensus")
+            f = ac[_code_mask(ac["SECURITY_CODE"], c6, ts)] if not ac.empty else pd.DataFrame()
+            out["机构评级"] = _records(f, 3)
+        except Exception as exc:  # noqa: BLE001
+            out["机构评级"] = {"error": str(exc)[:200]}
+        try:
+            ef = _read_small("analyst_eps_forecast")
+            f = ef[_code_mask(ef["代码"], c6, ts)] if not ef.empty else pd.DataFrame()
+            out["EPS预测"] = _records(f, 2)
+        except Exception as exc:  # noqa: BLE001
+            out["EPS预测"] = {"error": str(exc)[:200]}
+        try:
+            cd = _read_small("consensus_detail")
+            f = cd[_code_mask(cd["SECURITY_CODE"], c6, ts)] if not cd.empty else cd
+            out["一致预期明细"] = _records(f, 8)
+        except Exception as exc:  # noqa: BLE001
+            out["一致预期明细"] = {"error": str(exc)[:200]}
     try:
         ch = _scan_big(
             "consensus_history",
@@ -639,15 +805,19 @@ def _sec_consensus(ts: str, c6: str, as_of: str) -> dict[str, Any]:
             usecols=["ts_code", "quarter", "eps_mean", "eps_std", "eps_count", "np_mean", "report_date"],
             cache_id=ts,
         )
+        ch = _through(ch, "report_date", as_of)
         if not ch.empty:
             ser = ch.sort_values("report_date").groupby("quarter").tail(1).sort_values("quarter").tail(8)
             eps = [None if pd.isna(v) else float(v) for v in ser["eps_mean"]]
+            latest_rd = str(ser["report_date"].astype(str).max())
             out["EPS预期修正轨迹"] = {
                 "quarters": ser["quarter"].tolist(),
                 "eps_mean": eps,
+                "latest_report_date": latest_rd,
                 "eps_mean_3q_change": round(eps[-1] - eps[-4], 3) if len(eps) >= 4 and eps[-1] is not None and eps[-4] is not None else None,
-                "note": "同一 quarter 多期报告取最新; 正值=预期上修",
+                "note": "按 report_date <= as_of 点时过滤，同一 quarter 取不晚于 as_of 的最新报告",
             }
+            out["data_cutoff"] = latest_rd.replace("-", "")[:8]
     except Exception as exc:  # noqa: BLE001
         out["EPS预期修正轨迹"] = {"error": str(exc)[:200]}
     return _section("ok", out, src)
@@ -665,8 +835,9 @@ def _sec_research_reports(ts: str, c6: str, as_of: str) -> dict[str, Any]:
         )
     except Exception as exc:  # noqa: BLE001
         return _fail(f"report_rc scan: {exc}", src)
+    rr = _through(rr, "report_date", as_of)
     if rr.empty:
-        return _empty(src, f"{ts} 无覆盖研报(低覆盖股)")
+        return _empty(src, f"{ts} 在 {as_of} 前无覆盖研报(低覆盖股)")
     rr = rr.sort_values("report_date", ascending=False)
     rd = rr["report_date"].astype(str).str[:10].str.replace("-", "", regex=False)
     rr["_d"] = rd.values
@@ -697,6 +868,11 @@ def _sec_institutional_holders(ts: str, c6: str, as_of: str) -> dict[str, Any]:
         fp = _read_small("fund_portfolio_merged",
                          usecols=["ts_code", "ann_date", "end_date", "stock_code", "hold_amount", "stk_mkv_ratio", "stk_float_ratio", "source"])
         f = fp[_code_mask(fp["stock_code"], c6, ts)] if not fp.empty else pd.DataFrame()
+        if not f.empty:
+            if "ann_date" in f.columns and f["ann_date"].notna().any():
+                f = _through(f, "ann_date", as_of)
+            else:
+                f = _through(f, "end_date", as_of)
     except Exception as exc:  # noqa: BLE001
         return _fail(f"fund_portfolio: {exc}", src)
     if f.empty:
@@ -734,6 +910,7 @@ def _sec_convertible_bond(ts: str, c6: str, as_of: str) -> dict[str, Any]:
         )
     except Exception as exc:  # noqa: BLE001
         return _fail(f"cb_daily scan: {exc}", src)
+    cb = _through(cb, "date", as_of)
     if cb.empty:
         return _empty(src, f"{ts} 无存续可转债")
     cb["_d"] = cb["date"].astype(str).str[:10].str.replace("-", "", regex=False)
@@ -768,7 +945,7 @@ def _sec_announcements(ts: str, c6: str, as_of: str, name: str = "") -> dict[str
     out: dict[str, Any] = {}
     try:
         dr = _read_small("disclosure_report")
-        f = dr[_code_mask(dr["SECURITY_CODE"], c6, ts)] if not dr.empty else pd.DataFrame()
+        f = _through(dr[_code_mask(dr["SECURITY_CODE"], c6, ts)], "ANNOUNCEMENT_DATE", as_of) if not dr.empty else pd.DataFrame()
         out["公告"] = _records(_tail(f, "ANNOUNCEMENT_DATE", 15), 15)
     except Exception as exc:  # noqa: BLE001
         out["公告"] = {"error": str(exc)[:200]}
@@ -780,6 +957,7 @@ def _sec_announcements(ts: str, c6: str, as_of: str, name: str = "") -> dict[str
             usecols=["SECURITY_NAME", "QUESTION", "QUESTION_DATE", "ANSWER_CONTENT", "ANSWERER"],
             cache_id="name:" + name,
         )
+        qa = _through(qa, "QUESTION_DATE", as_of)
         out["互动易"] = _records(_tail(qa, "QUESTION_DATE", 8), 8)
     except Exception as exc:  # noqa: BLE001
         out["互动易"] = {"error": str(exc)[:200]}
@@ -803,6 +981,7 @@ def _sec_hot_topics(ts: str, c6: str, as_of: str, name: str = "") -> dict[str, A
             usecols=["SECURITY_NAME", "QUESTION", "QUESTION_DATE"],
             cache_id="hot:" + name,
         )
+        qa = _through(qa, "QUESTION_DATE", as_of)
         if qa.empty:
             out["互动易热度"] = {"note": "该股无互动易记录(或为沪市股, 互动易以深市为主)"}
         else:
@@ -833,6 +1012,10 @@ def _sec_hot_topics(ts: str, c6: str, as_of: str, name: str = "") -> dict[str, A
             nd = _read_small(ds)
             if nd.empty:
                 continue
+            if "publishedAt" in nd.columns:
+                nd = _through(nd, "publishedAt", as_of)
+            if nd.empty:
+                continue
             mask = pd.Series(False, index=nd.index)
             for c in cols:
                 if c in nd.columns:
@@ -851,18 +1034,27 @@ def _sec_events(ts: str, c6: str, as_of: str) -> dict[str, Any]:
     out: dict[str, Any] = {}
     try:
         rr = _read_small("restricted_release")
-        f = rr[_code_mask(rr["SECURITY_CODE"], c6, ts)] if not rr.empty else pd.DataFrame()
+        f = _through(rr[_code_mask(rr["SECURITY_CODE"], c6, ts)], "RELEASE_DATE", as_of) if not rr.empty else pd.DataFrame()
         out["限售解禁"] = _records(_tail(f, "RELEASE_DATE", 8), 8)
     except Exception as exc:  # noqa: BLE001
         out["限售解禁"] = {"error": str(exc)[:200]}
     try:
         rp = _read_small("repurchase")
-        out["回购"] = _records(rp[_code_mask(rp["SECURITY_CODE"], c6, ts)] if not rp.empty else rp, 4)
+        rpf = rp[_code_mask(rp["SECURITY_CODE"], c6, ts)] if not rp.empty else pd.DataFrame()
+        rp_dcol = next((c for c in ("最新公告日期", "公告日期", "ann_date", "NOTICE_DATE") if c in rpf.columns), None)
+        if rp_dcol:
+            rpf = _through(rpf, rp_dcol, as_of)
+            out["回购"] = _records(_tail(rpf, rp_dcol, 4), 4)
+        elif _is_historical_as_of(as_of):
+            out["回购"] = _snapshot_blocked(as_of)
+        else:
+            out["回购"] = _records(rpf, 4)
     except Exception as exc:  # noqa: BLE001
         out["回购"] = {"error": str(exc)[:200]}
     try:
         pg = _read_small("stock_pledge")
-        out["股权质押"] = _records(_tail(pg[_code_mask(pg["ts_code"], c6, ts)] if not pg.empty else pg, "end_date", 3), 3)
+        pgf = _through(pg[_code_mask(pg["ts_code"], c6, ts)], "end_date", as_of) if not pg.empty else pd.DataFrame()
+        out["股权质押"] = _records(_tail(pgf, "end_date", 3), 3)
     except Exception as exc:  # noqa: BLE001
         out["股权质押"] = {"error": str(exc)[:200]}
     return _section("ok", out, src)
@@ -939,7 +1131,8 @@ def build_stock_report(
     }
     list_date = str(rec.get("list_date") or "")
     try:
-        days = (date.today() - datetime.strptime(list_date, "%Y%m%d").date()).days if list_date else None
+        ref_d = datetime.strptime(as_of.replace("-", "")[:8], "%Y%m%d").date()
+        days = (ref_d - datetime.strptime(list_date, "%Y%m%d").date()).days if list_date else None
     except ValueError:
         days = None
     report["is_new_stock"] = bool(days is not None and days < 365)

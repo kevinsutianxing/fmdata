@@ -695,10 +695,13 @@ def _unfetchable_recipe(info):
 
 
 def _recipe_retired(name):
-    """配方 yaml 顶层有没有 retired: 字段（/recipes 不回这个字段）。"""
+    """配方 yaml 顶层有没有 retired: 或非活跃 lifecycle（deprecated/archived/frozen）。"""
     try:
         with open(os.path.join(HOME, "fmdata", "store", "recipes", f"{name}.yaml")) as f:
-            return any(re.match(r"^retired:\s*\S", line) for line in f)
+            return any(
+                re.match(r"^(?:retired:\s*\S|lifecycle:\s*(?:deprecated|archived|frozen)\b)", line)
+                for line in f
+            )
     except OSError:
         return False
 
