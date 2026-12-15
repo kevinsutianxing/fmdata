@@ -4,6 +4,10 @@ description: 中信前瞻海外AI产业链库·信用块长表(cds5y/zspread/CME
 fetch:
   func: static
   params: {}
-file: market/citic_ai_credit.csv
+file: data/citic/citic_ai_credit.csv
 name: citic_ai_credit
 source: static
+lifecycle: external
+external_producer: SZ81 fetch_citic_ai_chain.py cron
+update_freq: daily
+manual_only: managed by the dedicated CITIC daily sync

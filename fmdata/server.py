@@ -2,6 +2,7 @@
 import json
 import logging
 import math
+from functools import lru_cache
 import os
 import re
 from typing import Optional
@@ -190,9 +191,10 @@ def _classify_dataset(name: str) -> str:
 
 
 def _catalog_entry(name: str, ds: dict, recipes: dict) -> dict:
-    from fmdata.lifecycle import resolve_lifecycle
+    from fmdata.lifecycle import can_fetch_on_demand, resolve_lifecycle
     recipe = recipes.get(name, {})
     lc = resolve_lifecycle(name, ds, recipe)
+    fetchable, _, _ = can_fetch_on_demand(name, recipe or None, ds)
     entry = {
         "name": name,
         "description": recipe.get("description") or ds.get("description", ""),
@@ -201,13 +203,16 @@ def _catalog_entry(name: str, ds: dict, recipes: dict) -> dict:
         "last_updated": ds.get("last_updated"),
         "has_recipe": bool(recipe),
         "update_freq": recipe.get("update_freq", ""),
-        "fetch_method": _method(recipe),
+        "fetch_method": _method(recipe, lc=lc, name=name, ds=ds),
+        "fetchable": fetchable,
         "lifecycle": lc["lifecycle"],
         "available": ds.get("available"),
         "endpoint": f"/data/{name}",
     }
     if lc.get("replaced_by"):
         entry["replaced_by"] = lc["replaced_by"]
+    if lc.get("external_producer"):
+        entry["external_producer"] = lc["external_producer"]
     return entry
 
 
@@ -316,9 +321,10 @@ def search_datasets(
 
     scored.sort(key=lambda x: (-x[0], x[1]))
     results = []
-    from fmdata.lifecycle import resolve_lifecycle
+    from fmdata.lifecycle import can_fetch_on_demand, resolve_lifecycle
     for score, name, ds, recipe, desc, cat in scored[:30]:
         lc = resolve_lifecycle(name, ds, recipe)
+        fetchable, _, _ = can_fetch_on_demand(name, recipe or None, ds)
         item = {
             "name": name,
             "description": desc,
@@ -326,12 +332,15 @@ def search_datasets(
             "score": score,
             "rows": ds.get("rows", 0),
             "endpoint": f"/data/{name}",
-            "fetch_method": _method(recipe),
+            "fetch_method": _method(recipe, lc=lc, name=name, ds=ds),
+            "fetchable": fetchable,
             "lifecycle": lc["lifecycle"],
             "available": ds.get("available"),
         }
         if lc.get("replaced_by"):
             item["replaced_by"] = lc["replaced_by"]
+        if lc.get("external_producer"):
+            item["external_producer"] = lc["external_producer"]
         results.append(item)
 
     return {
@@ -362,20 +371,130 @@ def _discovery():
     return datasets, recipes
 
 
-def _method(recipe):
+def _method(recipe, lc=None, name="", ds=None):
+    from fmdata.lifecycle import can_fetch_on_demand, resolve_lifecycle
     if not recipe:
         return "static file"
     if recipe.get("retired"):
         return "retired"
-    if recipe.get("lifecycle") == "deprecated" or recipe.get("replaced_by"):
+    if lc is None:
+        lc = resolve_lifecycle(name or str(recipe.get("name") or ""), ds, recipe)
+    tier = lc.get("lifecycle", "")
+    if tier == "deprecated" or recipe.get("replaced_by"):
         return "deprecated"
-    if recipe.get("lifecycle") == "external":
-        return "external sync"
+    if tier == "archived":
+        return "archived"
+    if tier == "external":
+        fetchable, _, _ = can_fetch_on_demand(name or str(recipe.get("name") or ""), recipe, ds)
+        return "external sync (on-demand POST /fetch/{name})" if fetchable else "external sync"
     if recipe.get("manual_only"):
         return "manual only"
-    if recipe.get("update_freq", "").replace("_", "").lower() in ("", "manual", "ondemand"):
+    if tier == "frozen":
+        return "frozen snapshot"
+    if str(recipe.get("update_freq", "")).replace("_", "").lower() in ("", "manual", "ondemand"):
         return "on-demand POST /fetch/{name}"
     return "scheduled recipe"
+
+
+_HEALTH_DATE_COLS = (
+    "trade_date", "data_date", "date", "cal_date", "report_date",
+    "ann_date", "update_date", "end_date", "month", "period",
+    "日期", "交易日期", "信用交易日期", "公告日期", "月份", "snapshot_date", "time", "asof",
+)
+
+
+@lru_cache(maxsize=8192)
+def _parse_health_date(val):
+    """Parse common date formats (YYYY-MM-DD, YYYYMMDD, YYYY-MM, YYYYMM) into a date."""
+    import calendar
+    from datetime import date as _date, datetime as _dt
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s or s.lower() in ("nan", "none", "nat"):
+        return None
+    if s.endswith(".0") and s[:-2].isdigit():
+        s = s[:-2]
+    month = re.fullmatch(r"(\d{4})年(\d{1,2})月份?", s)
+    if month:
+        s = month[1]+month[2].zfill(2)
+    digits = s.replace("-", "").replace("/", "")
+    if len(digits) >= 8 and digits[:8].isdigit():
+        try:
+            return _dt.strptime(digits[:8], "%Y%m%d").date()
+        except ValueError:
+            return None
+    if len(digits) == 6 and digits.isdigit():
+        try:
+            y, m = int(digits[:4]), int(digits[4:6])
+            if 1900 <= y <= 2100 and 1 <= m <= 12:
+                return _date(y, m, calendar.monthrange(y, m)[1])
+        except ValueError:
+            return None
+    return None
+
+
+def _inspect_csv_data_date(fpath, recipe=None):
+    st = fpath.stat()
+    col = ((recipe or {}).get("fetch") or {}).get("date_col")
+    return _cached_date_probe(fpath, st.st_ino, st.st_mtime_ns, st.st_size, str(col or ""))
+
+
+@lru_cache(maxsize=512)
+def _cached_date_probe(fpath, inode, modified_ns, size, fetch_dcol):
+    """Return (has_date_col, latest_date_or_None) for a CSV file in O(1) memory for large files."""
+    import csv as _csv
+    import io as _io
+    try:
+        with fpath.open("r", encoding="utf-8-sig", errors="replace", newline="") as f:
+            header = next(_csv.reader(f), [])
+    except Exception:  # noqa: BLE001
+        return False, None
+    if not header:
+        return False, None
+    candidates = []
+    if fetch_dcol:
+        candidates.append(str(fetch_dcol))
+    candidates.extend(_HEALTH_DATE_COLS)
+    col = next((c for c in candidates if c in header), None)
+    if col is None:
+        return False, None
+    idx = header.index(col)
+    max_dt = None
+    try:
+        size = fpath.stat().st_size
+        if size <= 8 * 1024 * 1024:
+            with fpath.open("r", encoding="utf-8-sig", errors="replace", newline="") as f:
+                rdr = _csv.reader(f)
+                next(rdr, None)
+                for row in rdr:
+                    if idx < len(row):
+                        d = _parse_health_date(row[idx])
+                        if d is not None and (max_dt is None or d > max_dt):
+                            max_dt = d
+        else:
+            with fpath.open("rb") as fb:
+                head_lines = []
+                for _ in range(25):
+                    line = fb.readline()
+                    if not line:
+                        break
+                    head_lines.append(line)
+                fb.seek(max(0, size - 65536))
+                tail_bytes = fb.read()
+            lines = head_lines[1:] + tail_bytes.splitlines()[1:]
+            for raw in lines:
+                try:
+                    row = next(_csv.reader(_io.StringIO(raw.decode("utf-8-sig", errors="replace"))))
+                except Exception:  # noqa: BLE001
+                    continue
+                if idx < len(row):
+                    d = _parse_health_date(row[idx])
+                    if d is not None and (max_dt is None or d > max_dt):
+                        max_dt = d
+    except Exception:  # noqa: BLE001
+        return True, None
+    return True, max_dt
 
 
 # ---- Health ----
@@ -392,11 +511,24 @@ def health_data(
     include_non_active: bool = Query(False, description="是否将 frozen/archived/deprecated 纳入过期与空表告警"),
 ):
     """Data quality report with unified 5-tier lifecycle filtering."""
+    import time as _time
+    from datetime import date as _date
     from fmdata.config import STORE_DIR
-    from fmdata.lifecycle import resolve_lifecycle
+    from fmdata.lifecycle import max_age_days_for, resolve_lifecycle
 
     datasets = list_datasets()
     recipes = load_all_recipes()
+    # Overlay unregistered recipes so active/external recipes without registry entries are not silently skipped
+    for rname, rmeta in recipes.items():
+        if rname not in datasets:
+            datasets[rname] = {
+                "file": rmeta.get("file", ""),
+                "category": rmeta.get("category", ""),
+                "source": rmeta.get("source", ""),
+                "update_freq": rmeta.get("update_freq", ""),
+                "rows": 0,
+                "recipe": rmeta,
+            }
 
     empty = []
     stale_or_unknown = []
@@ -404,6 +536,8 @@ def health_data(
     by_lifecycle: dict[str, int] = {}
     deprecated_list = []
     total = 0
+    today = _date.today()
+    sampled = []
 
     for name, ds in datasets.items():
         if category and ds.get("category") != category:
@@ -420,43 +554,88 @@ def health_data(
         if not monitored:
             continue
 
+        freq = str((recipe or {}).get("update_freq") or ds.get("update_freq") or "").strip().lower()
+        if tier == "active" and freq in ("on_demand", "ondemand"):
+            continue
+
         # File missing on disk
         file_rel = (recipe or {}).get("file") or ds.get("file", "")
         fpath = STORE_DIR / file_rel if file_rel else None
-        if file_rel and fpath is not None and not fpath.exists():
+        if not file_rel or fpath is None or not fpath.exists():
             file_missing.append({"name": name, "file": file_rel, "lifecycle": tier})
             continue
 
-        if not ds.get("rows"):
-            is_empty = True
-            if file_rel and fpath is not None and fpath.is_file() and fpath.suffix == ".csv":
+        effective_mtime = None
+        if fpath.is_dir():
+            subfiles = [p for p in fpath.iterdir() if p.is_file()]
+            if not subfiles:
+                empty.append({"name": name, "category": ds.get("category", ""), "lifecycle": tier, "has_recipe": bool(recipe)})
+                continue
+            effective_mtime = max(p.stat().st_mtime for p in subfiles)
+        elif fpath.is_file():
+            fsize = fpath.stat().st_size
+            if fsize == 0:
+                empty.append({"name": name, "category": ds.get("category", ""), "lifecycle": tier, "has_recipe": bool(recipe)})
+                continue
+            if fpath.suffix == ".csv" and (not ds.get("rows") or fsize < 4096):
                 with fpath.open("rb") as stream:
                     next(stream, None)
                     is_empty = not next(stream, None)
-            if is_empty:
-                empty.append({"name": name, "category": ds.get("category", ""), "lifecycle": tier, "has_recipe": bool(recipe)})
+                if is_empty:
+                    empty.append({"name": name, "category": ds.get("category", ""), "lifecycle": tier, "has_recipe": bool(recipe)})
+                    continue
+            effective_mtime = fpath.stat().st_mtime
+
+        # Freshness check: NEVER treat an external or scheduled active dataset as healthy merely because the file exists.
+        max_age_days = max_age_days_for(tier, recipe, ds)
+        if effective_mtime is not None and max_age_days is not None:
+            age_days = (_time.time() - effective_mtime) / 86400.0
+            if age_days > max_age_days:
+                stale_or_unknown.append({
+                    "name": name,
+                    "category": ds.get("category", ""),
+                    "lifecycle": tier,
+                    "reason": f"file_mtime_stale ({age_days:.1f}d > {max_age_days:.0f}d)",
+                })
                 continue
 
-        # Freshness check: prefer actual disk mtime over static registry last_updated
-        import time as _time
-        freq = str((recipe or {}).get("update_freq") or ds.get("update_freq") or "").lower()
-        max_age_days = {"daily": 7, "weekly": 16, "monthly": 45}.get(freq)
-        if fpath is not None and fpath.is_file():
-            if max_age_days is not None:
-                age_days = (_time.time() - fpath.stat().st_mtime) / 86400.0
-                if age_days > max_age_days:
-                    stale_or_unknown.append({
-                        "name": name,
-                        "category": ds.get("category", ""),
-                        "lifecycle": tier,
-                        "reason": f"file_mtime_stale ({age_days:.1f}d > {max_age_days}d)",
-                    })
+            # Also verify actual content date inside CSV (catches re-touched / re-synced stale files)
+            if fpath.is_file() and fpath.suffix == ".csv":
+                has_dcol, latest_dt = _inspect_csv_data_date(fpath, recipe)
+                if has_dcol:
+                    if fsize > 8 * 1024 * 1024:
+                        sampled.append(name)
+                    if latest_dt is None:
+                        stale_or_unknown.append({
+                            "name": name,
+                            "category": ds.get("category", ""),
+                            "lifecycle": tier,
+                            "reason": "unparseable_data_date",
+                        })
+                        continue
+                    data_age_days = (today - latest_dt).days
+                    if freq == "monthly":
+                        data_max_age = max(max_age_days, 60.0)
+                    elif freq == "quarterly":
+                        data_max_age = max(max_age_days, 150.0)
+                    else:
+                        data_max_age = max_age_days
+                    if data_age_days > data_max_age:
+                        stale_or_unknown.append({
+                            "name": name,
+                            "category": ds.get("category", ""),
+                            "lifecycle": tier,
+                            "reason": f"data_date_stale ({latest_dt.isoformat()} lags {data_age_days}d > {data_max_age:.0f}d)",
+                        })
+                        continue
         elif recipe and not ds.get("last_updated"):
             stale_or_unknown.append({"name": name, "category": ds.get("category", ""), "lifecycle": tier, "reason": "never_fetched"})
 
     return {
         "total_datasets": total,
         "by_lifecycle": by_lifecycle,
+        "sampled_date_datasets": sampled,
+        "date_check_note": "CSV files over 8 MiB use head/tail sampling; file dates do not certify PIT or completeness.",
         "empty_count": len(empty),
         "stale_count": len(stale_or_unknown),
         "file_missing_count": len(file_missing),
@@ -577,16 +756,21 @@ def get_dataset_data(
 @app.get("/recipes")
 def get_recipes():
     """List all available recipes."""
+    from fmdata.lifecycle import can_fetch_on_demand, resolve_lifecycle
     recipes = load_all_recipes()
-    return {
-        name: {
+    out = {}
+    for name, r in recipes.items():
+        lc = resolve_lifecycle(name, None, r)
+        fetchable, _, _ = can_fetch_on_demand(name, r)
+        out[name] = {
             "source": r.get("source"),
             "category": r.get("category"),
             "description": r.get("description", ""),
             "update_freq": r.get("update_freq", ""),
+            "lifecycle": lc["lifecycle"],
+            "fetchable": fetchable,
         }
-        for name, r in recipes.items()
-    }
+    return out
 
 
 @app.get("/recipes/{name}")
@@ -649,7 +833,7 @@ async def fetch_dataset_endpoint(name: str, request: Request):
         status = result.get("http_status", 502)
         if "allowlist" in msg or "not allowed" in msg:
             status = 403
-        elif msg.startswith("retired:"):
+        elif msg.startswith(("retired:", "deprecated:")):
             status = 410
         elif "timeout" in msg or "timed out" in msg:
             status = 504

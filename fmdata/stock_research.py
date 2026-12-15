@@ -9,6 +9,7 @@ budget; every section fails soft — one broken dataset never aborts a report.
 from __future__ import annotations
 
 import threading
+import math
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
@@ -147,7 +148,7 @@ def _records(frame: pd.DataFrame, n: int = 20, sort_by: str | None = None) -> li
             out[col] = out[col].astype(str).where(out[col].notna(), None)
     if sort_by and sort_by in out.columns:
         out = out.sort_values(sort_by, ascending=False)
-    return out.head(n).where(out.notna(), None).to_dict("records")
+    return out.head(n).astype(object).where(out.head(n).notna(), None).to_dict("records")
 
 
 def _latest(frame: pd.DataFrame, date_col: str) -> pd.DataFrame:
@@ -208,18 +209,247 @@ def _snapshot_blocked(as_of: str) -> dict[str, Any]:
     }
 
 
+def _norm_ymd(val: Any) -> str | None:
+    """Normalize a date-like scalar to YYYYMMDD, or None if invalid/missing."""
+    if val is None:
+        return None
+    try:
+        if pd.isna(val):
+            return None
+    except (TypeError, ValueError):
+        pass
+    if isinstance(val, datetime):
+        return val.strftime("%Y%m%d")
+    if isinstance(val, date):
+        return val.strftime("%Y%m%d")
+    if isinstance(val, (int, float)):
+        s = str(int(val))
+    else:
+        s = str(val).strip()
+        if s.endswith(".0") and s[:-2].isdigit():
+            s = s[:-2]
+        s = s.replace("-", "").replace("/", "")[:8]
+    if len(s) != 8 or not s.isdigit():
+        return None
+    try:
+        datetime.strptime(s, "%Y%m%d")
+    except ValueError:
+        return None
+    return s
+
+
+def _days_between(start_ymd: str | None, end_ymd: str | None) -> int | None:
+    if not start_ymd or not end_ymd:
+        return None
+    try:
+        return (datetime.strptime(end_ymd, "%Y%m%d") - datetime.strptime(start_ymd, "%Y%m%d")).days
+    except ValueError:
+        return None
+
+
 def _staleness_meta(cutoff_val: Any, as_of: str, max_gap_days: int) -> dict[str, Any]:
     if cutoff_val is None or pd.isna(cutoff_val):
-        return {"data_cutoff": None, "stale": True, "stale_reason": "no_data_cutoff"}
-    c_str = str(cutoff_val).replace("-", "").strip()[:8]
-    a_str = as_of.replace("-", "").strip()[:8]
-    if len(c_str) != 8 or not c_str.isdigit() or len(a_str) != 8 or not a_str.isdigit():
-        return {"data_cutoff": str(cutoff_val), "stale": False}
+        return {"data_cutoff": None, "lag_days": None, "stale": True, "stale_reason": "no_data_cutoff"}
+    c_str = _norm_ymd(cutoff_val)
+    a_str = _norm_ymd(as_of)
+    if not c_str or not a_str:
+        return {"data_cutoff": str(cutoff_val), "lag_days": None, "stale": True, "stale_reason": "invalid_date"}
     gap = (datetime.strptime(a_str, "%Y%m%d") - datetime.strptime(c_str, "%Y%m%d")).days
-    out: dict[str, Any] = {"data_cutoff": c_str, "stale": gap > max_gap_days}
+    out: dict[str, Any] = {"data_cutoff": c_str, "lag_days": gap, "stale": gap > max_gap_days}
     if gap > max_gap_days:
         out["stale_reason"] = f"data_cutoff {c_str} lags as_of {a_str} by {gap}d (>{max_gap_days}d)"
     return out
+
+
+def _lookup_stock_master(code: str) -> tuple[dict[str, Any] | None, str | None]:
+    """Resolve stock master record from stock_basic_all (with delisted) + stock_list fallback."""
+    allb = _read_small("stock_basic_all")
+    basic = _read_small("stock_list")
+    if allb.empty and basic.empty:
+        return None, "error"
+    q = code.strip().upper()
+    c6 = q.split(".")[0].zfill(6)
+    rec: dict[str, Any] | None = None
+    if not allb.empty and "ts_code" in allb.columns:
+        hit_all = allb[_code_mask(allb["ts_code"], c6, q)]
+        if not hit_all.empty:
+            rec = _records(hit_all, 1)[0]
+    if not basic.empty and "ts_code" in basic.columns:
+        hit_basic = basic[_code_mask(basic["ts_code"], c6, q)]
+        if not hit_basic.empty:
+            brec = _records(hit_basic, 1)[0]
+            if rec is None:
+                rec = brec
+            else:
+                for k, v in brec.items():
+                    if rec.get(k) is None and v is not None:
+                        rec[k] = v
+    if rec is None:
+        return None, "not_found"
+    return rec, None
+
+
+def _listing_gate(rec: dict[str, Any], as_of: str) -> dict[str, Any] | None:
+    """Return interception payload if stock was not yet listed or already delisted on as_of."""
+    as_of_ymd = _norm_ymd(as_of)
+    list_date = _norm_ymd(rec.get("list_date"))
+    delist_date = _norm_ymd(rec.get("delist_date"))
+    list_status = str(rec.get("list_status") or "").strip().upper()
+    ts = str(rec.get("ts_code") or "")
+
+    if list_date and as_of_ymd and as_of_ymd < list_date:
+        return {
+            "status": "not_listed",
+            "reason": "not_listed_as_of",
+            "list_date": list_date,
+            "delist_date": None,
+            "is_new_stock": False,
+            "days_since_listing": None,
+            "error": f"{ts} 在 {as_of_ymd} 尚未上市 (list_date={list_date})",
+        }
+    if delist_date and as_of_ymd and as_of_ymd >= delist_date:
+        return {
+            "status": "delisted",
+            "reason": "delisted_as_of",
+            "list_date": list_date,
+            "delist_date": delist_date,
+            "is_new_stock": False,
+            "days_since_listing": None,
+            "error": f"{ts} 在 {as_of_ymd} 已退市 (delist_date={delist_date})",
+        }
+    if list_status == "D" and not delist_date:
+        return {
+            "status": "delisted",
+            "reason": "delisted_unknown_date",
+            "list_date": list_date,
+            "delist_date": None,
+            "is_new_stock": False,
+            "days_since_listing": None,
+            "error": f"{ts} 已退市且缺少退市日期，无法确认 {as_of_ymd} 在市状态",
+        }
+    return None
+
+
+def _resolve_name_as_of(
+    ts: str,
+    c6: str,
+    as_of: str,
+    current_name: Any = None,
+) -> tuple[str | None, list[dict[str, Any]], str]:
+    """Resolve effective stock name on as_of using namechange validity intervals.
+
+    For historical as_of dates, never carries in today's name without namechange evidence.
+    """
+    as_of_ymd = _norm_ymd(as_of)
+    historical = _is_historical_as_of(as_of)
+    names = _read_small("namechange")
+    history_records: list[dict[str, Any]] = []
+    if not names.empty and "ts_code" in names.columns and "start_date" in names.columns:
+        nf = names[_code_mask(names["ts_code"], c6, ts)].copy()
+        if not nf.empty and as_of_ymd:
+            nf["_start"] = nf["start_date"].map(_norm_ymd)
+            nf["_end"] = nf["end_date"].map(_norm_ymd) if "end_date" in nf.columns else None
+            nf = nf[nf["_start"].notna() & (nf["_start"] <= as_of_ymd)].sort_values("_start")
+            if not nf.empty:
+                hist_df = nf.copy()
+                if "end_date" in hist_df.columns:
+                    # Mask future rename end_date to avoid lookahead leakage
+                    future_end = hist_df["_end"].notna() & (hist_df["_end"] > as_of_ymd)
+                    hist_df.loc[future_end, "end_date"] = None
+                if "ann_date" in hist_df:
+                    known = hist_df["ann_date"].map(_norm_ymd)
+                    hist_df = hist_df[known.isna() | (known <= as_of_ymd)]
+                    nf = nf.loc[hist_df.index]
+                history_records = _records(hist_df.drop(columns=["_start", "_end"]).tail(8), 8)
+                eff = nf[nf["_end"].isna() | (as_of_ymd <= nf["_end"])]
+                if not eff.empty and "name" in eff.columns:
+                    raw_nm = eff.iloc[-1].get("name")
+                    if raw_nm is not None and not pd.isna(raw_nm) and str(raw_nm).strip():
+                        return str(raw_nm).strip(), history_records, "namechange"
+    if historical:
+        return None, history_records, "unavailable_for_historical_as_of"
+    if current_name is not None and not pd.isna(current_name) and str(current_name).strip():
+        return str(current_name).strip(), history_records, "current_master"
+    return None, history_records, "unavailable"
+
+
+def _compound_ret(frame: pd.DataFrame, window: int) -> float | None:
+    """Compound return (%) over the latest ``window`` rows (frame sorted desc).
+
+    Returns None if fewer than ``window`` rows exist or any pct_chg is missing/invalid.
+    """
+    if "pct_chg" not in frame.columns or len(frame) < window:
+        return None
+    s = pd.to_numeric(frame["pct_chg"].head(window), errors="coerce")
+    if len(s) < window or s.isna().any():
+        return None
+    factors = 1.0 + s / 100.0
+    if not s.map(math.isfinite).all() or (factors < 0).any():
+        return None
+    return round(float((factors.prod() - 1.0) * 100.0), 2)
+
+
+def _table_date_cutoff(df: pd.DataFrame, candidates: tuple[str, ...]) -> str | None:
+    if df is None or df.empty:
+        return None
+    for col in candidates:
+        if col in df.columns:
+            normed = df[col].map(_norm_ymd).dropna()
+            if not normed.empty:
+                return str(normed.max())
+    return None
+
+
+def _snapshot_dataset_freshness(
+    dataset_name: str,
+    df: pd.DataFrame,
+    as_of: str,
+    max_gap_days: int = 45,
+    date_candidates: tuple[str, ...] = (
+        "UPDATE_DATE", "REPORT_DATE", "TRADE_DATE",
+        "update_date", "report_date", "trade_date", "date",
+        "更新日期", "研报日期", "截止日期", "最新评级日期",
+    ),
+) -> dict[str, Any]:
+    """Compute staleness metadata for a current-snapshot dataset (e.g. consensus tables)."""
+    from fmdata.lifecycle import resolve_lifecycle
+    from fmdata.registry import load_recipe
+
+    recipe = None
+    try:
+        recipe = load_recipe(dataset_name)
+    except Exception:  # noqa: BLE001
+        recipe = None
+    lc = resolve_lifecycle(dataset_name, None, recipe) if recipe else {"lifecycle": "unknown"}
+    is_static = (
+        (isinstance(recipe, dict) and str(recipe.get("source") or "").lower() == "static")
+        or lc.get("lifecycle") in ("frozen", "deprecated", "archived")
+        or dataset_name == "analyst_eps_forecast"
+    )
+    cutoff = _table_date_cutoff(df, date_candidates)
+    cutoff_source = "column" if cutoff else None
+    if not cutoff:
+        path = _store_path(dataset_name)
+        if path is not None and path.is_file():
+            cutoff = datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y%m%d")
+            cutoff_source = "file_mtime"
+
+    if cutoff:
+        meta = _staleness_meta(cutoff, as_of, max_gap_days=max_gap_days)
+    else:
+        meta = {"data_cutoff": None, "lag_days": None, "stale": True, "stale_reason": "no_data_cutoff"}
+
+    if cutoff_source:
+        meta["cutoff_source"] = cutoff_source
+    if is_static:
+        meta["static_snapshot"] = True
+        meta["stale"] = True
+        static_msg = f"{dataset_name} is a static/frozen snapshot (not auto-refreshed)"
+        if meta.get("stale_reason"):
+            meta["stale_reason"] = f"{static_msg}; {meta['stale_reason']}"
+        else:
+            meta["stale_reason"] = static_msg
+    return meta
 
 
 def _gfclaw_daily_prices(ts: str, as_of: str) -> pd.DataFrame:
@@ -308,44 +538,65 @@ def _captured_today(capture_ts) -> bool:
 
 
 def _sec_identity(ts: str, c6: str, as_of: str) -> dict[str, Any]:
-    src = ["stock_list", "stock_basic_all", "namechange", "suspend_d"]
-    basic = _read_small("stock_list")
-    row = basic[_code_mask(basic["ts_code"], c6, ts)] if not basic.empty else pd.DataFrame()
-    if row.empty:
-        return _empty(src, f"{ts} not in stock_list")
-    rec = _records(row, 1)[0]
-    allb = _read_small("stock_basic_all")
-    if not allb.empty:
-        extra = allb[_code_mask(allb["ts_code"], c6, ts)]
-        if not extra.empty:
-            for k, v in _records(extra, 1)[0].items():
-                rec.setdefault(k, v)
-    names = _read_small("namechange")
-    if not names.empty:
-        nf = _through(names[_code_mask(names["ts_code"], c6, ts)], "start_date", as_of)
-        rec["name_history"] = _records(nf.sort_values("start_date"), 8) if not nf.empty else []
+    src = ["stock_basic_all", "stock_list", "namechange", "suspend_d"]
+    rec, err = _lookup_stock_master(ts)
+    if rec is None:
+        return _empty(src, f"{ts} not in stock_basic_all/stock_list")
+    gate = _listing_gate(rec, as_of)
+    if gate is not None:
+        return _section(gate["status"], {"ts_code": ts, "as_of": as_of, **gate}, src)
+
+    rec = dict(rec)
+    historical = _is_historical_as_of(as_of)
+    as_of_ymd = _norm_ymd(as_of)
+    list_date = _norm_ymd(rec.get("list_date"))
+    delist_date = _norm_ymd(rec.get("delist_date"))
+
+    resolved_name, name_history, name_source = _resolve_name_as_of(
+        ts, c6, as_of, current_name=rec.get("name"),
+    )
+    rec["name"] = resolved_name
+    rec["name_source"] = name_source
+    rec["name_history"] = name_history
+
     susp = _read_small("suspend_d", usecols=["ts_code", "trade_date", "suspend_timing", "suspend_type"])
     susp_f = _through(susp[_code_mask(susp["ts_code"], c6, ts)], "trade_date", as_of) if not susp.empty else pd.DataFrame()
     rec["recent_suspensions"] = _records(susp_f, 10, "trade_date")
-    list_date = str(rec.get("list_date") or "")
-    ref_day = datetime.strptime(as_of.replace("-", "")[:8], "%Y%m%d").date()
-    rec["days_since_listing"] = (
-        (ref_day - datetime.strptime(list_date, "%Y%m%d").date()).days
-        if list_date and len(list_date) == 8
-        else None
-    )
-    try:
-        profile = _read_small("tech_indicators")
-        p = profile[_code_mask(profile["ts_code"], c6, ts)] if not profile.empty else pd.DataFrame()
-        if not p.empty:
-            rec["concepts"] = str(p.iloc[0].get("concepts", ""))[:200]
-            rec["main_business"] = str(p.iloc[0].get("main_business", ""))[:200]
-            for k in ("board", "is_csi800", "sw_category"):
-                if pd.notna(p.iloc[0].get(k)):
-                    rec[k] = p.iloc[0].get(k)
-    except Exception:  # noqa: BLE001
-        pass
-    return _section("ok", {"profile": rec}, src)
+
+    days = _days_between(list_date, as_of_ymd)
+    rec["days_since_listing"] = days
+    rec["is_new_stock"] = bool(days is not None and 0 <= days < 365)
+
+    note = None
+    if historical:
+        # At historical as_of, stock was listed (passed _listing_gate); do not leak future delisting
+        if delist_date and as_of_ymd and delist_date > as_of_ymd:
+            rec["delist_date"] = None
+            rec["list_status"] = "L"
+        # Never carry in today's static industry/concepts/main_business without as_of evidence
+        pit_ind = _industry_of(ts, c6, as_of)
+        if pit_ind and pit_ind.get("l1_name"):
+            rec["industry"] = pit_ind.get("l1_name")
+            rec["industry_source"] = "sw_industry_pts"
+        else:
+            rec["industry"] = None
+            rec["industry_source"] = "unavailable_for_historical_as_of"
+        for non_pit_key in ("concepts", "main_business", "board", "is_csi800", "sw_category", "cnspell", "act_name", "act_ent_type", "area"):
+            rec.pop(non_pit_key, None)
+        note = "历史时点模式: 名称按 namechange 有效期解析，行业仅用 sw_industry_pts 有效映射，不带入当期名称/行业/概念快照"
+    else:
+        try:
+            profile = _read_small("tech_indicators")
+            p = profile[_code_mask(profile["ts_code"], c6, ts)] if not profile.empty else pd.DataFrame()
+            if not p.empty:
+                rec["concepts"] = str(p.iloc[0].get("concepts", ""))[:200]
+                rec["main_business"] = str(p.iloc[0].get("main_business", ""))[:200]
+                for k in ("board", "is_csi800", "sw_category"):
+                    if pd.notna(p.iloc[0].get(k)):
+                        rec[k] = p.iloc[0].get(k)
+        except Exception:  # noqa: BLE001
+            pass
+    return _section("ok", {"profile": rec}, src, note=note)
 
 
 def _sec_ipo(ts: str, c6: str, as_of: str) -> dict[str, Any]:
@@ -357,6 +608,8 @@ def _sec_ipo(ts: str, c6: str, as_of: str) -> dict[str, Any]:
     if ipo.empty:
         return _empty(src, "stock_ipo dataset empty")
     f = ipo[_code_mask(ipo["ts_code"], c6, ts)]
+    if "ipo_date" in f.columns:
+        f = _through(f, "ipo_date", as_of)
     if f.empty:
         return _empty(src, f"{ts} 不在 2023 以来 IPO 表中(老股或未上市)")
     return _section(
@@ -370,7 +623,31 @@ def _sec_ipo(ts: str, c6: str, as_of: str) -> dict[str, Any]:
 def _sec_financials(ts: str, c6: str, as_of: str) -> dict[str, Any]:
     used_sources: list[str] = []
     out: dict[str, Any] = {}
-    max_ann_dates: list[str] = []
+    group_freshness: dict[str, dict[str, Any]] = {}
+    as_of_ymd = _norm_ymd(as_of)
+
+    def _record_group_freshness(label: str, df: pd.DataFrame, source_name: str, row_count: int) -> None:
+        ann_cutoff = _table_date_cutoff(df, ("ann_date",)) if not df.empty else None
+        end_cutoff = _table_date_cutoff(df, ("end_date",)) if not df.empty else None
+        if row_count == 0:
+            group_freshness[label] = {
+                "source": source_name,
+                "rows": 0,
+                "data_cutoff": None,
+                "latest_end_date": None,
+                "lag_days": None,
+                "stale": True,
+                "stale_reason": "no_data",
+            }
+            return
+        meta = _staleness_meta(ann_cutoff, as_of, max_gap_days=200)
+        group_freshness[label] = {
+            "source": source_name,
+            "rows": row_count,
+            "latest_end_date": end_cutoff,
+            **meta,
+        }
+
     specs = {
         "income": (
             ["ts_code", "end_date", "ann_date", "total_revenue", "revenue", "operate_profit", "n_income", "n_income_attr_p"],
@@ -411,17 +688,19 @@ def _sec_financials(ts: str, c6: str, as_of: str) -> dict[str, Any]:
         try:
             df = _gfclaw_statement(gf_table, ts, as_of, gf_map)
             if not df.empty:
-                used_sources.append(f"gfclaw:{gf_table}")
+                src_name = f"gfclaw:{gf_table}"
             else:
-                used_sources.append(name)
+                src_name = name
                 df = _scan_big(name, lambda ch: _code_mask(ch["ts_code"], c6, ts), usecols=cols, cache_id=ts)
                 df = _through(df, "ann_date", as_of)
-            if not df.empty and "ann_date" in df.columns:
-                max_ann_dates.append(str(df["ann_date"].astype(str).str.replace("-", "", regex=False).str[:8].max()))
+            used_sources.append(src_name)
             df = _latest(df, "ann_date")
-            out[label] = _records(_tail(df, "end_date", 12), 12)
+            recs = _records(_tail(df, "end_date", 12), 12)
+            out[label] = recs
+            _record_group_freshness(label, df, src_name, len(recs))
         except Exception as exc:  # noqa: BLE001
             out[label] = {"error": str(exc)[:200]}
+            group_freshness[label] = {"source": name, "rows": 0, "data_cutoff": None, "latest_end_date": None, "lag_days": None, "stale": True, "stale_reason": f"error: {str(exc)[:120]}"}
     try:
         used_sources.append("fina_indicator_combined")
         fina = _scan_big(
@@ -431,20 +710,59 @@ def _sec_financials(ts: str, c6: str, as_of: str) -> dict[str, Any]:
             cache_id=ts,
         )
         fina = _through(fina, "ann_date", as_of)
-        out["财务指标"] = _records(_tail(_latest(fina, "ann_date"), "end_date", 12), 12)
+        fina = _latest(fina, "ann_date")
+        recs = _records(_tail(fina, "end_date", 12), 12)
+        out["财务指标"] = recs
+        _record_group_freshness("财务指标", fina, "fina_indicator_combined", len(recs))
     except Exception as exc:  # noqa: BLE001
         out["财务指标"] = {"error": str(exc)[:200]}
+        group_freshness["财务指标"] = {"source": "fina_indicator_combined", "rows": 0, "data_cutoff": None, "latest_end_date": None, "lag_days": None, "stale": True, "stale_reason": f"error: {str(exc)[:120]}"}
     try:
         ext = _read_small("stock_fina_extended",
                           usecols=["ts_code", "end_date", "ann_date", "gross_margin", "netprofit_margin", "q_roe", "ocf_yoy", "op_yoy", "assets_turn"])
         ef = _through(ext[_code_mask(ext["ts_code"], c6, ts)], "ann_date", as_of) if not ext.empty else pd.DataFrame()
-        out["盈利质量扩展"] = _records(_tail(ef, "end_date", 8), 8)
+        ef = _latest(ef, "ann_date")
+        recs = _records(_tail(ef, "end_date", 8), 8)
+        out["盈利质量扩展"] = recs
+        _record_group_freshness("盈利质量扩展", ef, "stock_fina_extended", len(recs))
     except Exception as exc:  # noqa: BLE001
         out["盈利质量扩展"] = {"error": str(exc)[:200]}
+        group_freshness["盈利质量扩展"] = {"source": "stock_fina_extended", "rows": 0, "data_cutoff": None, "latest_end_date": None, "lag_days": None, "stale": True, "stale_reason": f"error: {str(exc)[:120]}"}
     if not any(out.values()):
         return _empty(used_sources, "no statement rows")
-    cutoff = max(max_ann_dates) if max_ann_dates else None
-    out.update(_staleness_meta(cutoff, as_of, max_gap_days=200))
+
+    # Cross-group period lag check: a group lagging the latest published report period (e.g. Q1 indicators vs Q3 statements) is stale
+    populated = {k: v for k, v in group_freshness.items() if v.get("rows", 0) > 0}
+    end_dates = [v["latest_end_date"] for v in populated.values() if v.get("latest_end_date")]
+    max_end_date = max(end_dates) if end_dates else None
+    if max_end_date:
+        for label, g in populated.items():
+            g_end = g.get("latest_end_date")
+            if g_end and g_end < max_end_date:
+                g["stale"] = True
+                period_msg = f"latest_end_date {g_end} lags latest financial period {max_end_date}"
+                if g.get("stale_reason"):
+                    g["stale_reason"] = f"{g['stale_reason']}; {period_msg}"
+                else:
+                    g["stale_reason"] = period_msg
+
+    stale_groups = [k for k, v in populated.items() if v.get("stale")]
+    cutoffs = [v["data_cutoff"] for v in populated.values() if v.get("data_cutoff")]
+    min_cutoff = min(cutoffs) if cutoffs else None
+    max_cutoff = max(cutoffs) if cutoffs else None
+
+    out["group_freshness"] = group_freshness
+    out["data_cutoff"] = min_cutoff
+    out["latest_data_cutoff"] = max_cutoff
+    out["lag_days"] = _days_between(min_cutoff, as_of_ymd)
+    out["stale"] = bool(stale_groups) or (min_cutoff is None)
+    out["stale_groups"] = stale_groups
+    if stale_groups:
+        out["stale_reason"] = "; ".join(
+            f"{k}: {populated[k].get('stale_reason', 'stale')}" for k in stale_groups
+        )
+    elif min_cutoff is None:
+        out["stale_reason"] = "no_data_cutoff"
     return _section("ok", out, used_sources)
 
 
@@ -501,14 +819,21 @@ def _sec_price_volume(ts: str, c6: str, as_of: str) -> dict[str, Any]:
     px = _through(px, "trade_date", as_of)
     if px.empty:
         return _empty(src, f"no daily rows for {ts}")
-    tail250 = _tail(px, "trade_date", 250)
+    px = px.copy()
+    px["_td"] = px["trade_date"].map(_norm_ymd)
+    px = px[px["_td"].notna()].sort_values("_td").drop_duplicates("_td", keep="last")
+    if px.empty:
+        return _empty(src, f"no valid trade_date rows for {ts}")
+    tail250 = px.sort_values("_td", ascending=False).head(250).drop(columns=["_td"])
+    high_s = pd.to_numeric(tail250["high"], errors="coerce").dropna() if "high" in tail250.columns else pd.Series(dtype=float)
+    low_s = pd.to_numeric(tail250["low"], errors="coerce").dropna() if "low" in tail250.columns else pd.Series(dtype=float)
     summary = {
         "latest": _records(tail250, 1)[0],
-        "ret_5d": round(float(tail250["pct_chg"].head(5).sum()), 2),
-        "ret_20d": round(float(tail250["pct_chg"].head(20).sum()), 2),
-        "ret_250d": round(float(tail250["pct_chg"].sum()), 2),
-        "high_250d": float(tail250["high"].max()),
-        "low_250d": float(tail250["low"].min()),
+        "ret_5d": _compound_ret(tail250, 5),
+        "ret_20d": _compound_ret(tail250, 20),
+        "ret_250d": _compound_ret(tail250, 250),
+        "high_250d": float(high_s.max()) if not high_s.empty else None,
+        "low_250d": float(low_s.min()) if not low_s.empty else None,
     }
     tech = _read_small("tech_signals")
     tech_f = tech[_code_mask(tech["ts_code"], c6, ts)] if not tech.empty else pd.DataFrame()
@@ -596,8 +921,9 @@ def _sec_flows(ts: str, c6: str, as_of: str) -> dict[str, Any]:
 def _through(frame, col, as_of):
     if frame.empty or col not in frame:
         return frame.iloc[:0]
+    as_of_ymd = as_of.replace("-", "")[:8]
     vals = frame[col].astype(str).str.replace("-", "", regex=False).str[:8]
-    return frame[vals.str.fullmatch(r"[0-9]{8}") & (vals <= as_of.replace("-", ""))]
+    return frame[vals.str.fullmatch(r"[0-9]{8}") & (vals <= as_of_ymd)]
 
 
 def _industry_members(as_of):
@@ -701,8 +1027,11 @@ def _sec_comps(ts: str, c6: str, as_of: str) -> dict[str, Any]:
             pool = pool.assign(_d=(pool["total_mv"] - float(target_mv)).abs()).nsmallest(9, "_d")
         else:
             pool = pool.nlargest(9, "total_mv")
-        names = _read_small("stock_list", usecols=["ts_code", "name"])
-        nmap = dict(zip(names["ts_code"], names["name"])) if not names.empty else {}
+        if _is_historical_as_of(as_of):
+            nmap = {tc: _resolve_name_as_of(tc, tc.split(".")[0], as_of)[0] for tc in pool.index}
+        else:
+            names = _read_small("stock_list", usecols=["ts_code", "name"])
+            nmap = dict(zip(names["ts_code"], names["name"])) if not names.empty else {}
         med = {
             r["ts_code"]: {
                 "ts_code": r["ts_code"],
@@ -748,6 +1077,7 @@ def _sec_comps(ts: str, c6: str, as_of: str) -> dict[str, Any]:
 def _sec_index_membership(ts: str, c6: str, as_of: str) -> dict[str, Any]:
     src = ["index_weight_000300_full", "index_weight_000905_full", "index_weight_000852_full"]
     out: dict[str, Any] = {}
+    as_of_ymd = _norm_ymd(as_of) or as_of.replace("-", "")[:8]
     for name, label in (
         ("index_weight_000300_full", "沪深300"),
         ("index_weight_000905_full", "中证500"),
@@ -755,49 +1085,122 @@ def _sec_index_membership(ts: str, c6: str, as_of: str) -> dict[str, Any]:
     ):
         try:
             w = _read_small(name, usecols=["con_code", "trade_date", "weight"])
-            f = _through(w[_code_mask(w["con_code"], c6, ts)], "trade_date", as_of) if not w.empty else pd.DataFrame()
-            if f.empty:
-                out[label] = {"member": False}
+            if w.empty or "trade_date" not in w.columns or "con_code" not in w.columns:
+                out[label] = {
+                    "member": None,
+                    "status": "unknown",
+                    "reason": "no_index_cross_section_as_of",
+                    "cross_section_date": None,
+                }
+                continue
+            # First filter FULL index table to <= as_of before matching target stock
+            expected = {"沪深300": 300, "中证500": 500, "中证1000": 1000}[label]
+            # Each source is monthly. Parse only distinct dates, not every constituent.
+            raw = w["trade_date"]
+            days = raw.map({d: _norm_ymd(d) for d in raw.dropna().unique()})
+            w_le = w.loc[days.notna() & (days <= as_of_ymd)].copy()
+            w_le["_d"] = days.loc[w_le.index]
+            if w_le.empty or "weight" not in w_le:
+                out[label] = {"member": None, "status": "unknown",
+                              "reason": "no_index_cross_section_as_of", "cross_section_date": None}
+                continue
+            w_le["_valid"] = (pd.to_numeric(w_le["weight"], errors="coerce").between(0, 100)
+                              & w_le.con_code.notna() & w_le.con_code.ne(""))
+            groups = w_le.groupby("_d")
+            complete = (groups.size().eq(expected)
+                        & groups.con_code.nunique().eq(expected)
+                        & groups["_valid"].all())
+            valid_dates = list(complete[complete].index)
+            if not valid_dates:
+                out[label] = {
+                    "member": None,
+                    "status": "unknown",
+                    "reason": "no_complete_index_cross_section_as_of",
+                    "cross_section_date": None,
+                }
+                continue
+
+            latest_cs_date = valid_dates[-1]
+            latest_cs = w_le[w_le["_d"] == latest_cs_date]
+            hit = latest_cs[_code_mask(latest_cs["con_code"], c6, ts)]
+            if hit.empty:
+                # Historically removed stocks must NOT return old weight or member=True
+                out[label] = {
+                    "member": False,
+                    "cross_section_date": latest_cs_date,
+                }
             else:
-                f = f.sort_values("trade_date")
+                # Contiguous tenure across complete cross-sections ending at latest_cs_date
+                member_dates = set(w_le.loc[w_le["con_code"].isin([ts, c6]), "_d"])
+                since = latest_cs_date
+                for d in reversed(list(complete.index)):
+                    if not complete.at[d]:
+                        break
+                    if d in member_dates:
+                        since = d
+                    else:
+                        break
+                w_vals = (
+                    pd.to_numeric(hit["weight"], errors="coerce").dropna()
+                    if "weight" in hit.columns
+                    else pd.Series(dtype=float)
+                )
+                weight_val = float(w_vals.iloc[-1]) if not w_vals.empty else None
                 out[label] = {
                     "member": True,
-                    "since": str(f["trade_date"].iloc[0]),
-                    "latest": str(f["trade_date"].iloc[-1]),
-                    "weight": float(f["weight"].iloc[-1]),
+                    "since": since,
+                    "latest": latest_cs_date,
+                    "cross_section_date": latest_cs_date,
+                    "weight": weight_val,
                 }
+            if latest_cs_date != complete.index[-1]:
+                out[label].update(stale=True, skipped_incomplete_date=complete.index[-1])
         except Exception as exc:  # noqa: BLE001
             out[label] = {"error": str(exc)[:150]}
-    return _section("ok", out, src, note="全历史成分表, 无幸存者偏差")
+    return _section("ok", out, src, note="按全指数<=as_of最新完整截面匹配，since按连续任期计算，已剔除不返旧权重")
 
 
 def _sec_consensus(ts: str, c6: str, as_of: str) -> dict[str, Any]:
     src = ["analyst_consensus", "analyst_eps_forecast", "consensus_detail", "consensus_history"]
     out: dict[str, Any] = {}
+    group_freshness: dict[str, dict[str, Any]] = {}
     historical = _is_historical_as_of(as_of)
     if historical:
         out["机构评级"] = _snapshot_blocked(as_of)
         out["EPS预测"] = _snapshot_blocked(as_of)
         out["一致预期明细"] = _snapshot_blocked(as_of)
+        for grp_name in ("机构评级", "EPS预测", "一致预期明细"):
+            group_freshness[grp_name] = {
+                "status": "unavailable_for_historical_as_of",
+                "data_cutoff": None,
+                "lag_days": None,
+                "stale": False,
+            }
     else:
         try:
             ac = _read_small("analyst_consensus")
             f = ac[_code_mask(ac["SECURITY_CODE"], c6, ts)] if not ac.empty else pd.DataFrame()
             out["机构评级"] = _records(f, 3)
+            group_freshness["机构评级"] = _snapshot_dataset_freshness("analyst_consensus", f, as_of, max_gap_days=45)
         except Exception as exc:  # noqa: BLE001
             out["机构评级"] = {"error": str(exc)[:200]}
+            group_freshness["机构评级"] = {"stale": True, "stale_reason": f"error: {str(exc)[:120]}"}
         try:
             ef = _read_small("analyst_eps_forecast")
             f = ef[_code_mask(ef["代码"], c6, ts)] if not ef.empty else pd.DataFrame()
             out["EPS预测"] = _records(f, 2)
+            group_freshness["EPS预测"] = _snapshot_dataset_freshness("analyst_eps_forecast", f, as_of, max_gap_days=45)
         except Exception as exc:  # noqa: BLE001
             out["EPS预测"] = {"error": str(exc)[:200]}
+            group_freshness["EPS预测"] = {"stale": True, "stale_reason": f"error: {str(exc)[:120]}"}
         try:
             cd = _read_small("consensus_detail")
             f = cd[_code_mask(cd["SECURITY_CODE"], c6, ts)] if not cd.empty else cd
             out["一致预期明细"] = _records(f, 8)
+            group_freshness["一致预期明细"] = _snapshot_dataset_freshness("consensus_detail", f, as_of, max_gap_days=45)
         except Exception as exc:  # noqa: BLE001
             out["一致预期明细"] = {"error": str(exc)[:200]}
+            group_freshness["一致预期明细"] = {"stale": True, "stale_reason": f"error: {str(exc)[:120]}"}
     try:
         ch = _scan_big(
             "consensus_history",
@@ -810,16 +1213,39 @@ def _sec_consensus(ts: str, c6: str, as_of: str) -> dict[str, Any]:
             ser = ch.sort_values("report_date").groupby("quarter").tail(1).sort_values("quarter").tail(8)
             eps = [None if pd.isna(v) else float(v) for v in ser["eps_mean"]]
             latest_rd = str(ser["report_date"].astype(str).max())
+            traj_meta = _staleness_meta(latest_rd, as_of, max_gap_days=120)
             out["EPS预期修正轨迹"] = {
                 "quarters": ser["quarter"].tolist(),
                 "eps_mean": eps,
                 "latest_report_date": latest_rd,
                 "eps_mean_3q_change": round(eps[-1] - eps[-4], 3) if len(eps) >= 4 and eps[-1] is not None and eps[-4] is not None else None,
+                **traj_meta,
                 "note": "按 report_date <= as_of 点时过滤，同一 quarter 取不晚于 as_of 的最新报告",
             }
-            out["data_cutoff"] = latest_rd.replace("-", "")[:8]
+            group_freshness["EPS预期修正轨迹"] = traj_meta
+            out["data_cutoff"] = traj_meta["data_cutoff"]
+        else:
+            group_freshness["EPS预期修正轨迹"] = {
+                "data_cutoff": None,
+                "lag_days": None,
+                "stale": True,
+                "stale_reason": "no_data_cutoff",
+            }
     except Exception as exc:  # noqa: BLE001
         out["EPS预期修正轨迹"] = {"error": str(exc)[:200]}
+        group_freshness["EPS预期修正轨迹"] = {"stale": True, "stale_reason": f"error: {str(exc)[:120]}"}
+
+    out["group_freshness"] = group_freshness
+    stale_groups = [
+        k for k, v in group_freshness.items()
+        if isinstance(v, dict) and v.get("stale")
+    ]
+    out["stale"] = bool(stale_groups)
+    out["stale_groups"] = stale_groups
+    if stale_groups:
+        out["stale_reason"] = "; ".join(
+            f"{k}: {group_freshness[k].get('stale_reason', 'stale')}" for k in stale_groups
+        )
     return _section("ok", out, src)
 
 
@@ -1007,24 +1433,25 @@ def _sec_hot_topics(ts: str, c6: str, as_of: str, name: str = "") -> dict[str, A
     except Exception as exc:  # noqa: BLE001
         out["互动易热度"] = {"error": str(exc)[:200]}
     hits = []
-    try:
-        for ds, cols in (("news_market", ["title", "description"]), ("rss_finance", ["title", "summary"])):
-            nd = _read_small(ds)
-            if nd.empty:
-                continue
-            if "publishedAt" in nd.columns:
-                nd = _through(nd, "publishedAt", as_of)
-            if nd.empty:
-                continue
-            mask = pd.Series(False, index=nd.index)
-            for c in cols:
-                if c in nd.columns:
-                    mask |= nd[c].astype(str).str.contains(name, regex=False, na=False)
-            for _, r in nd[mask].head(3).iterrows():
-                hits.append({"source": ds, "date": str(r.get("publishedAt", ""))[:10],
-                             "title": str(r.get("title", ""))[:100]})
-    except Exception as exc:  # noqa: BLE001
-        out["news_error"] = str(exc)[:150]
+    if name:
+        try:
+            for ds, cols in (("news_market", ["title", "description"]), ("rss_finance", ["title", "summary"])):
+                nd = _read_small(ds)
+                if nd.empty:
+                    continue
+                if "publishedAt" in nd.columns:
+                    nd = _through(nd, "publishedAt", as_of)
+                if nd.empty:
+                    continue
+                mask = pd.Series(False, index=nd.index)
+                for c in cols:
+                    if c in nd.columns:
+                        mask |= nd[c].astype(str).str.contains(name, regex=False, na=False)
+                for _, r in nd[mask].head(3).iterrows():
+                    hits.append({"source": ds, "date": str(r.get("publishedAt", ""))[:10],
+                                 "title": str(r.get("title", ""))[:100]})
+        except Exception as exc:  # noqa: BLE001
+            out["news_error"] = str(exc)[:150]
     out["新闻命中"] = hits if hits else {"note": "本地新闻表(155条,英文/36kr源)未命中; 全量舆情用妙想查"}
     return _section("ok", out, src)
 
@@ -1093,20 +1520,34 @@ def build_stock_report(
 ) -> dict[str, Any]:
     """Resolve ``code`` and fan out across sections; never raises on data errors."""
     as_of = as_of or date.today().isoformat()
-    basic = _read_small("stock_list")
-    if basic.empty:
-        return {"status": "error", "error": "stock_list unavailable"}
-    q = code.strip().upper()
-    hit = basic[_code_mask(basic["ts_code"], q.split(".")[0].zfill(6), q)]
-    if hit.empty:
-        return {"status": "not_found", "error": f"{code} 未通过标的验证 (stock_list)", "hint": "GET /validate?codes=" + code}
-    rec = hit.iloc[0]
+    rec, err = _lookup_stock_master(code)
+    if err == "error":
+        return {"status": "error", "error": "stock_basic_all/stock_list unavailable"}
+    if err == "not_found" or rec is None:
+        return {"status": "not_found", "error": f"{code} 未通过标的验证 (stock_basic_all/stock_list)", "hint": "GET /validate?codes=" + code}
     ts = str(rec["ts_code"])
     c6 = ts.split(".")[0]
+    gate = _listing_gate(rec, as_of)
+    if gate is not None:
+        return {
+            "status": gate["status"],
+            "code": ts,
+            "name": None,
+            "as_of": as_of,
+            "list_date": gate["list_date"],
+            "delist_date": gate["delist_date"],
+            "is_new_stock": False,
+            "days_since_listing": None,
+            "reason": gate["reason"],
+            "error": gate["error"],
+            "generated_at": datetime.now().isoformat(timespec="seconds"),
+        }
+
+    resolved_name, _, _ = _resolve_name_as_of(ts, c6, as_of, current_name=rec.get("name"))
     wanted = [s for s in (sections or SECTION_ORDER) if s in SECTION_ORDER]
     report: dict[str, Any] = {
         "code": ts,
-        "name": str(rec.get("name", "")),
+        "name": resolved_name,
         "as_of": as_of,
         "generated_at": datetime.now().isoformat(timespec="seconds"),
     }
@@ -1129,14 +1570,9 @@ def build_stock_report(
         "events": _sec_events,
         "factors": _sec_factors,
     }
-    list_date = str(rec.get("list_date") or "")
-    try:
-        ref_d = datetime.strptime(as_of.replace("-", "")[:8], "%Y%m%d").date()
-        days = (ref_d - datetime.strptime(list_date, "%Y%m%d").date()).days if list_date else None
-    except ValueError:
-        days = None
-    report["is_new_stock"] = bool(days is not None and days < 365)
-    stock_name = str(rec.get("name", ""))
+    days = _days_between(_norm_ymd(rec.get("list_date")), _norm_ymd(as_of))
+    report["is_new_stock"] = bool(days is not None and 0 <= days < 365)
+    stock_name = resolved_name or ""
     builders["announcements"] = lambda ts, c6, as_of: _sec_announcements(ts, c6, as_of, stock_name)
     builders["hot_topics"] = lambda ts, c6, as_of: _sec_hot_topics(ts, c6, as_of, stock_name)
     for name in wanted:

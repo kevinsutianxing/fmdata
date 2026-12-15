@@ -17,6 +17,8 @@ _FROZEN_PREFIXES = ("equity_etf_",)
 _FROZEN_NAMES = {"etf_master", "etf_monthly_aum"}
 
 EXTERNAL_SOURCES = {"soochow_mcp", "htsc_mcp"}
+_EXTERNAL_PREFIXES = ("citic_ai_",)
+EXTERNAL_NO_FETCH_NAMES = {"moomoo_iv_history"}
 EXTERNAL_NAMES = {
     "sw_tech_screen",
     "ashare_index_brief",
@@ -31,7 +33,19 @@ EXTERNAL_NAMES = {
     "sw_market_sentiment",
     "sw_sentiment_timing_daily",
     "sw_sentiment_timing_weekly",
+    "citic_ai_bonds",
+    "citic_ai_credit",
+    "citic_ai_series_long",
+    "citic_ai_series_meta",
 }
+
+FREQ_MAX_AGE_DAYS = {
+    "daily": 7,
+    "weekly": 16,
+    "monthly": 45,
+    "quarterly": 120,
+}
+DEFAULT_EXTERNAL_MAX_AGE_DAYS = 30
 
 
 def resolve_lifecycle(name: str, ds: dict[str, Any] | None = None, recipe: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -68,6 +82,7 @@ def resolve_lifecycle(name: str, ds: dict[str, Any] | None = None, recipe: dict[
         tier = "archived"
     elif (
         name in EXTERNAL_NAMES
+        or name.startswith(_EXTERNAL_PREFIXES)
         or str(recipe.get("source") or ds.get("source") or "") in EXTERNAL_SOURCES
     ):
         tier = "external"
@@ -79,7 +94,7 @@ def resolve_lifecycle(name: str, ds: dict[str, Any] | None = None, recipe: dict[
         or name in _FROZEN_NAMES
     ):
         tier = "frozen"
-    elif recipe or str(ds.get("update_freq") or "").lower() in ("daily", "weekly", "monthly"):
+    elif recipe or str(ds.get("update_freq") or "").lower() in ("daily", "weekly", "monthly", "quarterly"):
         tier = "active"
     else:
         tier = "archived"
@@ -92,3 +107,78 @@ def resolve_lifecycle(name: str, ds: dict[str, Any] | None = None, recipe: dict[
     if recipe.get("external_producer"):
         meta["external_producer"] = str(recipe["external_producer"])
     return meta
+
+
+def can_fetch_on_demand(
+    name: str,
+    recipe: dict[str, Any] | None = None,
+    ds: dict[str, Any] | None = None,
+) -> tuple[bool, str, int]:
+    """Check whether explicit on-demand ``POST /fetch/{name}`` is allowed.
+
+    Blocks retired/deprecated recipes (410) and non-local/non-fetchable external or
+    manual-only sources such as moomoo_iv_history, soochow_mcp, htsc_mcp, and static
+    external feeds like citic_ai_* (409), while preserving on-demand fetch capability
+    for allowlisted external cron recipes (e.g. cboe_historical, gfclaw_warehouse).
+    """
+    if not recipe:
+        return False, f"no recipe for '{name}'", 404
+    if recipe.get("retired"):
+        return False, f"RETIRED: {recipe['retired']}", 410
+    lc = resolve_lifecycle(name, ds, recipe)
+    if lc["lifecycle"] == "deprecated":
+        return False, f"DEPRECATED: {lc.get('reason') or name}", 410
+    if recipe.get("manual_only"):
+        return False, str(recipe["manual_only"]), 409
+    source = str(recipe.get("source") or (ds or {}).get("source") or "").strip().lower()
+    if source in EXTERNAL_SOURCES:
+        return False, f"external source '{source}' is refreshed by dedicated cron; do not trigger /fetch", 409
+    if name in EXTERNAL_NO_FETCH_NAMES:
+        return False, f"{name} is produced externally and synced to local store; do not trigger local /fetch", 409
+    if source == "static":
+        return False, f"static dataset '{name}' cannot be refreshed via /fetch", 409
+    return True, "", 200
+
+
+def should_auto_fetch(
+    name: str,
+    recipe: dict[str, Any] | None = None,
+    ds: dict[str, Any] | None = None,
+) -> bool:
+    """Return True iff batch auto-refresh (e.g. ``fetch_stale``) should touch this dataset."""
+    if not recipe:
+        return False
+    ok, _, _ = can_fetch_on_demand(name, recipe, ds)
+    if not ok:
+        return False
+    lc = resolve_lifecycle(name, ds, recipe)
+    if lc["lifecycle"] != "active":
+        return False
+    freq = str(recipe.get("update_freq") or (ds or {}).get("update_freq") or "").strip().lower()
+    if freq in ("on_demand", "ondemand", "manual", "static", "monthly_manual", "frozen"):
+        return False
+    return True
+
+
+def max_age_days_for(
+    tier: str,
+    recipe: dict[str, Any] | None = None,
+    ds: dict[str, Any] | None = None,
+) -> float | None:
+    """Resolve freshness SLA (days) for active/external monitoring in /health/data."""
+    raw = (recipe or {}).get("max_age_days")
+    if raw is None and isinstance(ds, dict):
+        raw = ds.get("max_age_days")
+    if raw is not None:
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            pass
+    freq = str((recipe or {}).get("update_freq") or (ds or {}).get("update_freq") or "").strip().lower()
+    if freq in FREQ_MAX_AGE_DAYS:
+        return float(FREQ_MAX_AGE_DAYS[freq])
+    if tier == "external":
+        return float(DEFAULT_EXTERNAL_MAX_AGE_DAYS)
+    if tier == "active" and freq not in ("on_demand", "ondemand"):
+        return float(DEFAULT_EXTERNAL_MAX_AGE_DAYS)
+    return None

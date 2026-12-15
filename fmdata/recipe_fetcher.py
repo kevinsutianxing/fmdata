@@ -461,19 +461,32 @@ class _WestockMcpClient:
         raise RuntimeError(f"westock MCP 响应无 data: 行: {resp.content[:120]!r}")
 
 
+def _lifecycle_mod():
+    try:
+        from fmdata import lifecycle as lc_mod
+        return lc_mod
+    except Exception:  # noqa: BLE001
+        import importlib.util
+        lc_path = Path(__file__).with_name("lifecycle.py")
+        spec = importlib.util.spec_from_file_location("_fmdata_lifecycle_fallback", lc_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+
 class RecipeFetcher:
     """Execute recipes to fetch or update datasets on-demand."""
 
     def fetch(self, recipe: dict, *, _isolated=False) -> dict:
         """Execute a recipe and save the result. Returns status dict."""
-        # 2026-11-25: 已退役数据集禁止再抓（防再生成残根文件，如历史上 62 字节的 sw_factor_value.csv）
-        if recipe.get("retired"):
-            return {"status": "error", "message": f"RETIRED: {recipe['retired']}"}
-        if recipe.get("manual_only"):
-            return {"status": "error", "http_status": 409, "message": recipe["manual_only"]}
+        name = recipe.get("name", "unknown")
+        # 2026-11-25 / 2026-12-15: 统一守卫——已退役/弃用禁抓(410)，manual_only/moomoo/东吴/华泰/static外部源禁误刷(409)，
+        # 保留 allowlisted external 配方（如 cboe_historical/gfclaw_warehouse）的按需 /fetch 能力。
+        ok_fetch, block_msg, block_status = _lifecycle_mod().can_fetch_on_demand(name, recipe)
+        if not ok_fetch:
+            return {"status": "error", "http_status": block_status, "message": block_msg}
         source = recipe.get("source", "unknown")
         fetch_cfg = recipe.get("fetch", {})
-        name = recipe.get("name", "unknown")
         needs_proxy = (fetch_cfg.get("proxy") == "qg" or source == "akshare") and fetch_cfg.get("proxy") != "direct"
 
         try:
@@ -1099,19 +1112,23 @@ def fetch_dataset(name: str, params_override: dict | None = None) -> dict:
 
 
 def fetch_stale(max_age_hours: int = 24) -> list:
-    """Fetch all datasets that are stale (older than max_age_hours)."""
+    """Fetch all active scheduled datasets that are stale (older than max_age_hours)."""
     from fmdata.registry import list_datasets
 
+    lc_mod = _lifecycle_mod()
     results = []
     datasets = list_datasets()
     now = datetime.now()
 
     for name, ds in datasets.items():
-        # 2026-12-14(B3) 修: 同时跳过 "on_demand" 与 "ondemand" 两种拼法(历史数据集两种都有)
+        # 2026-12-14(B3) / 2026-12-15: 跳过 on_demand/ondemand、external(moomoo/东吴/华泰/citic_ai/cboe等)、
+        # frozen/deprecated/archived、manual_only、retired 与 static 配方，防止批量刷新误触发外部源。
         if ds.get("update_freq") in ("on_demand", "ondemand"):
             continue
         recipe = ds.get("recipe")
         if not recipe:
+            continue
+        if not lc_mod.should_auto_fetch(name, recipe, ds):
             continue
 
         last = ds.get("last_updated")

@@ -706,6 +706,18 @@ def _recipe_retired(name):
         return False
 
 
+def _recipe_external_or_manual(name):
+    """配方 yaml 顶层是否声明 lifecycle: external 或 manual_only:。"""
+    try:
+        with open(os.path.join(HOME, "fmdata", "store", "recipes", f"{name}.yaml")) as f:
+            return any(
+                re.match(r"^(?:lifecycle:\s*external\b|manual_only:\s*\S)", line)
+                for line in f
+            )
+    except OSError:
+        return False
+
+
 def refresh_recipes(force=False):
     """刷新需要更新的 recipe（按 update_freq 分频，避免 weekly/monthly 每夜重复重抓）
 
@@ -750,7 +762,13 @@ def refresh_recipes(force=False):
         # 专属 cron 维护的放最前判断（不受分频门影响，避免每周/每月窗口期漏跳再报错）
         # 2026-11-21: +htsc_mcp——4 个华泰宏观/情绪/港股 recipe 由周二 08:27 fetch_htsc_mcp.py
         # cron 唯一写入(append-only 冻结)；source 不在 /fetch 分发表，治理直刷必 502(unknown source)
-        if info.get("source") in ("soochow_mcp", "htsc_mcp") or name in EXTERNALLY_REFRESHED_BY_CRON:
+        if (
+            info.get("source") in ("soochow_mcp", "htsc_mcp")
+            or info.get("lifecycle") == "external"
+            or name in EXTERNALLY_REFRESHED_BY_CRON
+            or name.startswith("citic_ai_")
+            or _recipe_external_or_manual(name)
+        ):
             skipped_external += 1
             continue
 

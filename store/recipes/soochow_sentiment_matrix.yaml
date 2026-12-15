@@ -9,3 +9,5 @@ file: data/soochow/soochow_sentiment_matrix.csv
 name: soochow_sentiment_matrix
 source: soochow_mcp
 update_freq: daily
+lifecycle: external
+external_producer: dedicated soochow_mcp cron (fetch_soochow_mcp.py; do not trigger /fetch)

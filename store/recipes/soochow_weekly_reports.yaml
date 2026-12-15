@@ -9,3 +9,5 @@ file: data/soochow/soochow_weekly_reports.csv
 name: soochow_weekly_reports
 source: soochow_mcp
 update_freq: weekly
+lifecycle: external
+external_producer: dedicated soochow_mcp cron (fetch_soochow_mcp.py; do not trigger /fetch)

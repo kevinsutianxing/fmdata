@@ -9,3 +9,5 @@ file: data/soochow/soochow_macro_model.csv
 name: soochow_macro_model
 source: soochow_mcp
 update_freq: monthly
+lifecycle: external
+external_producer: dedicated soochow_mcp cron (fetch_soochow_mcp.py; do not trigger /fetch)

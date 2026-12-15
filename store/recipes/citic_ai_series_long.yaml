@@ -4,6 +4,10 @@ description: '中信前瞻海外AI产业链库·全量155序列长表(key,date,v
 fetch:
   func: static
   params: {}
-file: market/citic_ai_series_long.csv
+file: data/citic/citic_ai_series_long.csv
 name: citic_ai_series_long
 source: static
+lifecycle: external
+external_producer: SZ81 fetch_citic_ai_chain.py cron
+update_freq: daily
+manual_only: managed by the dedicated CITIC daily sync
