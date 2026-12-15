@@ -9,3 +9,4 @@ fetch:
   func: agent
   command: "python3 /home/ubuntu/moomoo-opend/fetch_iv_history.py"
   timeout: 600
+retired: missing upstream script

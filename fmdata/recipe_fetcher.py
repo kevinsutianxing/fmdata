@@ -1,5 +1,7 @@
 """Recipe-based on-demand data fetching with proxy support."""
 import json
+import threading
+import uuid
 import logging
 import os
 import re
@@ -21,6 +23,10 @@ logger = logging.getLogger("fmdata.recipe_fetcher")
 # Only these scripts can be executed by agent recipes.
 # Maps script alias → absolute path.
 AGENT_SCRIPT_ALLOWLIST = {
+    "fetch_cboe_historical": str(Path(STORE_DIR) / "scripts/fetch_cboe_historical.py"),
+    "fetch_trading_calendar": str(Path(STORE_DIR) / "scripts/fetch_trading_calendar.py"),
+    "fetch_dxy_index": str(Path(STORE_DIR) / "scripts/fetch_dxy_index.py"),
+    "fetch_us_equity_kline_westock": str(Path(STORE_DIR).parent / "scripts/fetch_us_equity_kline_westock.py"),
     "fmdata_gvrm_prices": "/data/fmdata/scripts/fmdata_gvrm_prices.py",
     "fmdata_gvrm_north": "/data/fmdata/scripts/fmdata_gvrm_north.py",
     "refresh_sw_daily_full": "/home/ubuntu/fmdata/scripts/refresh_sw_daily_full.py",
@@ -138,7 +144,15 @@ def _qg_usage_log(event, pool, extra=""):
         pass  # 计数日志绝不影响取数主路径
 
 
+_pool_lock = threading.RLock()
+
+
 def _qg_ip_failed():
+    with _pool_lock:
+        _invalidate_proxy()
+
+
+def _invalidate_proxy():
     """标记粘性 IP 失效(代理连不上/被目标站拒),下次 _get_qg_proxy 抽新。"""
     if _QG_IP_CACHE["url"]:
         _qg_usage_log("invalidate", _QG_IP_CACHE["pool"] or "?",
@@ -147,6 +161,11 @@ def _qg_ip_failed():
 
 
 def _get_qg_proxy(force_new=False):
+    with _pool_lock:
+        return _pull_proxy(force_new)
+
+
+def _pull_proxy(force_new=False):
     """Fetch a QG proxy URL from dual pools with fallback.
     Tries pool 0 (primary, env-configured) then pool 1 (kevinsu fallback).
     2026-10-27 粘性复用: 缓存 IP 未过期且未失效时直接返回(0 消耗),仅 force_new/
@@ -235,14 +254,16 @@ def eastmoney_get(url, params, max_tries=8, timeout=12, backoff=0.15):
         if not p:
             _t.sleep(1)
             continue
-        _set_requests_proxy(p)
+        session = _rq.Session()
+        session.trust_env = False
+        session.proxies.update(http=p, https=p)
         try:
-            return _rq.Session().get(url, params=params, timeout=timeout).json()
+            return session.get(url, params=params, timeout=timeout).json()
         except Exception:
             pass  # 443 没取到: 同一个出口 IP 上再试 80
         if twin:
             try:
-                js = _rq.Session().get(twin, params=params, timeout=timeout).json()
+                js = session.get(twin, params=params, timeout=timeout).json()
                 _qg_usage_log("http_fallback", _QG_IP_CACHE["pool"] or "?")
                 return js
             except Exception:
@@ -335,110 +356,6 @@ class _SwMcpClient:
 
 
 def westock_renew_token() -> str:
-    """用 .env 里的 fskey 登录会话重铸 StockBuddy access_token(~100h,无 refresh_token)。
-
-    fskey 失效(返回空串)→ 需人工重授权:浏览器开 authorize 链接登录后,
-    从地址栏/重定向 URL 里把 openid+fskey 抄回 .env(2026-11-09 首接流程)。
-    成功则更新 os.environ + 回写 .env(保 600)。幂等,可被 401 懒触发/cron 调用。
-    """
-    import base64 as _b64
-    import hashlib as _hl
-    import secrets as _sec
-    import requests as _rq
-    from urllib.parse import urlencode
-    from fmdata.config import FMDATA_DIR
-
-    cid = os.environ.get("WESTOCK_CLIENT_ID", "")
-    fskey = os.environ.get("WESTOCK_FSKEY", "")
-    openid = os.environ.get("WESTOCK_OPENID", "")
-    ru = "workbuddy://workbuddy/mcp/connector:fmdata/oauth/callback"
-    if not (cid and fskey and openid):
-        logger.warning("westock 续期缺 WESTOCK_CLIENT_ID/FSKEY/OPENID")
-        return ""
-    verifier = _sec.token_urlsafe(64)[:128]
-    challenge = _b64.urlsafe_b64encode(_hl.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
-    state = _sec.token_urlsafe(8)
-    auth = "https://stockbuddy.qq.com/cgi/cgi-bin/openai/mcp/oauth/authorize?" + urlencode({
-        "response_type": "code", "client_id": cid, "redirect_uri": ru,
-        "code_challenge": challenge, "code_challenge_method": "S256",
-        "scope": "read write", "state": state,
-        "from": "workbuddy", "ref": "web", "openid": openid,
-        "fskey": fskey, "check": "11", "consent": "1"})
-    d = _rq.get(auth, timeout=30).json()
-    if not d.get("code"):
-        logger.warning(f"westock 续期失败(authorize 无 code): {str(d)[:150]}")
-        return ""
-    t = _rq.post("https://stockbuddy.qq.com/cgi/cgi-bin/openai/mcp/oauth/token", data={
-        "grant_type": "authorization_code", "code": d["code"], "redirect_uri": ru,
-        "client_id": cid, "code_verifier": verifier}, timeout=30).json()
-    tok = t.get("access_token", "")
-    if not tok:
-        logger.warning(f"westock 续期失败(token): {str(t)[:150]}")
-        return ""
-    os.environ["WESTOCK_ACCESS_TOKEN"] = tok
-    try:  # 就地更新 .env,进程重启后仍生效
-        env_path = FMDATA_DIR / ".env"
-        lines = env_path.read_text().splitlines()
-        out, seen = [], False
-        for ln in lines:
-            if ln.startswith("WESTOCK_ACCESS_TOKEN="):
-                out.append(f"WESTOCK_ACCESS_TOKEN={tok}")
-                seen = True
-            else:
-                out.append(ln)
-        if not seen:
-            out.append(f"WESTOCK_ACCESS_TOKEN={tok}")
-        env_path.write_text("\n".join(out) + "\n")
-        logger.info("westock token 已续期并回写 .env")
-    except Exception as e:
-        logger.warning(f"westock .env 回写失败(仅进程内生效): {e}")
-    return tok
-
-
-class _WestockMcpClient:
-    """腾讯自选股 StockBuddy MCP 客户端(OAuth Bearer,82 工具,data_* 系列)。
-
-    无状态(无 mcp-session-id);响应为 SSE(id:/data: 行),必须
-    resp.content.decode('utf-8') 后按行取 data:(与 SW MCP 同款 SSE 坑)。
-    401 时自动调 westock_renew_token() 重铸后重试一次。
-    """
-
-    def __init__(self):
-        self.url = os.environ.get("WESTOCK_MCP_URL", WESTOCK_MCP_URL)
-        self.token = os.environ.get("WESTOCK_ACCESS_TOKEN", "")
-
-    def call(self, tool: str, arguments: dict = None, timeout: int = 60) -> list:
-        """调 tools/call,返回全部 text block 列表(isError 时抛 RuntimeError)。"""
-        import requests as _rq
-        headers = {"Authorization": f"Bearer {self.token}",
-                   "Content-Type": "application/json",
-                   "Accept": "application/json, text/event-stream"}
-        payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                   "params": {"name": tool, "arguments": arguments or {}}}
-        resp = _rq.post(self.url, headers=headers, json=payload, timeout=timeout)
-        if resp.status_code == 401:
-            logger.info("westock 401 → 尝试 fskey 自动续期")
-            new = westock_renew_token()
-            if new:
-                self.token = new
-                headers["Authorization"] = f"Bearer {new}"
-                resp = _rq.post(self.url, headers=headers, json=payload, timeout=timeout)
-        resp.raise_for_status()
-        for line in resp.content.decode("utf-8", errors="replace").split("\n"):
-            if line.startswith("data:"):
-                rj = json.loads(line[5:].strip())
-                if rj.get("error"):
-                    raise RuntimeError(f"westock MCP error: {rj['error']}")
-                result = rj.get("result", {})
-                texts = [c.get("text", "") for c in result.get("content", []) or []
-                         if c.get("type") == "text"]
-                if result.get("isError"):
-                    raise RuntimeError(f"westock MCP isError: {''.join(texts)[:200]}")
-                return texts
-        raise RuntimeError(f"westock MCP 响应无 data: 行: {resp.content[:120]!r}")
-
-
-def westock_renew_token() -> str:
     """用 .env 里的 WESTOCK_FSKEY 登录会话重铸 access_token(~100h,无 refresh_token)。
 
     fskey 是用户浏览器一次登录换来的会话密钥,可反复铸 code→token;fskey 失效时
@@ -450,6 +367,7 @@ def westock_renew_token() -> str:
     import base64 as _b64
     import secrets as _sec
     from urllib.parse import urlencode as _uenc
+    from fmdata.safe_io import locked, publishing
     from fmdata.config import FMDATA_DIR
     cid = os.environ.get("WESTOCK_CLIENT_ID", "")
     fskey = os.environ.get("WESTOCK_FSKEY", "")
@@ -481,17 +399,19 @@ def westock_renew_token() -> str:
     os.environ["WESTOCK_ACCESS_TOKEN"] = tok
     try:
         env_path = FMDATA_DIR / ".env"
-        lines = env_path.read_text().splitlines()
-        out, seen = [], False
-        for ln in lines:
-            if ln.startswith("WESTOCK_ACCESS_TOKEN="):
+        with locked(env_path):
+            lines = env_path.read_text().splitlines()
+            out, seen = [], False
+            for ln in lines:
+                if ln.startswith("WESTOCK_ACCESS_TOKEN="):
+                    out.append(f"WESTOCK_ACCESS_TOKEN={tok}")
+                    seen = True
+                else:
+                    out.append(ln)
+            if not seen:
                 out.append(f"WESTOCK_ACCESS_TOKEN={tok}")
-                seen = True
-            else:
-                out.append(ln)
-        if not seen:
-            out.append(f"WESTOCK_ACCESS_TOKEN={tok}")
-        env_path.write_text("\n".join(out) + "\n")
+            with publishing(env_path, private=True) as stream:
+                stream.write("\n".join(out) + "\n")
         logger.info("westock token 已续期并回写 .env")
     except Exception as e:
         logger.warning(f"westock .env 回写失败(仅进程内生效): {e}")
@@ -544,17 +464,29 @@ class _WestockMcpClient:
 class RecipeFetcher:
     """Execute recipes to fetch or update datasets on-demand."""
 
-    def fetch(self, recipe: dict) -> dict:
+    def fetch(self, recipe: dict, *, _isolated=False) -> dict:
         """Execute a recipe and save the result. Returns status dict."""
         # 2026-11-25: 已退役数据集禁止再抓（防再生成残根文件，如历史上 62 字节的 sw_factor_value.csv）
         if recipe.get("retired"):
             return {"status": "error", "message": f"RETIRED: {recipe['retired']}"}
+        if recipe.get("manual_only"):
+            return {"status": "error", "http_status": 409, "message": recipe["manual_only"]}
         source = recipe.get("source", "unknown")
         fetch_cfg = recipe.get("fetch", {})
         name = recipe.get("name", "unknown")
         needs_proxy = (fetch_cfg.get("proxy") == "qg" or source == "akshare") and fetch_cfg.get("proxy") != "direct"
 
         try:
+            if needs_proxy and not _isolated:
+                # Libraries that only accept process-wide proxy settings run in a child.
+                job = {"recipe": recipe, "params": getattr(self, "params_override", None)}
+                proc = subprocess.run(
+                    [sys.executable, "-m", "fmdata.proxy_worker"], text=True,
+                    input=json.dumps(job, default=str), capture_output=True,
+                    timeout=int(fetch_cfg.get("timeout", 600)) + 30)
+                if proc.returncode:
+                    return {"status": "error", "message": "proxy worker failed"}
+                return json.loads(proc.stdout)
             proxy_url = None
             if needs_proxy:
                 proxy_url = _get_qg_proxy()
@@ -579,14 +511,17 @@ class RecipeFetcher:
                 return self._fetch_westock_mcp(name, recipe, fetch_cfg)
             else:
                 return {"status": "error", "message": f"unknown source: {source}"}
+        except (TimeoutError, subprocess.TimeoutExpired):
+            return {"status":"error", "message":"upstream timeout", "http_status":504}
         except Exception as e:
             logger.error(f"recipe fetch failed for {name}: {e}")
             return {"status": "error", "message": str(e)}
         finally:
-            if needs_proxy:
+            if needs_proxy and _isolated:
                 _set_requests_proxy(None)
 
     def _fetch_akshare(self, name: str, recipe: dict, fetch_cfg: dict) -> dict:
+        from fmdata.safe_io import locked, publishing
         func_name = fetch_cfg.get("func")
         if not func_name:
             return {"status": "error", "message": "no func specified in recipe"}
@@ -606,7 +541,7 @@ class RecipeFetcher:
         if incremental and date_col and output_path.exists():
             existing_df = pd.read_csv(output_path)
             if not existing_df.empty and date_col in existing_df.columns:
-                last_date = pd.to_datetime(existing_df[date_col]).max()
+                last_date = pd.to_datetime(existing_df[date_col].astype(str)).max()
                 start_key = fetch_cfg.get("start_date_param", "start_date")
                 if start_key not in params:
                     params[start_key] = (last_date + pd.Timedelta(days=1)).strftime("%Y%m%d")
@@ -624,7 +559,7 @@ class RecipeFetcher:
             except Exception as e:
                 last_err = e
                 logger.warning(f"{name} akshare attempt {attempt}/{attempts} failed: {e}")
-                if attempt < attempts:
+                if attempt < attempts and fetch_cfg.get("proxy") != "direct":
                     _qg_ip_failed()  # 失败换 IP(粘性语义: 成功复用,失败才轮换)
                     _set_requests_proxy(_get_qg_proxy() or "")
         if last_err is not None:
@@ -633,27 +568,25 @@ class RecipeFetcher:
         if df is None or df.empty:
             return {"status": "empty", "message": f"{func_name} returned no data"}
 
-        # Step 3: Merge with existing if incremental
-        if existing_df is not None and not existing_df.empty and date_col and date_col in df.columns:
-            df = pd.concat([existing_df, df], ignore_index=True)
-            if date_col in df.columns:
-                # akshare 1.18.91+ 部分接口返回 datetime.date, 旧CSV是str — 混型会让
-                # drop_duplicates 失效(同日双行被保留)+ sort_values 直接崩; 统一转回 str
-                if df[date_col].map(type).nunique() > 1:
-                    df[date_col] = pd.to_datetime(df[date_col]).dt.strftime("%Y-%m-%d")
-                df = df.drop_duplicates(subset=[date_col], keep="last")
-                df = df.sort_values(date_col).reset_index(drop=True)
-
-        # Step 4: Atomic write via temp file + rename
+        # Re-read under lock: another fetch may have published during the network call.
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = output_path.with_suffix(".csv.tmp")
-        df.to_csv(tmp_path, index=False)
-        tmp_path.rename(output_path)
+        with locked(output_path):
+            if incremental and date_col and output_path.exists():
+                existing_df = pd.read_csv(output_path)
+                if date_col not in df or date_col not in existing_df:
+                    raise ValueError("missing incremental date column")
+                df = pd.concat([existing_df, df], ignore_index=True)
+                df[date_col] = pd.to_datetime(df[date_col].astype(str), format="mixed").dt.strftime("%Y-%m-%d")
+                keys = [date_col] + [k for k in ("ts_code", "symbol", "code") if k in df]
+                df = df.drop_duplicates(keys, keep="last").sort_values(keys)
+            with publishing(output_path) as stream:
+                df.to_csv(stream, index=False)
         logger.info(f"saved {name}: {len(df)} rows to {output_path}")
 
         return {"status": "ok", "rows": len(df), "file": str(output_path)}
 
     def _fetch_tushare(self, name: str, recipe: dict, fetch_cfg: dict) -> dict:
+        from fmdata.safe_io import save_csv
         func_name = fetch_cfg.get("func")
         if not func_name:
             return {"status": "error", "message": "no func specified in recipe"}
@@ -676,12 +609,13 @@ class RecipeFetcher:
             return {"status": "empty", "message": f"{func_name} returned no data"}
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        df.to_csv(output_path, index=False)
+        rows = save_csv(output_path, df, history=name == "daily_basic_hist")
         logger.info(f"saved {name}: {len(df)} rows to {output_path}")
 
-        return {"status": "ok", "rows": len(df), "file": str(output_path)}
+        return {"status": "ok", "rows": rows, "file": str(output_path)}
 
     def _fetch_eastmoney_mx(self, name: str, recipe: dict, fetch_cfg: dict) -> dict:
+        from fmdata.safe_io import save_csv
         """东方财富「妙想」MCP NL 查询桥(官方认证 API,非裸连,无需 QG 代理)。
 
         非确定性 / ad-hoc / 不可用于回测 —— 仅 on-demand 查询。把多 sheet 响应展平为
@@ -735,13 +669,12 @@ class RecipeFetcher:
         df = pd.DataFrame(rows, columns=["sheet", "row_label", "col_header", "value"])
         output_path = STORE_DIR / recipe.get("file", f"market/{name}.csv")
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = output_path.with_suffix(".csv.tmp")
-        df.to_csv(tmp, index=False)
-        tmp.rename(output_path)
+        save_csv(output_path, df)
         logger.info(f"saved {name}: {len(df)} cells (long-format) to {output_path}")
         return {"status": "ok", "rows": len(df), "file": str(output_path)}
 
     def _fetch_sw_mcp(self, name: str, recipe: dict, fetch_cfg: dict) -> dict:
+        from fmdata.safe_io import save_csv
         """申万宏源金工 MCP 桥(结构化参数,session 制,非 NL → 可确定性复现)。
 
         fetch.func = factor_value(月度截面,默认全 universe) | factor_series(个股时序)。
@@ -857,9 +790,7 @@ class RecipeFetcher:
                     df = pd.concat([old, df], ignore_index=True)
                     df = df.drop_duplicates(subset=["ts_code", "trade_date"], keep="last")
             df = df.sort_values(["ts_code", "trade_date"]).reset_index(drop=True)
-            tmp = output_path.with_suffix(".csv.tmp")
-            df.to_csv(tmp, index=False)
-            tmp.rename(output_path)
+            save_csv(output_path, df)
             logger.info(f"saved {name}: {len(df)} rows to {output_path}; pulled={stats}")
             return {"status": "ok", "rows": len(df), "pulled": stats, "file": str(output_path)}
         else:
@@ -875,14 +806,13 @@ class RecipeFetcher:
                 df = pd.concat([old, df], ignore_index=True)
         df = df.drop_duplicates(subset=["date", "ts_code"], keep="last")
         df = df.sort_values(["date", "ts_code"]).reset_index(drop=True)
-        tmp = output_path.with_suffix(".csv.tmp")
-        df.to_csv(tmp, index=False)
-        tmp.rename(output_path)
+        save_csv(output_path, df)
         extra = {"actual_month_end": sorted(actual)} if func == "factor_value" else {}
         logger.info(f"saved {name}: {len(df)} rows (wide) to {output_path}")
         return {"status": "ok", "rows": len(df), "file": str(output_path), **extra}
 
     def _fetch_westock_mcp(self, name: str, recipe: dict, fetch_cfg: dict) -> dict:
+        from fmdata.safe_io import save_csv
         """腾讯自选股 StockBuddy MCP 透传桥(OAuth Bearer;82 工具)。
 
         实时/盘后快照语义,无 as-of 保证 → 🔴禁回测/PIT,仅 ad-hoc 与盘中监控。
@@ -935,9 +865,7 @@ class RecipeFetcher:
             return {"status": "error", "message": f"westock 响应无可解析数据: {str(texts)[:200]}"}
         output_path = STORE_DIR / recipe.get("file", f"westock/{name}.csv")
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = output_path.with_suffix(".csv.tmp")
-        df.to_csv(tmp, index=False)
-        tmp.rename(output_path)
+        save_csv(output_path, df)
         logger.info(f"saved {name}: {len(df)} rows to {output_path}")
         return {"status": "ok", "rows": len(df), "file": str(output_path)}
 
@@ -963,22 +891,24 @@ class RecipeFetcher:
             # Check allowlist
             allowed = False
             for alias, allowed_path in AGENT_SCRIPT_ALLOWLIST.items():
-                if os.path.abspath(script_path) == os.path.abspath(allowed_path):
+                if os.path.realpath(script_path) == os.path.realpath(allowed_path):
                     allowed = True
                     break
             if not allowed:
                 logger.error(f"agent script not in allowlist: {script_path}")
                 return {"status": "error", "message": f"script not in allowlist: {parts[1]}"}
+            if not Path(script_path).is_file():
+                return {"status": "error", "http_status": 410, "message": "recipe script unavailable"}
             # Build argv without shell
-            argv = ["python3", script_path] + parts[2:]
+            argv = ["python3", os.path.realpath(script_path)] + parts[2:]
         elif parts[0] == "cp" and len(parts) == 3:
             # Allow cp for known file copy operations (e.g. tencent_hk_adj_factor)
-            src = os.path.expanduser(parts[1])
-            dst = os.path.expanduser(parts[2])
+            src = os.path.realpath(os.path.expanduser(parts[1]))
+            dst = os.path.realpath(os.path.expanduser(parts[2]))
             # Both paths must be under STORE_DIR or known safe dirs
-            if not (src.startswith("/home/ubuntu/fmdata/") or src.startswith("/home/ubuntu/claude-workspace/")):
+            if not (Path(src).is_relative_to(Path(STORE_DIR).resolve().parent) or Path(src).is_relative_to(Path("/home/ubuntu/claude-workspace").resolve())):
                 return {"status": "error", "message": f"cp source not allowed: {parts[1]}"}
-            if not dst.startswith("/home/ubuntu/fmdata/"):
+            if not Path(dst).is_relative_to(Path(STORE_DIR).resolve().parent):
                 return {"status": "error", "message": f"cp destination not allowed: {parts[2]}"}
             argv = ["cp", src, dst]
         else:
@@ -986,6 +916,8 @@ class RecipeFetcher:
 
         logger.info(f"fetching {name} via agent: {' '.join(argv)}")
         run_env = os.environ.copy()
+        if name == "factor_query":
+            run_env["FMDATA_QUERY_ID"] = uuid.uuid4().hex
         params_override = getattr(self, "params_override", None)
         if params_override:
             run_env["FMDATA_PARAMS"] = json.dumps(params_override, ensure_ascii=False)
@@ -994,11 +926,23 @@ class RecipeFetcher:
         )
 
         if result.returncode != 0:
+            if name == "factor_query" and "[factor_query] ERROR:" in result.stderr:
+                return {"status": "error", "http_status": 422, "message": result.stderr.strip().splitlines()[-1][:350]}
             return {
                 "status": "error",
                 "message": f"command failed (exit {result.returncode})",
                 "stderr": result.stderr[:500],
             }
+
+        if name == "factor_query":
+            qid = run_env["FMDATA_QUERY_ID"]
+            snapshot = STORE_DIR / "factors/.queries" / (qid + ".csv")
+            if not snapshot.is_file():
+                return {"status": "error", "message": "missing query snapshot"}
+            with snapshot.open() as stream:
+                rows = sum(1 for _ in stream) - 1
+            return {"status": "ok", "rows": rows, "file": str(snapshot),
+                    "query_id": qid, "result_url": "/factor-results/" + qid}
 
         if output_path and output_path.exists():
             rows = sum(1 for _ in open(output_path)) - 1
@@ -1017,6 +961,7 @@ class RecipeFetcher:
         }
 
     def _fetch_remote(self, name: str, recipe: dict, fetch_cfg: dict) -> dict:
+        from fmdata.safe_io import save_csv
         """Fetch data by delegating to a remote host via SSH.
 
         Host must be in REMOTE_HOST_ALLOWLIST. Env vars listed in fetch.env
@@ -1070,7 +1015,7 @@ class RecipeFetcher:
             return {"status": "empty", "message": f"parsed no data for {name}"}
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        df.to_csv(output_path, index=False)
+        save_csv(output_path, df)
         logger.info(f"saved {name}: {len(df)} rows to {output_path}")
 
         return {"status": "ok", "rows": len(df), "file": str(output_path)}

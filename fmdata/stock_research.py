@@ -60,7 +60,8 @@ def _datasets() -> dict[str, dict[str, Any]]:
 
 
 def _store_path(name: str) -> Path | None:
-    meta = _datasets().get(name)
+    from fmdata.registry import get_dataset
+    meta = get_dataset(name)
     if not meta:
         return None
     rel = meta.get("file") if isinstance(meta, dict) else None
@@ -69,14 +70,16 @@ def _store_path(name: str) -> Path | None:
 
 def _cache_get(key: tuple) -> pd.DataFrame | None:
     with _CACHE_LOCK:
-        hit = _CACHE.get(key)
+        hit = _CACHE.pop(key, None)
+        if hit:
+            _CACHE[key] = hit
     return hit[1] if hit else None
 
 
 def _cache_put(key: tuple, frame: pd.DataFrame) -> pd.DataFrame:
     with _CACHE_LOCK:
-        if len(_CACHE) > _MAX_CACHE:
-            _CACHE.clear()
+        if key not in _CACHE and len(_CACHE) >= _MAX_CACHE:
+            _CACHE.pop(next(iter(_CACHE)))
         _CACHE[key] = (datetime.now().timestamp(), frame)
     return frame
 
@@ -336,6 +339,7 @@ def _sec_price_volume(ts: str, c6: str, as_of: str) -> dict[str, Any]:
         )
     except Exception as exc:  # noqa: BLE001
         return _fail(f"daily scan: {exc}", src)
+    px = _through(px, "trade_date", as_of)
     if px.empty:
         return _empty(src, f"no daily rows for {ts}")
     tail250 = _tail(px, "trade_date", 250)
@@ -349,10 +353,13 @@ def _sec_price_volume(ts: str, c6: str, as_of: str) -> dict[str, Any]:
     }
     tech = _read_small("tech_signals")
     tech_f = tech[_code_mask(tech["ts_code"], c6, ts)] if not tech.empty else pd.DataFrame()
+    tech_f = _through(tech_f, "trade_date", as_of)
     summary["technical"] = _records(_tail(tech_f, "trade_date", 3), 3)
     try:
         spot = _read_small("spot_snapshot", usecols=["ts_code", "close", "pct_chg", "amount", "capture_ts"])
         sp = spot[_code_mask(spot["ts_code"], c6, ts)] if not spot.empty else pd.DataFrame()
+        if not sp.empty:
+            sp = _through(sp, "capture_ts", as_of)
         if not sp.empty and _captured_today(sp.iloc[-1].get("capture_ts")):
             r0 = sp.iloc[-1]
             summary["spot_latest"] = {"close": r0.get("close"), "pct_chg": r0.get("pct_chg"),
@@ -368,7 +375,9 @@ def _sec_valuation(ts: str, c6: str, as_of: str) -> dict[str, Any]:
     db = _read_small("daily_basic_hist")
     if db.empty:
         return _empty(src, "daily_basic_hist empty")
-    f = db[_code_mask(db["ts_code"], c6, ts)]
+    if "trade_date" not in db:
+        return _empty(src, "missing trade_date")
+    f = _through(db[_code_mask(db["ts_code"], c6, ts)], "trade_date", as_of)
     if f.empty:
         return _empty(src, f"no valuation rows for {ts}")
     f = _tail(f, "trade_date", 60)
@@ -394,6 +403,7 @@ def _sec_flows(ts: str, c6: str, as_of: str) -> dict[str, Any]:
     try:
         mf = _read_small("stock_moneyflow_daily")
         f = mf[_code_mask(mf["ts_code"], c6, ts)] if not mf.empty else pd.DataFrame()
+        f = _through(f, "trade_date", as_of)
         lg = [c for c in ("buy_lg_amount", "sell_lg_amount", "buy_elg_amount", "sell_elg_amount") if c in f.columns]
         if lg and not f.empty:
             net = f[lg[0]] + (f[lg[2]] if len(lg) > 2 else 0) - f[lg[1]] - (f[lg[3]] if len(lg) > 3 else 0)
@@ -404,16 +414,19 @@ def _sec_flows(ts: str, c6: str, as_of: str) -> dict[str, Any]:
     try:
         md = _read_small("margin_detail", usecols=["信用交易日期", "标的证券代码", "融资余额", "融券余量"])
         f = md[_code_mask(md["标的证券代码"], c6, ts)] if not md.empty else pd.DataFrame()
+        f = _through(f, "信用交易日期", as_of)
         out["融资融券"] = _records(_tail(f, "信用交易日期", 10), 10)
     except Exception as exc:  # noqa: BLE001
         out["融资融券"] = {"error": str(exc)[:200]}
     try:
         lb = _read_small("lhb_daily")
+        lb = _through(lb, "trade_date", as_of)
         out["龙虎榜"] = _records(lb[_code_mask(lb["ts_code"], c6, ts)] if not lb.empty else lb, 6, "trade_date")
     except Exception as exc:  # noqa: BLE001
         out["龙虎榜"] = {"error": str(exc)[:200]}
     try:
         ll = _read_small("limit_list_d")
+        ll = _through(ll, "trade_date", as_of)
         out["涨跌停"] = _records(ll[_code_mask(ll["ts_code"], c6, ts)] if not ll.empty else ll, 6, "trade_date")
     except Exception as exc:  # noqa: BLE001
         out["涨跌停"] = {"error": str(exc)[:200]}
@@ -421,6 +434,8 @@ def _sec_flows(ts: str, c6: str, as_of: str) -> dict[str, Any]:
 
 
 def _through(frame, col, as_of):
+    if frame.empty or col not in frame:
+        return frame.iloc[:0]
     vals = frame[col].astype(str).str.replace("-", "", regex=False).str[:8]
     return frame[vals.str.fullmatch(r"[0-9]{8}") & (vals <= as_of.replace("-", ""))]
 
@@ -858,16 +873,18 @@ def _sec_factors(ts: str, c6: str, as_of: str) -> dict[str, Any]:
     out: dict[str, Any] = {}
     try:
         sw = _scan_big("sw_factor_value", lambda ch: _code_mask(ch["ts_code"], c6, ts), cache_id=ts)
+        sw = _through(sw, "date", as_of)
         out["sw_因子(月度)"] = (_records(sw, 12, "date") if not sw.empty else {
             "note": "申万 v1 因子已于 2026-11-17 退役（文件已改名），本段无数据；"
                     "请改用 sw2.*：POST /fetch/factor_query "
-                    '{"params":{"factor_id":"sw2.BP","trade_date":"YYYYMMDD","ts_code":"<code>"}}',
+                    '{"params":{"factor_id":"sw2.BP","trade_date":"YYYYMM","ts_code":"<code>"}}',
         })
     except Exception as exc:  # noqa: BLE001
         out["sw_因子(月度)"] = {"error": str(exc)[:200]}
     try:
         cf = _read_small("consensus_factors")
         f = cf[_code_mask(cf["ts_code"], c6, ts)] if not cf.empty else pd.DataFrame()
+        f = _through(f, "trade_date", as_of)
         out["一致预期因子"] = _records(f, 7, "trade_date")
     except Exception as exc:  # noqa: BLE001
         out["一致预期因子"] = {"error": str(exc)[:200]}

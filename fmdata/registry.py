@@ -27,12 +27,26 @@ def _default_registry():
     }
 
 
+from copy import deepcopy
+from functools import lru_cache
+
+
+@lru_cache(maxsize=1)
+def _read_registry(path, inode, mtime, size):
+    with path.open() as stream:
+        return json.load(stream)
+
+
+def _snapshot():
+    try:
+        st = REGISTRY_FILE.stat()
+        return _read_registry(REGISTRY_FILE, st.st_ino, st.st_mtime_ns, st.st_size)
+    except FileNotFoundError:
+        return _default_registry()
+
+
 def load_registry() -> dict:
-    if REGISTRY_FILE.exists():
-        with open(REGISTRY_FILE) as f:
-            reg = json.load(f)
-        return reg
-    return _default_registry()
+    return deepcopy(_snapshot())
 
 
 def save_registry(reg: dict):
@@ -54,7 +68,8 @@ def save_registry(reg: dict):
 
 def _mutate(fn) -> bool:
     """锁内完成「读-改-写」；fn(reg) 返回 False 表示不改。返回是否落盘。"""
-    with _REGISTRY_LOCK:
+    from fmdata.safe_io import locked
+    with _REGISTRY_LOCK, locked(REGISTRY_FILE):
         reg = load_registry()
         if not fn(reg):
             return False
@@ -63,8 +78,7 @@ def _mutate(fn) -> bool:
 
 
 def get_dataset(name: str) -> Optional[dict]:
-    reg = load_registry()
-    return reg["datasets"].get(name)
+    return deepcopy(_snapshot()["datasets"].get(name))
 
 
 def register_dataset(name: str, meta: dict):
@@ -123,13 +137,29 @@ def scan_csv(path: Path, date_col: str = None) -> dict:
 
 # ---- Recipe loading ----
 
+class InvalidRecipe(ValueError):
+    pass
+
+
 def load_recipe(name: str) -> Optional[dict]:
     """Load a single recipe YAML file."""
     recipe_path = RECIPES_DIR / f"{name}.yaml"
     if recipe_path.exists():
         with open(recipe_path) as f:
-            return yaml.safe_load(f)
+            try:
+                recipe = yaml.safe_load(f)
+            except yaml.YAMLError as exc:
+                raise InvalidRecipe(f"invalid YAML: {name}") from exc
+            if not isinstance(recipe, dict) or not isinstance(recipe.get("fetch", {}), dict):
+                raise InvalidRecipe(f"invalid recipe: {name}")
+            return recipe
     return None
+
+
+@lru_cache(maxsize=512)
+def _cached_recipe(path, inode, mtime, size):
+    with path.open() as stream:
+        return yaml.safe_load(stream)
 
 
 def load_all_recipes() -> dict:
@@ -139,10 +169,11 @@ def load_all_recipes() -> dict:
         return recipes
     for path in sorted(RECIPES_DIR.glob("*.yaml")):
         try:
-            with open(path) as f:
-                recipe = yaml.safe_load(f)
+            st = path.stat()
+            recipe = _cached_recipe(path, st.st_ino, st.st_mtime_ns, st.st_size)
             name = recipe.get("name", path.stem)
-            recipes[name] = recipe
+            if name not in recipes or name == path.stem:
+                recipes[name] = deepcopy(recipe)
         except Exception as e:
             logger.warning(f"failed to load recipe {path}: {e}")
     return recipes
@@ -196,7 +227,7 @@ _NESTED_PINNED = {
 
 def _is_backup_path(rel: Path) -> bool:
     """备份目录里的文件不参加发现（规则 ①）。"""
-    return any(part.startswith(("_backup", "_bak")) or ".bak" in part for part in rel.parts[:-1])
+    return any(part.startswith(("_backup", "_bak", ".queries")) or ".bak" in part for part in rel.parts[:-1])
 
 
 def csv_search_order() -> list:

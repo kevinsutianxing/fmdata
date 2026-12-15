@@ -13,6 +13,14 @@ logger = logging.getLogger("fmdata.reference")
 _cache = {}
 
 
+def _signature(path):
+    try:
+        s = path.stat()
+        return path, s.st_ino, s.st_size, s.st_mtime_ns
+    except FileNotFoundError:
+        return None
+
+
 def _get_ts():
     return TushareFetcher()
 
@@ -25,10 +33,11 @@ def _ensure_dir():
 
 def trade_calendar() -> pd.DataFrame:
     """Full trade calendar DataFrame: cal_date, is_open, pretrade_date."""
-    if "trade_calendar" in _cache:
-        return _cache["trade_calendar"]
-
     path = REFERENCE_DIR / "trade_calendar.csv"
+    signature = _signature(path)
+    entry = _cache.get("trade_calendar")
+    if signature and entry is not None and entry[0] == signature:
+        return entry[1]
     if path.exists():
         df = pd.read_csv(path)
     else:
@@ -36,7 +45,7 @@ def trade_calendar() -> pd.DataFrame:
 
     # Ensure sorted by date
     df = df.sort_values("cal_date").reset_index(drop=True)
-    _cache["trade_calendar"] = df
+    _cache["trade_calendar"] = (signature, df)
     return df
 
 
@@ -102,16 +111,17 @@ def prev_trade_day(date: str) -> str:
 
 def stock_list() -> pd.DataFrame:
     """Full A-share stock list: ts_code, name, industry, list_date, status."""
-    if "stock_list" in _cache:
-        return _cache["stock_list"]
-
     path = REFERENCE_DIR / "stock_list.csv"
+    signature = _signature(path)
+    entry = _cache.get("stock_list")
+    if signature and entry is not None and entry[0] == signature:
+        return entry[1]
     if path.exists():
         df = pd.read_csv(path)
     else:
         df = _fetch_stock_list()
 
-    _cache["stock_list"] = df
+    _cache["stock_list"] = (signature, df)
     return df
 
 
@@ -141,10 +151,11 @@ _TECH_INDUSTRIES = [
 
 def tech_stock_list() -> pd.DataFrame:
     """Tech stock subset derived from stock_list."""
-    if "tech_stock_list" in _cache:
-        return _cache["tech_stock_list"]
-
     path = REFERENCE_DIR / "tech_stock_list.csv"
+    signature = _signature(path)
+    entry = _cache.get("tech_stock_list")
+    if signature and entry is not None and entry[0] == signature:
+        return entry[1]
     if path.exists():
         df = pd.read_csv(path)
     else:
@@ -154,7 +165,7 @@ def tech_stock_list() -> pd.DataFrame:
         df.to_csv(path, index=False)
         logger.info(f"tech_stock_list derived: {len(df)} rows -> {path}")
 
-    _cache["tech_stock_list"] = df
+    _cache["tech_stock_list"] = (signature, df)
     return df
 
 
@@ -162,16 +173,17 @@ def tech_stock_list() -> pd.DataFrame:
 
 def industry_list() -> pd.DataFrame:
     """Shenwan L1 industry list: industry_code, industry_name."""
-    if "industry_list" in _cache:
-        return _cache["industry_list"]
-
     path = REFERENCE_DIR / "sw_industry_list.csv"
+    signature = _signature(path)
+    entry = _cache.get("industry_list")
+    if signature and entry is not None and entry[0] == signature:
+        return entry[1]
     if path.exists():
         df = pd.read_csv(path)
     else:
         df = _fetch_industry_list()
 
-    _cache["industry_list"] = df
+    _cache["industry_list"] = (signature, df)
     return df
 
 
@@ -189,16 +201,17 @@ def _fetch_industry_list() -> pd.DataFrame:
 
 def stock_industry_map() -> pd.DataFrame:
     """Stock-to-industry mapping: ts_code, industry_code, industry_name."""
-    if "stock_industry_map" in _cache:
-        return _cache["stock_industry_map"]
-
     path = REFERENCE_DIR / "stock_industry_map.csv"
+    signature = _signature(path)
+    entry = _cache.get("stock_industry_map")
+    if signature and entry is not None and entry[0] == signature:
+        return entry[1]
     if path.exists():
         df = pd.read_csv(path)
     else:
         df = _build_stock_industry_map()
 
-    _cache["stock_industry_map"] = df
+    _cache["stock_industry_map"] = (signature, df)
     return df
 
 
@@ -268,7 +281,7 @@ def update_reference(name: str = None):
         tech = all_stocks[all_stocks["industry"].isin(_TECH_INDUSTRIES)]
         path = REFERENCE_DIR / "tech_stock_list.csv"
         tech.to_csv(path, index=False)
-        _cache["tech_stock_list"] = tech
+        _cache.pop("tech_stock_list", None)
     if name == "industry_list" or name is None:
         _cache.pop("industry_list", None)
         _fetch_industry_list()

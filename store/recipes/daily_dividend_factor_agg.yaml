@@ -8,3 +8,4 @@ fetch:
   command: python3 /home/ubuntu/fmdata/scripts/build_dividend_agg.py
   timeout: 900
   output: market/daily_dividend_factor_agg.csv
+manual_only: "manual aggregate depends on frozen dividend chunks ending 20260715"

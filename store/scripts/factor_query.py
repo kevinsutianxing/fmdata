@@ -127,6 +127,23 @@ def run_query(factor_id, trade_date="", ts_code="", store_dir=None, out_csv=None
     src, name = factor_id.split(".", 1)
     td = norm_date(trade_date)   # 数字口径（sw/cons/ts/cjpy/rce/htsc 分支用; pit 分支另解析期型）
 
+    from datetime import datetime
+    import calendar
+    monthly = src in {"rce", "htsc", "sw"} or (
+        src == "sw2" and name not in ("CN_ASHARE_ML_VIT", "VIT量价"))
+    use_panel = True
+    if td and (monthly or src == "cons"):
+        try:
+            if not td.isdigit() or len(td) not in (6, 8):
+                raise ValueError
+            date = datetime.strptime(td, "%Y%m%d" if len(td) == 8 else "%Y%m")
+        except ValueError:
+            die("invalid trade_date: expected YYYYMM or YYYYMMDD")
+        if len(td) == 8 and date.day != calendar.monthrange(date.year, date.month)[1]:
+            if monthly:
+                die("monthly snapshot requires YYYYMM or calendar month end")
+            use_panel = False  # consensus weekly observations must match exactly
+
     out = None
 
     if src == "sw":
@@ -197,7 +214,7 @@ def run_query(factor_id, trade_date="", ts_code="", store_dir=None, out_csv=None
         cons7_hits = sorted(csi_dir.glob("cons7_monthly_*.parquet")) if csi_dir.exists() else []
         cons7_usable = False
         pq_path = None
-        if cons7_hits and ym6 and _pq is not None:
+        if use_panel and cons7_hits and ym6 and _pq is not None:
             pq_path = cons7_hits[-1]
             try:
                 cons7_usable = name in _pq.read_schema(pq_path).names
@@ -382,6 +399,16 @@ def run_query(factor_id, trade_date="", ts_code="", store_dir=None, out_csv=None
             tmp = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}")
             out.to_csv(tmp, index=False)
             os.replace(tmp, out_path)
+            request_id = os.getenv("FMDATA_QUERY_ID")
+            if request_id and out_csv is None:
+                import uuid
+                folder = out_path.parent / ".queries"
+                folder.mkdir(mode=0o700, exist_ok=True)
+                os.link(out_path, folder / (uuid.UUID(request_id).hex + ".csv"))
+                import time
+                for old in folder.glob("*.csv"):
+                    if old.stat().st_mtime < time.time() - 86400:
+                        old.unlink(missing_ok=True)
         finally:
             fcntl.flock(lh, fcntl.LOCK_UN)
     d0, d1 = (out["trade_date"].min(), out["trade_date"].max()) if len(out) else ("-", "-")

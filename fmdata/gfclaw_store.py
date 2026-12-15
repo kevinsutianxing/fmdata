@@ -153,7 +153,15 @@ def query(
     dataset = pads.dataset(files, format="parquet")
     schema_names = dataset.schema.names
 
+    if ticker_id is not None and "ticker_id" not in schema_names:
+        raise ValueError("table does not support ticker_id")
+    if columns and set(columns).difference(schema_names):
+        raise ValueError("unknown columns")
+    if date_col and date_col not in schema_names:
+        raise ValueError("unknown date_col")
     dcol = _pick_date_col(schema_names, date_col)
+    if (start or end) and not dcol:
+        raise ValueError("table does not support date range")
     hard_limit = min(int(limit), MAX_ROWS)
 
     if not (start or end) and ticker_id is None:
@@ -183,8 +191,9 @@ def query(
             _cols = [c for c in columns if c in schema_names]
             if _cols:
                 proj = _cols + ([dcol] if dcol and dcol not in _cols else [])
-        table_arrow = dataset.scanner(columns=proj, filter=expr).to_table()
-        total_rows = table_arrow.num_rows
+        scanner = dataset.scanner(columns=proj, filter=expr)
+        table_arrow = scanner.head(hard_limit)
+        total_rows = scanner.count_rows() if len(table_arrow) == hard_limit else len(table_arrow)
 
     if columns:
         cols = [c for c in columns if c in schema_names]

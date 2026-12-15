@@ -8,3 +8,4 @@ fetch:
   command: python3 /home/ubuntu/fmdata/scripts/fetch_daily_basic_dividend.py
   timeout: 900
   output: market/daily_basic_dividend_history.csv
+manual_only: "manual partition job, produces monthly chunks through 20260715, not the declared CSV"

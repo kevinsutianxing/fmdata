@@ -27,6 +27,26 @@ INDEX_CODES = {"000001.SH": "上证指数", "399001.SZ": "深证成指",
                "399006.SZ": "创业板指", "399106.SZ": "深证综指"}
 
 
+def recent_sessions(pro, today, calendar_path=None):
+    start = (datetime.strptime(today, "%Y%m%d") - timedelta(days=20)).strftime("%Y%m%d")
+    cal = pro.trade_cal(exchange="SSE", is_open="1", start_date=start, end_date=today)
+    if cal is None or cal.empty or "cal_date" not in cal:
+        path = calendar_path or Path("/data/fmdata/store/reference/trade_calendar.csv")
+        cal = pd.read_csv(path, dtype=str)
+        if not {"cal_date", "is_open"} <= set(cal) or cal.cal_date.max() < today:
+            raise RuntimeError("invalid upstream calendar and stale local calendar")
+        log("upstream calendar missing, using local trade_calendar.csv")
+    if "exchange" in cal:
+        cal = cal[cal.exchange == "SSE"]
+    if "is_open" in cal:
+        cal = cal[cal.is_open.astype(str) == "1"]
+    days = cal.cal_date.astype(str)
+    result = sorted(set(days[days.str.fullmatch("[0-9]{8}") & days.between(start, today)]))
+    if not result:
+        raise RuntimeError("no recent open sessions in calendar")
+    return result[-5:]
+
+
 def now_cst():
     return datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S")
 
@@ -124,11 +144,7 @@ def main():
     if args.date:
         targets = [args.date]
     else:
-        cal = pro.trade_cal(exchange="SSE", is_open="1",
-                            start=(datetime.now(CST) - timedelta(days=15)).strftime("%Y%m%d"),
-                            end=today)
-        # trade_cal 的 end 过滤不可靠(会返回未来年份日历), 必须显式截断
-        open_days = sorted(cal[cal["cal_date"] <= today]["cal_date"].astype(str))[-5:]
+        open_days = recent_sessions(pro, today)
         _probe = pd.read_csv(STORE / "ashare_limit_list.csv", dtype=str) if (STORE / "ashare_limit_list.csv").exists() else pd.DataFrame(columns=["trade_date", "limit_type", "ts_code"])
         _real_dates = set(_probe[_probe["ts_code"].notna() & (_probe["ts_code"] != "")]["trade_date"])
         targets = [d for d in open_days if d not in _real_dates]

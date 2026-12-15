@@ -8,3 +8,4 @@ file: market/chip_window_ext_20261001_20261027
 name: chip_window_ext_202610
 source: agent
 update_freq: manual
+manual_only: "frozen 20261001-20261027 multi-file export; no single CSV"

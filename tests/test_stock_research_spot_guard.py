@@ -49,7 +49,9 @@ def test_price_volume_shows_spot_latest_only_when_captured_today(monkeypatch, st
 
     monkeypatch.setattr(sr, "_scan_big", lambda *a, **k: px)
     monkeypatch.setattr(sr, "_read_small", fake_read)
-    out = sr._sec_price_volume("600000.SH", "600000", "20261127")
+    history = sr._sec_price_volume("600000.SH", "600000", "20261127")
+    assert "spot_latest" not in history["price"]
+    out = sr._sec_price_volume("600000.SH", "600000", TODAY)
     assert out["status"] == "ok" and out["price"]["latest"]["close"] == 1.05
     assert ("spot_latest" in out["price"]) is shown
     if shown:

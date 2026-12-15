@@ -6,14 +6,38 @@ import os
 import re
 from typing import Optional
 
-from fastapi import FastAPI, Query, Request
+from fastapi import FastAPI, Query, Request, HTTPException
 from fastapi.responses import JSONResponse
 
 from fmdata import config
-from fmdata.registry import list_datasets, load_recipe, load_all_recipes
+from fmdata.registry import InvalidRecipe, get_dataset as dataset_meta, list_datasets, load_recipe, load_all_recipes
 
 logger = logging.getLogger("fmdata.server")
 app = FastAPI(title="fmdata", version="0.3.0")
+
+
+@app.exception_handler(InvalidRecipe)
+async def invalid_yaml(request, exc):
+    return JSONResponse(status_code=422, content={"error": str(exc)})
+
+
+@app.get("/factor-results/{query_id}")
+def factor_result(query_id: str, request: Request):
+    import re
+    import time
+    from fastapi.responses import FileResponse
+    from fmdata.config import STORE_DIR
+    err = _check_admin_key(request)
+    if err:
+        return err
+    if not re.fullmatch("[0-9a-f]{32}", query_id):
+        raise HTTPException(422, "invalid query_id")
+    path = STORE_DIR / "factors/.queries" / (query_id + ".csv")
+    if not path.is_file() or path.stat().st_mtime < time.time() - 86400:
+        raise HTTPException(404, "unknown or expired query_id")
+    return FileResponse(path, media_type="text/csv", headers={"Cache-Control": "no-store"})
+
+
 
 # Admin API key for mutating endpoints (source: agent/remote)
 ADMIN_KEY = os.environ.get("FMDATA_ADMIN_KEY", "")
@@ -175,11 +199,8 @@ def _catalog_entry(name: str, ds: dict, recipes: dict) -> dict:
         "last_updated": ds.get("last_updated"),
         "has_recipe": bool(recipe),
         "update_freq": recipe.get("update_freq", ""),
-        "fetch_method": (
-            "recipe (auto-refresh)" if recipe.get("update_freq")
-            else "on-demand POST /fetch/{name}" if recipe
-            else "static file (no recipe — cannot refresh via API)"
-        ),
+        "fetch_method": _method(recipe),
+        "available": ds.get("available"),
         "endpoint": f"/data/{name}",
     }
 
@@ -198,8 +219,7 @@ def get_catalog(
 
     No auth — agents should be able to browse data without a key.
     """
-    datasets = list_datasets()
-    recipes = _all_recipes()
+    datasets, recipes = _discovery()
     include_set = set((include or "").split(",")) if include else set()
 
     groups = {"named": [], "statement_by_code": [], "dated_snapshot": [], "monthly_snapshot": [], "code_split": []}
@@ -255,8 +275,7 @@ def search_datasets(
     if not q.strip():
         return JSONResponse(status_code=400, content={"error": "q 参数不能为空"})
 
-    datasets = list_datasets()
-    recipes = _all_recipes()
+    datasets, recipes = _discovery()
     ql = q.lower()
 
     # Score every dataset (incl. code-splits — search should find them)
@@ -299,11 +318,8 @@ def search_datasets(
             "score": score,
             "rows": ds.get("rows", 0),
             "endpoint": f"/data/{name}",
-            "fetch_method": (
-                "recipe (auto-refresh)" if recipe.get("update_freq")
-                else "on-demand POST /fetch/{name}" if recipe
-                else "static file"
-            ),
+            "fetch_method": _method(recipe),
+            "available": ds.get("available"),
         })
 
     return {
@@ -314,17 +330,36 @@ def search_datasets(
     }
 
 
-def _all_recipes() -> dict:
-    """Load all recipes as {name: recipe_dict}. Lazy import to avoid startup cost."""
-    from fmdata.registry import load_registry
-    reg = load_registry()
-    recipes = {}
-    for name, ds in reg.get("datasets", {}).items():
-        # 2026-11-14: registry 曾混入 bool 型 recipe(moomoo_iv_history 手工登记脏值),
-        # 单条坏值让 /catalog 与 /search 整体 500 多日; 非 dict 一律跳过。
-        if isinstance(ds.get("recipe"), dict):
-            recipes[name] = ds["recipe"]
-    return recipes
+def _discovery():
+    """Overlay live recipes without rebuilding or mutating the shared registry."""
+    from fmdata.config import STORE_DIR
+    datasets = list_datasets()
+    recipes = load_all_recipes()
+    for name, recipe in recipes.items():
+        datasets.setdefault(name, {"category": recipe.get("category", ""), "file": recipe.get("file")})
+    for name, ds in list(datasets.items()):
+        path = STORE_DIR / (ds.get("file") or "")
+        if not path.exists() and name not in recipes:
+            del datasets[name]
+            continue
+        if name == "factor_catalog" and path.is_file():
+            import csv
+            with path.open(newline="") as stream:
+                ds["rows"] = max(0, sum(1 for _ in csv.reader(stream)) - 1)
+        ds["available"] = path.is_file()
+    return datasets, recipes
+
+
+def _method(recipe):
+    if not recipe:
+        return "static file"
+    if recipe.get("retired"):
+        return "retired"
+    if recipe.get("manual_only"):
+        return "manual only"
+    if recipe.get("update_freq", "").replace("_", "").lower() in ("", "manual", "ondemand"):
+        return "on-demand POST /fetch/{name}"
+    return "scheduled recipe"
 
 
 # ---- Health ----
@@ -351,18 +386,22 @@ def health_data(category: Optional[str] = Query(None, description="Filter by cat
             continue
         total += 1
 
-        # Empty dataset (0 rows or rows field missing)
-        rows = ds.get("rows", 0)
-        if rows == 0:
-            empty.append({"name": name, "category": ds.get("category", ""), "has_recipe": "recipe" in ds})
-            continue
-
         # File missing on disk
         file_rel = ds.get("file", "")
         if file_rel:
             fpath = STORE_DIR / file_rel
             if not fpath.exists():
                 file_missing.append({"name": name, "file": file_rel})
+                continue
+
+        if not ds.get("rows"):
+            is_empty = True
+            if file_rel and fpath.is_file() and fpath.suffix == ".csv":
+                with fpath.open("rb") as stream:
+                    next(stream, None)
+                    is_empty = not next(stream, None)
+            if is_empty:
+                empty.append({"name": name, "category": ds.get("category", ""), "has_recipe": "recipe" in ds})
                 continue
 
         # Stale or never updated
@@ -384,8 +423,13 @@ def health_data(category: Optional[str] = Query(None, description="Filter by cat
 
 @app.get("/data/{name}")
 def get_dataset_data(
-    name: str,
-    limit: Optional[int] = Query(None, description="只读前 N 行（大表必须，避免整机 OOM）"),
+    name: str, request: Request,
+    code: Optional[str] = None, symbol: Optional[str] = None, ts_code: Optional[str] = None,
+    source: Optional[str] = None, date_from: Optional[str] = None, date_to: Optional[str] = None,
+    columns: Optional[str] = None, start: Optional[str] = None, end: Optional[str] = None,
+    date_col: Optional[str] = None, tail: Optional[int] = Query(None, ge=1, le=200000),
+    format: str = "json",
+    limit: Optional[int] = Query(None, ge=1, le=200000, description="只读前 N 行（大表必须，避免整机 OOM）"),
     full: bool = Query(False, description="显式确认拉全量大表（>64MB 文件须显式声明）"),
 ):
     """Get data for any dataset by name. Works for all categories.
@@ -398,8 +442,17 @@ def get_dataset_data(
 
     _BIG_FILE_BYTES = 64 * 1024 * 1024
 
-    datasets = list_datasets()
-    ds = datasets.get(name)
+    from fmdata.data_slice import scan
+    params = request.query_params
+    unknown = set(params) - set("code symbol ts_code source date_from date_to columns start end date_col tail format limit full".split())
+    if unknown or len(params.multi_items()) != len(set(params)):
+        raise HTTPException(422, "unknown or repeated parameters: " + ",".join(sorted(unknown)))
+    if format not in ("json", "csv") or sum(x is not None for x in (code, symbol, ts_code)) > 1:
+        raise HTTPException(422, "invalid format or conflicting identifiers")
+    if (start and date_from) or (end and date_to):
+        raise HTTPException(422, "conflicting date filters")
+    start, end = start or date_from, end or date_to
+    ds = dataset_meta(name)
     if not ds:
         return JSONResponse(status_code=404, content={"error": f"dataset '{name}' not found"})
 
@@ -421,7 +474,7 @@ def get_dataset_data(
         return JSONResponse(status_code=404, content={"error": f"data file for '{name}' not found on disk"})
 
     try:
-        if file_path.stat().st_size > _BIG_FILE_BYTES and not full and not limit:
+        if file_path.stat().st_size > _BIG_FILE_BYTES and not full and not any((limit, tail, code, ts_code, symbol, start, end, source)):
             return JSONResponse(status_code=413, content={
                 "error": "file_too_large",
                 "file": str(file_path),
@@ -436,22 +489,24 @@ def get_dataset_data(
         read_path = file_path
         if pq_path.is_file() and pq_path.stat().st_mtime >= file_path.stat().st_mtime:
             read_path = pq_path
+        args = (limit, full, tail, columns, ts_code if ts_code is not None else code,
+                symbol, start, end, date_col, source)
         try:
-            if str(read_path).endswith(".parquet"):
-                if limit:
-                    df = pd.read_parquet(read_path).head(int(limit))
-                else:
-                    df = pd.read_parquet(read_path)
-            else:
-                df = pd.read_csv(read_path, nrows=limit) if limit else pd.read_csv(read_path)
+            df = scan(read_path, *args)
+        except HTTPException:
+            raise
         except Exception:
-            if read_path != file_path:  # parquet 损坏/不兼容 → 回退 CSV
-                df = pd.read_csv(file_path, nrows=limit) if limit else pd.read_csv(file_path)
-            else:
+            if read_path == file_path:
                 raise
+            df = scan(file_path, *args)
+        if format == "csv":
+            from fastapi.responses import Response
+            return Response(df.to_csv(index=False), media_type="text/csv")
         return _df_to_json(df, allow_oversize=full)
-    except Exception as e:
-        return JSONResponse(status_code=500, content={"error": f"failed to read {name}: {str(e)}"})
+    except HTTPException:
+        raise
+    except Exception:
+        return JSONResponse(status_code=500, content={"error": f"failed to read {name}"})
 
 
 # ---- Recipes ----
@@ -501,13 +556,22 @@ async def fetch_dataset_endpoint(name: str, request: Request):
         auth_err = _check_admin_key(request)
         if auth_err:
             return auth_err
-    body_params = None
     try:
-        body = await request.json()
-        if isinstance(body, dict) and isinstance(body.get("params"), dict):
-            body_params = body["params"]
-    except Exception:
-        body_params = None
+        body = await request.json() if await request.body() else {}
+    except ValueError:
+        raise HTTPException(400, "invalid JSON")
+    if not isinstance(body, dict) or set(body) - {"params"} or not isinstance(body.get("params", {}), dict):
+        raise HTTPException(400, "expected {params: {...}}")
+    body_params = body.get("params")
+    if name == "factor_query" and body_params is not None:
+        if not body_params.get("factor_id") or set(body_params) - {"factor_id", "trade_date", "ts_code"}:
+            raise HTTPException(400, "factor_id required, optional trade_date and ts_code")
+    if name == "cboe_historical" and body_params:
+        tickers = body_params.get("tickers")
+        if not isinstance(tickers, list) or not tickers or not all(
+            isinstance(x, str) and re.fullmatch(r"[A-Za-z0-9_.^-]{1,20}", x) for x in tickers
+        ):
+            raise HTTPException(400, "expected tickers list")
     from fmdata.recipe_fetcher import fetch_dataset as do_fetch
     # 2026-11-16 修: async 端点直调阻塞 fetch(subprocess/网络)会冻结事件循环——
     # 一个卡住的 agent recipe 让整个 fmdata 连 /health 都无响应(实测 compute_industry_median
@@ -518,7 +582,17 @@ async def fetch_dataset_endpoint(name: str, request: Request):
     # return 2xx — otherwise status-code-only monitors see "200 OK" while data goes stale
     # for days (us_stock_spot silently failed 12 days this way, 2026-07-20→08-01).
     if isinstance(result, dict) and result.get("status") == "error":
-        return JSONResponse(status_code=502, content=result)
+        msg = result.get("message", "").lower()
+        status = result.get("http_status", 502)
+        if "allowlist" in msg or "not allowed" in msg:
+            status = 403
+        elif msg.startswith("retired:"):
+            status = 410
+        elif "timeout" in msg or "timed out" in msg:
+            status = 504
+        elif msg.startswith(("unknown source", "missing ", "unsupported command", "empty command")):
+            status = 400
+        return JSONResponse(status_code=status, content=result)
     return result
 
 
@@ -575,7 +649,7 @@ def validate_codes(
     has_error = False
 
     for code in code_list:
-        ts_code = code if "." in code else (f"{code}.SZ" if code.startswith(("0", "3")) else f"{code}.SH")
+        ts_code = code if "." in code else (f"{code}.SZ" if code.startswith(("0", "3")) else f"{code}.BJ" if code.startswith(("4", "8", "92")) else f"{code}.SH")
         pure = code.split(".")[0]
         stock_name = stock_map.get(ts_code, "")
 
@@ -746,7 +820,7 @@ def get_stock_daily(
     from fmdata.fetcher import TushareFetcher, AkshareFetcher
     from fmdata.reference import stock_list
 
-    ts_code = code if "." in code else f"{code}.SZ" if code.startswith(("0", "3")) else f"{code}.SH"
+    ts_code = code if "." in code else f"{code}.SZ" if code.startswith(("0", "3")) else f"{code}.BJ" if code.startswith(("4", "8", "92")) else f"{code}.SH"
 
     if validate_first:
         df_ref = stock_list()
@@ -812,13 +886,15 @@ def create_recipe(request: Request, recipe: dict):
         return JSONResponse(status_code=400, content={"status": "error", "message": "recipe must have a 'name'"})
 
     # Validate name format
-    if not RECIPE_NAME_RE.match(name):
+    if not isinstance(name, str) or not RECIPE_NAME_RE.fullmatch(name):
         return JSONResponse(status_code=400, content={
             "status": "error",
             "message": f"recipe name must match [A-Za-z0-9_-]+, got: '{name}'",
         })
 
     source = recipe.get("source", "")
+    if source not in SAFE_SOURCES | DANGEROUS_SOURCES:
+        raise HTTPException(400, "unknown recipe source")
     if source in DANGEROUS_SOURCES:
         # Require admin key for agent/remote recipes
         auth_err = _check_admin_key(request)
@@ -835,6 +911,8 @@ def create_recipe(request: Request, recipe: dict):
         return JSONResponse(status_code=400, content={"status": "error", "message": f"missing fields: {missing}"})
 
     fetch_cfg = recipe.get("fetch", {})
+    if not isinstance(fetch_cfg, dict):
+        raise HTTPException(400, "fetch must be a mapping")
     # Safe sources require func field; agent/remote require command
     if source in SAFE_SOURCES and "func" not in fetch_cfg:
         return JSONResponse(status_code=400, content={"status": "error", "message": "fetch.func is required for safe sources"})
@@ -843,12 +921,22 @@ def create_recipe(request: Request, recipe: dict):
 
     recipe.setdefault("category", "market")
     recipe.setdefault("file", f"{recipe['category']}/{name}.csv")
+    from pathlib import Path
+    file = recipe["file"]
+    if not isinstance(file, str) or not file or Path(file).is_absolute() or any(
+        part.startswith(".") for part in Path(file).parts
+    ) or not (config.STORE_DIR / file).resolve().is_relative_to(config.STORE_DIR.resolve()):
+        raise HTTPException(400, "file must be a relative store path")
 
     import yaml as _yaml
     RECIPES_DIR.mkdir(parents=True, exist_ok=True)
     recipe_path = RECIPES_DIR / f"{name}.yaml"
-    with open(recipe_path, "w") as f:
-        _yaml.dump(recipe, f, default_flow_style=False, allow_unicode=True)
+    from fmdata.safe_io import locked, publishing
+    with locked(recipe_path):
+        if recipe_path.exists():
+            raise HTTPException(409, "recipe already exists")
+        with publishing(recipe_path) as f:
+            _yaml.dump(recipe, f, default_flow_style=False, allow_unicode=True)
 
     # 不做全量 registry 重建：重建要把整个 store 扫一遍，在服务进程里实测占住 5 分多钟（12-02、12-05 各两次，
     # SZ3-068 / SZ3-087）。这条配方由首次 fetch 自动登记——同手放 yaml 再 POST /fetch/{name} 那条路。
@@ -864,6 +952,7 @@ def create_recipe(request: Request, recipe: dict):
         "recipe": name,
         "file": str(recipe_path),
         "fetch_result": fetch_result,
+        "ready": bool(fetch_result and fetch_result.get("status") == "ok"),
     }
 
 
@@ -872,6 +961,12 @@ def how_to_add():
     """Agent guide: how to add missing data to fmdata instead of bypassing it."""
     return {
         "principle": "fmdata is the data governance layer. If data is missing, ADD it here — never bypass to tushare/akshare directly.",
+        "query_contract": {
+            "slice": "GET /data/{name}?code=600519&start=20240101&columns=ts_code,ann_date&tail=10",
+            "date": "start/end inclusive, date_col selects date field; tail uses file order",
+            "factors": "GET /data/factor_catalog?source=sw2; POST /fetch/factor_query with params.factor_id and monthly trade_date YYYYMM; GET result_url with same key within 24h",
+            "create": "_auto_fetch=false registers only. Check ready before reading data.",
+        },
         "mandatory_protocol": {
             "before_any_stock_data": "GET /validate?codes=YOUR_CODES — must return valid=true",
             "with_data_endpoints": "Add &validate_first=true to auto-validate codes",
@@ -926,7 +1021,7 @@ def how_to_add():
             {
                 "step": 5,
                 "action": "Restart fmdata",
-                "command": "sudo systemctl restart fmdata",
+                "command": "systemctl --user restart fmdata",
                 "note": "Only needed if you added a new route in server.py. Recipes are auto-discovered."
             }
         ],

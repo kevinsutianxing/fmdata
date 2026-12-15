@@ -8,3 +8,4 @@ fetch:
   output: factors/factor_matrix_unified.csv
   timeout: 300
 update_freq: on_demand
+retired: use factor_matrix_unified

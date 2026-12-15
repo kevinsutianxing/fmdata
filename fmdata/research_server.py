@@ -351,6 +351,8 @@ def gfclaw_query(
         )
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail={"error": str(e)})
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
     return json.loads(json.dumps(result, ensure_ascii=False, default=str))
 
 

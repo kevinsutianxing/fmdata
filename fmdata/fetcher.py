@@ -1,5 +1,7 @@
 """Unified data fetching layer with rate limiting, retry, and caching."""
 import time
+import threading
+import hashlib
 import logging
 import functools
 from datetime import datetime
@@ -23,32 +25,45 @@ class _RateLimiter:
     def __init__(self, interval):
         self.interval = interval
         self._last_call = 0.0
+        self._lock = threading.Lock()
 
     def wait(self):
-        elapsed = time.time() - self._last_call
-        if elapsed < self.interval:
-            time.sleep(self.interval - elapsed)
-        self._last_call = time.time()
+        with self._lock:
+            delay = self.interval - (time.monotonic() - self._last_call)
+            if delay > 0:
+                time.sleep(delay)
+            self._last_call = time.monotonic()
 
 
 class _Cache:
     def __init__(self, ttl):
         self.ttl = ttl
         self._store = {}
+        self._lock = threading.Lock()
 
     def get(self, key):
-        if key in self._store:
-            result, ts = self._store[key]
-            if time.time() - ts < self.ttl:
-                return result
-            del self._store[key]
-        return None
+        with self._lock:
+            item = self._store.pop(key, None)
+            if item and time.monotonic() - item[1] < self.ttl:
+                self._store[key] = item
+                return item[0].copy()
 
     def set(self, key, value):
-        self._store[key] = (value, time.time())
+        if value.memory_usage(deep=True).sum() > 1024 * 1024:
+            return
+        with self._lock:
+            self._store[key] = (value.copy(), time.monotonic())
+            if len(self._store) > 64:
+                del self._store[next(iter(self._store))]
 
     def clear(self):
-        self._store.clear()
+        with self._lock:
+            self._store.clear()
+
+
+_TS_LIMIT = _RateLimiter(TUSHARE_RATE_LIMIT)
+_AK_LIMIT = _RateLimiter(AKSHARE_RATE_LIMIT)
+_SHARED = _Cache(CACHE_TTL)
 
 
 class TushareFetcher:
@@ -57,14 +72,15 @@ class TushareFetcher:
         if not self._token:
             raise ValueError("TUSHARE_TOKEN not set (env var or constructor arg)")
         self._pro = ts.pro_api(self._token)
-        self._limiter = _RateLimiter(TUSHARE_RATE_LIMIT)
-        self._cache = _Cache(CACHE_TTL)
+        self._limiter = _TS_LIMIT
+        self._cache = _SHARED
 
     def _call(self, api_name, cache_key=None, **kwargs):
         if cache_key:
+            cache_key = ("TUSHARE", hashlib.sha256(self._token.encode()).digest(), api_name, cache_key, repr(sorted(kwargs.items())))
             cached = self._cache.get(cache_key)
             if cached is not None:
-                logger.debug(f"cache hit: {cache_key}")
+                logger.debug("cache hit")
                 return cached
 
         for attempt in range(MAX_RETRIES):
@@ -129,11 +145,12 @@ class TushareFetcher:
 
 class AkshareFetcher:
     def __init__(self):
-        self._limiter = _RateLimiter(AKSHARE_RATE_LIMIT)
-        self._cache = _Cache(CACHE_TTL)
+        self._limiter = _AK_LIMIT
+        self._cache = _SHARED
 
     def _call(self, func_name, cache_key=None, **kwargs):
         if cache_key:
+            cache_key = ("AKSHARE", None, func_name, cache_key, repr(sorted(kwargs.items())))
             cached = self._cache.get(cache_key)
             if cached is not None:
                 return cached
