@@ -1,11 +1,11 @@
 name: daily_basic_dividend_history
 category: market
-description: "A股全市场日级股息率dv_ttm及估值历史，按交易日和月份分片，可断点续跑"
-file: market/daily_basic_dividend_history.csv
+description: "A股股息率及估值冻结档案，20130104 至 20260715。163 个月分片，3284 个交易日。仅供历史查询，不作最新估值或 PIT 认证。"
+file: market/daily_basic_dividend_history.parquet
 source: agent
-update_freq: on_demand
+update_freq: manual
 fetch:
-  command: python3 /home/ubuntu/fmdata/scripts/fetch_daily_basic_dividend.py
+  command: python3 /home/ubuntu/fmdata/scripts/compact_dividend_history.py
   timeout: 900
-  output: market/daily_basic_dividend_history.csv
-manual_only: "manual partition job, produces monthly chunks through 20260715, not the declared CSV"
+  output: market/daily_basic_dividend_history.parquet
+manual_only: "frozen archive through 20260715; rebuild locally with scripts/compact_dividend_history.py"
