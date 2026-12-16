@@ -658,21 +658,41 @@ def write_raw_if_absent(payload: dict, raw_path: Path) -> bool:
     return True
 
 
-def use_fallback(ticker: str, cboe_payload: dict, expected_date: str) -> dict:
+def use_fallback(ticker: str, cboe_payload: dict, expected_date: str, notes: dict[str, str] | None = None) -> dict:
     """Cboe 的链归属日落后 → 取 Nasdaq 期权链, 只在它的归属日正好是期望的交易日时才换;
-    取不到、归属日不是这一天 (也停更, 或已经跨到隔夜盘的第二天) 都留 Cboe 的。"""
+    取不到、归属日不是这一天 (也停更, 或已经跨到隔夜盘的第二天) 都留 Cboe 的。
+    留 Cboe 的时候把原因记进 notes (标的 → 原因), 告警末行要用 (2026-12-16)。"""
     cboe_date = us_trade_date(cboe_payload.get("timestamp", ""))
     try:
         alt = nasdaq_chain(ticker)
     except Exception as exc:  # noqa: BLE001 - 替代源出任何问题都不影响主流程
         log(f"  [fallback] {ticker}: Nasdaq 没取到, 留 Cboe 的 ({exc})")
+        if notes is not None:
+            notes[ticker] = f"Nasdaq 没取到: {str(exc).removeprefix(ticker + ' ')[:120]}"
         return cboe_payload
     alt_date = alt["_origin"]["session_date"]
     if alt_date != expected_date:
         log(f"  [fallback] {ticker}: Nasdaq 归属 {alt_date}, 期望 {expected_date} (Cboe 停在 {cboe_date}), 不换")
+        if notes is not None:
+            notes[ticker] = f"Nasdaq 的归属日是 {alt_date}, 不是 {expected_date}"
         return cboe_payload
     log(f"  [fallback] {ticker}: Cboe 停在 {cboe_date}, 改用 Nasdaq 期权链 ({alt_date})")
     return alt
+
+
+def describe_missing(ticker: str, cboe_date: str, expected_date: str, notes: dict[str, str]) -> str:
+    """告警末行里一只没取到期望那一期的标的怎么写 (2026-12-16)。原先写「X 停在 20261123」, 读起来像数据停在那天 ——
+    停的其实只是 Cboe 的文件, 这只的曲面一直走替代源、表里到前一个交易日; 06:13 的告警因此被当成停更。
+    分开写三件事: 缺的是哪一期、为什么没换成替代源、表里实际到哪一天。"""
+    last = "表里没有这一只"
+    table = STORE / "iv_surface_summary.csv"
+    if table.exists():
+        with table.open(newline="") as f:
+            dates = [r["snapshot_date"] for r in csv.DictReader(f) if r["ticker"] == ticker]
+        if dates:
+            last = f"表里到 {max(dates)}"
+    return (f"{ticker}: {expected_date} 这一期没取到 (Cboe 文件停在 {cboe_date or '认不出日期'}, "
+            f"替代源没换成: {notes.get(ticker, '原因见日志')}); {last}")
 
 
 def main() -> int:
@@ -718,6 +738,7 @@ def main() -> int:
     all_rows: list[dict] = []
     failed: list[str] = []           # 请求就失败的
     behind: dict[str, str] = {}      # 取到了、但不是期望交易日的（Cboe 停更又换不了源）：标的 → 停在哪一天
+    fallback_notes: dict[str, str] = {}   # 替代源没换成的原因（告警末行用）：标的 → 原因
     fresh = stale = 0
     fell_back: list[str] = []        # 用了替代源的标的
     not_tried: list[str] = []        # 整班停下时没轮到的
@@ -738,7 +759,7 @@ def main() -> int:
         observed_at = payload.get("timestamp", "")
         snapshot_date = us_trade_date(observed_at)
         if snapshot_date < expected_date:      # Cboe 停更 → 试替代源
-            payload = use_fallback(ticker, payload, expected_date)
+            payload = use_fallback(ticker, payload, expected_date, fallback_notes)
             observed_at = payload["timestamp"]
             snapshot_date = payload.get("_origin", {}).get("session_date") or us_trade_date(observed_at)
             if "_origin" in payload:
@@ -785,7 +806,7 @@ def main() -> int:
         + (f" not_tried={len(not_tried)}" if not_tried else ""))
     missing = failed + not_tried + sorted(behind)
     if missing:
-        why = "；".join(f"{t} 停在 {d}" for t, d in sorted(behind.items()))
+        why = "；".join(describe_missing(t, d, expected_date, fallback_notes) for t, d in sorted(behind.items()))
         log(f"missing tickers ({len(missing)}): {', '.join(missing)}｜{why or '请求失败'}"
             + (f"｜整班停下，另有 {len(not_tried)} 只没轮到" if not_tried else ""))
     if cal_date is not None:      # 日历可用：期望交易日缺一只就算没干完

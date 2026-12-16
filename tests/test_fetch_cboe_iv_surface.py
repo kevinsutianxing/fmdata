@@ -652,6 +652,60 @@ def test_use_fallback_keeps_cboe_when_nasdaq_fails(monkeypatch, capsys):
     assert "Nasdaq 没取到" in capsys.readouterr().out
 
 
+# ---------- E3. 没取到期望那一期时，告警末行怎么说 (2026-12-16) ----------
+# 06:13 的告警末行写「KLAC 停在 20261123」，被读成数据停在 11-23：停的只是 Cboe 的文件，
+# 这只一直走替代源、表里到前一个交易日。末行改成三件事分开写：缺哪一期、为什么没换成替代源、表里到哪一天。
+
+
+@pytest.mark.parametrize("stub, expected, want", [
+    ("rejected", "20270309", "Nasdaq 没取到: info 的收盘价 142.55 离期权链平价远期 144.5500 超过 1%, 不可信"),
+    ("next_day", "20270309", "Nasdaq 的归属日是 20270310, 不是 20270309"),
+    ("long", "20270309", "Nasdaq 没取到: " + "x" * 120),     # 报错原文只带前 120 个字符
+])
+def test_use_fallback_records_why_it_kept_cboe(monkeypatch, capsys, stub, expected, want):
+    notes = {}
+    if stub == "rejected":                 # 收盘价离平价远期 1.38%, 链里没有末笔: 照旧拒绝
+        _stub_nasdaq_chain(monkeypatch, _info("Mar 9, 2027 6:40 PM ET", "$145.20", _CLOSE), _chain_rows(_LAG_MIDS))
+    elif stub == "next_day":               # Nasdaq 已经跨到下一个交易日
+        _stub_nasdaq(monkeypatch, _info("Mar 10, 2027 6:40 PM ET", "$145.20", _secondary("$141.90", day="Mar 10, 2027")),
+                     _chain_rows())
+    else:
+        def boom(ticker):
+            raise RuntimeError(f"{ticker} " + "x" * 300)
+        monkeypatch.setattr(mod, "nasdaq_chain", boom)
+    assert mod.use_fallback("KLAC", _CBOE, expected, notes) is _CBOE
+    assert notes == {"KLAC": want}
+    assert set(_CBOE) == {"timestamp", "data"}      # 留 Cboe 的那份原样不动（它还要进原始档），原因不往里塞
+
+
+def test_describe_missing_separates_file_date_reason_and_where_the_table_stops(tmp_path, monkeypatch):
+    monkeypatch.setattr(mod, "STORE", tmp_path)
+    notes = {"KLAC": "Nasdaq 没取到: info 的收盘价 132.66 离期权链平价远期 134.4091 超过 1%, 不可信"}
+    head = "KLAC: 20261215 这一期没取到 (Cboe 文件停在 20261123, 替代源没换成: " + notes["KLAC"] + "); "
+    assert mod.describe_missing("KLAC", "20261123", "20261215", notes) == head + "表里没有这一只"      # 累计表还没有
+    mod.append_cumulative([_row(snapshot_date="20261211", ticker="KLAC"), _row(snapshot_date="20261214", ticker="KLAC"),
+                           _row(snapshot_date="20261215", ticker="AMAT")], tmp_path / "iv_surface_summary.csv")
+    assert mod.describe_missing("KLAC", "20261123", "20261215", notes) == head + "表里到 20261214"     # 只看这一只自己的
+    assert mod.describe_missing("RUT", "", "20261215", {}) == (
+        "RUT: 20261215 这一期没取到 (Cboe 文件停在 认不出日期, 替代源没换成: 原因见日志); 表里没有这一只")
+
+
+def test_main_missing_line_tells_which_session_why_and_where_the_table_stops(tmp_path, monkeypatch, capsys):
+    _main_setup(monkeypatch, tmp_path, "20261125", stale={"RUT"})
+    mod.append_cumulative([_row(snapshot_date="20261124", ticker="RUT")], tmp_path / "iv_surface_summary.csv")
+    why = "Nasdaq 没取到: info 的收盘价 100.0 离期权链平价远期 101.5 超过 1%, 不可信"
+
+    def stub(ticker, payload, expected, notes=None):
+        if notes is not None:
+            notes[ticker] = why
+        return payload
+    monkeypatch.setattr(mod, "use_fallback", stub)
+    assert mod.main() == 1
+    assert capsys.readouterr().out.strip().split("\n")[-1] == (
+        "missing tickers (1): RUT｜RUT: 20261125 这一期没取到 (Cboe 文件停在 20261120, 替代源没换成: "
+        + why + "); 表里到 20261124")
+
+
 # ---------- F. 和日线脚本共用的那一层 (cboe_fetch, 2026-12-08 对齐) ----------
 # 以前日线脚本有的规矩这里没有：限流退避、被拖慢时不干等、交易日过滤。现在两边共用 cboe_fetch.py。
 # cf 是脚本加载时 import 进来的那一份（和脚本同一个目录）。
@@ -831,7 +885,7 @@ def _main_setup(monkeypatch, tmp_path, cal_value, stale=(), fail=(), abort_at=No
     monkeypatch.setattr(mod, "STORE", tmp_path)
     monkeypatch.setattr(mod, "calendar_expected_us_trade_date",
                         (lambda *a, **k: cal_value) if cal_value else (lambda *a, **k: None))
-    monkeypatch.setattr(mod, "use_fallback", lambda ticker, payload, expected: payload)
+    monkeypatch.setattr(mod, "use_fallback", lambda ticker, payload, expected, notes=None: payload)
     monkeypatch.setattr(mod.time, "sleep", lambda s: None)
     monkeypatch.setattr(mod, "print_run_header", lambda: ("2026-11-25T22:07:00Z", "20261125"))   # 期望交易日钉死，不看跑测试的时刻
     monkeypatch.setenv("FMDATA_PARAMS", '{"tickers": ["SPY", "QQQ", "RUT"]}')
@@ -865,7 +919,8 @@ def test_main_alerts_when_one_ticker_is_stale(tmp_path, monkeypatch, capsys):
     assert mod.main() == 1
     lines = capsys.readouterr().out.strip().split("\n")
     assert "tickers_ok=3/3 fresh=2 stale=1 fallback=0" in lines[-2]
-    assert lines[-1] == "missing tickers (1): RUT｜RUT 停在 20261120"
+    assert lines[-1] == ("missing tickers (1): RUT｜RUT: 20261125 这一期没取到 (Cboe 文件停在 20261120, "
+                         "替代源没换成: 原因见日志); 表里到 20261120")     # 留的是 Cboe 11-20 那份旧链，表里这只也只到 11-20
 
 
 def test_main_counts_request_failures_as_missing(tmp_path, monkeypatch, capsys):
@@ -877,9 +932,12 @@ def test_main_counts_request_failures_as_missing(tmp_path, monkeypatch, capsys):
 def test_main_keeps_the_old_rule_when_calendar_unavailable(tmp_path, monkeypatch, capsys):
     # 日历不可用：期望日本身就算不准，照旧只看请求失败的比例（一只停更不告警）
     _main_setup(monkeypatch, tmp_path, None, stale={"RUT"})
+    mod.append_cumulative([_row(snapshot_date="20261124", ticker="RUT")], tmp_path / "iv_surface_summary.csv")
     assert mod.main() == 0
     out = capsys.readouterr().out
-    assert "missing tickers (1): RUT｜RUT 停在 20261120" in out        # 日志里照样列出来，只是不告警
+    # 日志里照样列出来，只是不告警。停的只是 Cboe 的文件 (11-20)，表里这只到 11-24 —— 12-16 06:13 的告警就是这个样子
+    assert ("missing tickers (1): RUT｜RUT: 20261125 这一期没取到 (Cboe 文件停在 20261120, 替代源没换成: "
+            "原因见日志); 表里到 20261124") in out
 
 
 def test_main_returns_error_when_the_run_is_aborted(tmp_path, monkeypatch, capsys):
