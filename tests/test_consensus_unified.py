@@ -1,3 +1,4 @@
+import pytest
 from datetime import date
 from fmdata import consensus as c
 from fmdata import stock_research as sr
@@ -168,3 +169,32 @@ def test_raw_never_consumes_retired_tables(monkeypatch):
     )
     out = sr._sec_consensus("600519.SH", "600519", sr._today_shanghai_ymd())
     assert used == [c.EM, c.THS] and out["annual"] == [] and out["status"] == "empty"
+
+
+@pytest.mark.parametrize("raw", [1, 1.0, "000001", "1.0", "000001.SZ"])
+def test_sz_leading_zero_matches_both_csv_feeds(monkeypatch, raw):
+    import pandas as pd
+
+    monkeypatch.setattr(c, "load", lambda *args: [])
+    today = sr._today_shanghai_ymd()
+    year = int(today[:4])
+
+    def source(name):
+        values = (
+            {"YEAR2": year, "YEAR_MARK2": "E", "EPS2": 2.171}
+            if name == c.EM
+            else {"预测指标": "净利润(元)", f"预测{year}-平均": "420亿"}
+        )
+        return pd.DataFrame(
+            [
+                dict(SECURITY_CODE=code, UPDATE_DATE=today, **values)
+                for code in [raw, 10, 1000, "000001.SH"]
+            ]
+        )
+
+    monkeypatch.setattr(sr, "_read_small", source)
+    result = sr._sec_consensus("000001.SZ", "000001", today)
+    assert result["annual"][0]["eps"]["value"] == 2.171
+    assert result["annual"][0]["net_profit_cny"]["value"] == 42000000000
+    assert len(result["机构评级"]) == len(result["一致预期明细"]) == 1
+    assert result["机构评级"][0]["SECURITY_CODE"] == "000001"

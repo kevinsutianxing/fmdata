@@ -1176,7 +1176,14 @@ def _sec_consensus(ts: str, c6: str, as_of: str) -> dict[str, Any]:
         for name, label in ((consensus.EM,"机构评级"), (consensus.THS,"一致预期明细")):
             try:
                 frame = _read_small(name)
-                matched = frame[_code_mask(frame["SECURITY_CODE"], c6, ts)] if not frame.empty else frame
+                matched = frame
+                if not frame.empty:
+                    # CSV inference loses leading zeros on Shenzhen codes (000001 -> 1).
+                    codes = frame["SECURITY_CODE"].astype("string").str.strip().str.replace(
+                        r"^([0-9]{1,6})[.]0+$", r"\1", regex=True
+                    ).str.zfill(6)
+                    matched = frame[codes.isin([c6, ts.upper()])].copy()
+                    matched["SECURITY_CODE"] = c6
                 fresh = _snapshot_dataset_freshness(name, matched, as_of, max_gap_days=consensus.MAX_DAYS[name])
                 if matched.empty or (fresh.get("lag_days") or 0) < 0:
                     fresh.update(stale=True, stale_reason="no coverage or future snapshot")
