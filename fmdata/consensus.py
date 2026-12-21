@@ -1,0 +1,517 @@
+"""Calendar-year A-share consensus. Never blend periods, ratios, proxy estimates or vintages."""
+
+from __future__ import annotations
+
+import math
+import re
+import threading
+from datetime import date, timedelta
+
+import pyarrow.dataset as ds
+
+from fmdata import gfclaw_store as gf
+
+ROLL = "ana_consensus_rolling_daily"
+SNAP = "ana_consensus_snap"
+EVENT = "ana_earning_forecast_event"
+EM = "analyst_consensus"
+THS = "consensus_detail"
+MAX_DAYS = {ROLL: 7, EM: 14, THS: 14, SNAP: 30}
+SPREAD = 0.05
+# Keep concurrent scans under the service's 1.6 GiB cgroup limit.
+_SCANS = threading.BoundedSemaphore(2)
+COLUMNS = {
+    ROLL: "sample_day benchmark_horizon_day source_updated_at rolling_type_tag eps_value net_profit_value revenue_value",
+    SNAP: "sample_day horizon_day source_updated_at forecast_cycle_type institution_count eps_institution_count eps_mean eps_median eps_min eps_max eps_dispersion",
+    EVENT: "forecast_day ingest_day horizon_day source_updated_at collected_at forecast_record_id research_org_label analyst_label consensus_eligible_flag eps_basic_forecast eps_calculated valid_until_day",
+}
+
+
+def day(value):
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except (ValueError, TypeError):
+        return None
+
+
+def number(value):
+    try:
+        n = float(value)
+        return n if math.isfinite(n) else None
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def amount(value):
+    m = re.fullmatch(
+        r"([-+]?\d+(?:\.\d+)?)(亿|万)?元?", str(value).replace(",", "").strip()
+    )
+    if not m:
+        return None
+    return number(float(m[1]) * {"亿": 1e8, "万": 1e4, None: 1}[m[2]])
+
+
+def months(start, end):
+    cur = start.replace(day=1)
+    while cur <= end:
+        yield cur.strftime("%Y-%m")
+        cur = (cur.replace(day=28) + timedelta(days=4)).replace(day=1)
+
+
+def load(name, ticker, start, end, historical):
+    """Bound the scan, with explicit projection, update-time gate and no in-flight PIT partitions."""
+    field = "ingest_day" if name == EVENT else "sample_day"
+    root = gf.GFCLAW_ROOT / name
+    if not root.is_dir():
+        raise FileNotFoundError(name)
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+
+    current = dt.datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m")
+    condition = (
+        (ds.field("ticker_id") == ticker)
+        & (ds.field(field) >= start)
+        & (ds.field(field) <= end)
+    )
+    rows = []
+    with _SCANS:
+        for month in months(start, end):
+            if historical and month >= current:
+                continue
+            part = root / ("period=" + month)
+            paths = sorted(
+                str(p) for p in part.glob("*.parquet") if not p.name.startswith("_")
+            )
+            if not paths:
+                if month == current:
+                    continue
+                raise FileNotFoundError(month)
+            batches = ds.dataset(paths, format="parquet").to_batches(
+                filter=condition,
+                columns=COLUMNS[name].split(),
+                batch_size=8192,
+                batch_readahead=1,
+                fragment_readahead=1,
+                use_threads=False,
+            )
+            for batch in batches:
+                if batch.num_rows:
+                    rows.extend(batch.to_pylist())
+    return rows
+
+
+def visible(row, asof, field="sample_day"):
+    when, updated = day(row.get(field)), day(row.get("source_updated_at"))
+    return bool(when and updated and when <= asof and updated <= asof)
+
+
+def latest_by(rows, key, stamp):
+    out = {}
+    for row in rows:
+        k = key(row)
+        if k not in out or stamp(row) > stamp(out[k]):
+            out[k] = row
+    return out
+
+
+def annual(rows, cutoff):
+    result = {}
+    valid = []
+    for r in rows:
+        if (
+            not visible(r, cutoff)
+            or (cutoff - day(r["sample_day"])).days > MAX_DAYS[ROLL]
+        ):
+            continue
+        base = day(r.get("benchmark_horizon_day"))
+        tag = r.get("rolling_type_tag")
+        if (
+            not base
+            or base > day(r["sample_day"])
+            or (base.month, base.day) != (12, 31)
+        ):
+            continue
+        if tag not in ("FY1", "FY2", "FY3", "FTTM"):
+            continue
+        year = base.year + int(tag[-1]) if tag != "FTTM" else "FTTM"
+        if year != "FTTM" and not cutoff.year - 1 <= year <= cutoff.year + 3:
+            continue
+        valid.append((year, r))
+    for year, (_, r) in latest_by(
+        valid,
+        lambda pair: pair[0],
+        lambda p: (str(p[1]["sample_day"]), str(p[1]["source_updated_at"])),
+    ).items():
+        result[year] = {
+            "eps": number(r.get("eps_value")),
+            "net_profit_cny": number(r.get("net_profit_value")),
+            "revenue_cny": number(r.get("revenue_value")),
+            "source": ROLL,
+            "as_of": str(r["sample_day"]),
+            "source_updated_at": str(r["source_updated_at"]),
+            "basis": r["rolling_type_tag"],
+            "base_period": str(r["benchmark_horizon_day"]),
+        }
+    return result
+
+
+def snapshots(rows, asof):
+    valid = [
+        r
+        for r in rows
+        if visible(r, asof)
+        and day(r.get("horizon_day"))
+        and str(r["horizon_day"]).endswith("-12-31")
+        and r.get("forecast_cycle_type") is not None
+        and 0 <= (asof - day(r["sample_day"])).days <= MAX_DAYS[SNAP]
+    ]
+    groups = latest_by(
+        valid,
+        lambda r: (r["horizon_day"], r["forecast_cycle_type"]),
+        lambda r: (str(r["sample_day"]), str(r["source_updated_at"])),
+    )
+    result = []
+    for r in groups.values():
+        count = number(r.get("eps_institution_count"))
+        if count is None:
+            count = number(r.get("institution_count"))
+        result.append(
+            {
+                "source": SNAP,
+                "year": day(r["horizon_day"]).year,
+                "as_of": str(r["sample_day"]),
+                "cycle": number(r["forecast_cycle_type"]),
+                "institutions": number(r.get("institution_count")),
+                "eps_institutions": number(r.get("eps_institution_count")),
+                "coverage": count,
+                **{
+                    k: number(r.get(k))
+                    for k in (
+                        "eps_mean",
+                        "eps_median",
+                        "eps_min",
+                        "eps_max",
+                        "eps_dispersion",
+                    )
+                },
+            }
+        )
+    return sorted(result, key=lambda r: (r["year"], -(r["coverage"] or 0), r["as_of"]))
+
+
+def reports(rows, asof):
+    eligible = [
+        r
+        for r in rows
+        if visible(r, asof, "ingest_day")
+        and r.get("forecast_record_id")
+        and day(r.get("forecast_day"))
+        and day(r["forecast_day"]) <= asof
+        and day(r.get("collected_at"))
+        and day(r["collected_at"]) <= asof
+    ]
+    by_id = latest_by(
+        eligible,
+        lambda r: r["forecast_record_id"],
+        lambda r: str(r["source_updated_at"]),
+    )
+    out = []
+    for r in sorted(by_id.values(), key=lambda r: str(r["forecast_day"]), reverse=True):
+        if number(r.get("consensus_eligible_flag")) != 1 or not day(
+            r.get("horizon_day")
+        ):
+            continue
+        until = day(r.get("valid_until_day"))
+        if until and until < asof:
+            continue
+        out.append(
+            {
+                "source": EVENT,
+                "org": r.get("research_org_label"),
+                "analyst": r.get("analyst_label"),
+                "forecast_day": str(r["forecast_day"]),
+                "horizon_day": str(r["horizon_day"]),
+                "source_updated_at": str(r["source_updated_at"]),
+                "ingest_day": str(r["ingest_day"]),
+                "eps_basic": number(r.get("eps_basic_forecast")),
+                "eps_calculated": number(r.get("eps_calculated")),
+            }
+        )
+    return out[:12]
+
+
+def alternative(data, meta, source, asof, historical):
+    if historical or meta.get("stale") or not isinstance(data, list):
+        return {}
+    cutoff = day(meta.get("data_cutoff"))
+    if not cutoff or not 0 <= (asof - cutoff).days <= MAX_DAYS[source]:
+        return {}
+    base = dict(
+        source=source,
+        as_of=str(cutoff),
+        basis="annual_mean",
+        cutoff_source=meta.get("cutoff_source", "column"),
+    )
+    out = {}
+    if source == EM:
+        if len(data) != 1:  # ambiguous observations are not a consensus
+            return {}
+        row = data[0]
+        for i in range(1, 5):
+            year = number(row.get(f"YEAR{i}"))
+            eps = number(row.get(f"EPS{i}"))
+            if year and eps is not None and row.get(f"YEAR_MARK{i}") == "E":
+                out[int(year)] = dict(
+                    base, eps=eps, report_count=number(row.get("RATING_ORG_NUM"))
+                )
+    else:
+        for row in data:
+            metric = {
+                "净利润(元)": "net_profit_cny",
+                "营业收入(元)": "revenue_cny",
+                "每股收益(元)": "eps",
+            }.get(row.get("预测指标"))
+            if not metric:
+                continue
+            for field, raw in row.items():
+                m = re.fullmatch(r"预测(\d{4})-平均", field)
+                value = amount(raw) if m else None
+                if value is not None:
+                    out.setdefault(int(m[1]), dict(base))[metric] = value
+    return out
+
+
+def choose(candidates, year, metric, warnings):
+    values = [
+        dict(
+            value=c[metric],
+            **{
+                k: v
+                for k, v in c.items()
+                if k not in ("eps", "net_profit_cny", "revenue_cny")
+            },
+        )
+        for c in candidates
+        if c.get(metric) is not None
+    ]
+    if not values:
+        return None
+    selected = values[0]
+    for other in values[1:]:
+        base = selected["value"]
+        delta = abs(other["value"] - base)
+        ratio = delta / abs(base) if base else None
+        if delta and (ratio is None or ratio >= SPREAD):
+            warnings.append(
+                dict(
+                    year=year,
+                    metric=metric,
+                    source=selected["source"],
+                    other=other["source"],
+                    relative_gap=round(ratio, 6) if ratio is not None else None,
+                )
+            )
+    return {**selected, "comparisons": values[1:]}
+
+
+def resolve(ticker, asof, historical, legacy):
+    errors = {}
+
+    def pull(name, days):
+        try:
+            return load(name, ticker, asof - timedelta(days=days), asof, historical)
+        except Exception as exc:
+            errors[name] = type(exc).__name__
+            return []
+
+    rolling = pull(ROLL, 104)
+    main = annual(rolling, asof)
+    fttm = main.pop("FTTM", None)
+    snap = snapshots(pull(SNAP, 30), asof)
+    events = reports(pull(EVENT, 90), asof)
+    meta = legacy["group_freshness"]
+    em = alternative(
+        legacy.get("机构评级"), meta.get("机构评级", {}), EM, asof, historical
+    )
+    ths = alternative(
+        legacy.get("一致预期明细"), meta.get("一致预期明细", {}), THS, asof, historical
+    )
+    years = set(main) | set(em) | set(ths)
+    excluded = sum(not visible(r, asof) for r in rolling)
+    unavailable = []
+    coverage = {
+        ROLL: len(main),
+        EM: len(em),
+        THS: len(ths),
+        SNAP: len(snap),
+        EVENT: len(events),
+    }
+    warnings, forecasts, changes = [], [], []
+    for year in sorted(years):
+        if not asof.year - 1 <= year <= asof.year + 3:
+            continue
+        candidates = [src[year] for src in (main, em, ths) if year in src]
+        row = {"year": year}
+        for metric in ("eps", "net_profit_cny", "revenue_cny"):
+            row[metric] = choose(candidates, year, metric, warnings)
+        if not any(row[k] for k in ("eps", "net_profit_cny", "revenue_cny")):
+            continue
+        forecasts.append(row)
+        selected = row["eps"]
+        if not selected or selected["source"] != ROLL:
+            continue
+        for days in (30, 90):
+            when = day(selected["as_of"]) - timedelta(days=days)
+            old = annual(rolling, when).get(year)
+            if not old or old["eps"] is None:
+                unavailable.append(
+                    dict(
+                        year=year,
+                        window_days=days,
+                        target_date=str(when),
+                        reason="no fresh same-year EPS observable by target date",
+                    )
+                )
+                continue
+            diff = selected["value"] - old["eps"]
+            changes.append(
+                dict(
+                    source=ROLL,
+                    year=year,
+                    window_days=days,
+                    from_date=old["as_of"],
+                    to_date=selected["as_of"],
+                    from_eps=old["eps"],
+                    to_eps=selected["value"],
+                    change=round(diff, 6),
+                    change_pct=round(100 * diff / old["eps"], 4)
+                    if old["eps"] > 0
+                    else None,
+                )
+            )
+    live = [
+        row[m]
+        for row in forecasts
+        for m in ("eps", "net_profit_cny", "revenue_cny")
+        if row[m]
+    ]
+    return dict(
+        revision_gaps=unavailable,
+        excluded_late_or_undated_rows=excluded,
+        coverage=coverage,
+        annual=forecasts,
+        fttm=fttm,
+        dispersion=snap,
+        latest_reports=events,
+        revisions=changes,
+        divergence=warnings,
+        divergence_threshold=SPREAD,
+        source_errors=errors,
+        primary_sources=sorted({v["source"] for v in live}),
+        has_estimates=bool(live),
+        oldest_selected=min((x["as_of"] for x in live), default=None),
+        newest_selected=max((x["as_of"] for x in live), default=None),
+        freshness_days=MAX_DAYS,
+        mode="historical_frozen" if historical else "current",
+        units={"eps": "CNY/share", "net_profit_cny": "CNY", "revenue_cny": "CNY"},
+        historical_scope="按日末过滤预测日期和源更新时间，历史查询排除当月未冻结分区。未重建历史入库版本，不能证明当时已入库。",
+    )
+
+
+def attach(ticker, asof, historical, out):
+    data = resolve(ticker, asof, historical, out)
+    out.update(data)
+    meta = out["group_freshness"]
+    if not historical:
+        eps = {
+            str(row["year"]) + "预测每股收益": row["eps"]["value"]
+            for row in data["annual"]
+            if row["eps"]
+        }
+        if eps:
+            out["EPS预测"] = [{"代码": ticker.split(".")[0], **eps}]
+            dates = [r["eps"]["as_of"] for r in data["annual"] if r["eps"]]
+            meta["EPS预测"] = {
+                "data_cutoff": min(dates).replace("-", ""),
+                "stale": False,
+                "lag_days": (asof - day(min(dates))).days,
+                "source_by_year": {
+                    str(r["year"]): r["eps"]["source"]
+                    for r in data["annual"]
+                    if r["eps"]
+                },
+            }
+        else:
+            out["EPS预测"] = []
+            meta["EPS预测"] = {
+                "stale": True,
+                "stale_reason": "no fresh EPS; legacy static EPS excluded",
+            }
+    if data["revisions"]:
+        changes = data["revisions"]
+        target = min(x["year"] for x in changes)
+        points = {x["from_date"]: x["from_eps"] for x in changes if x["year"] == target}
+        points.update(
+            {x["to_date"]: x["to_eps"] for x in changes if x["year"] == target}
+        )
+        last = max(points)
+        meta["EPS预期修正轨迹"] = {
+            "data_cutoff": last.replace("-", ""),
+            "stale": False,
+            "lag_days": (asof - day(last)).days,
+        }
+        out["EPS预期修正轨迹"] = {
+            **meta["EPS预期修正轨迹"],
+            "year": target,
+            "quarters": [str(target) + "Q4"] * len(points),
+            "sample_days": sorted(points),
+            "eps_mean": [points[k] for k in sorted(points)],
+            "latest_report_date": last,
+            "eps_mean_3q_change": None,
+            "note": "同一预测财年的滚动EPS，分年度30/90日变动见revisions",
+        }
+    else:
+        out["EPS预期修正轨迹"] = {
+            "status": "unavailable",
+            "stale": True,
+            "eps_mean": [],
+        }
+        meta["EPS预期修正轨迹"] = {
+            "stale": True,
+            "stale_reason": "no comparable same-year observations",
+        }
+    out["data_cutoff"] = (data["oldest_selected"] or "").replace("-", "") or None
+    out["stale_groups"] = [k for k, v in meta.items() if v.get("stale")]
+    out["stale"] = not data["has_estimates"]
+    out["partial"] = bool(
+        out["stale_groups"]
+        or data["source_errors"]
+        or data["revision_gaps"]
+        or any(
+            not row[k]
+            for row in data["annual"]
+            for k in ("eps", "net_profit_cny", "revenue_cny")
+        )
+    )
+    if out["stale"]:
+        out["stale_reason"] = (
+            "No usable annual estimates. Do not use a proxy or extrapolate."
+        )
+    out["source_datasets"] = [ROLL, SNAP, EVENT] + ([] if historical else [EM, THS])
+    out["selection_policy"] = (
+        "年度EPS优先广发，再看东财和同花顺。利润与收入优先广发，再看同花顺。快照分周期列示，代理值和停更表不参与选取。"
+    )
+    out["excluded_datasets"] = [
+        "analyst_eps_forecast",
+        "consensus_history",
+        "consensus_proxy",
+    ]
+    out["status"] = (
+        "ok"
+        if data["has_estimates"]
+        else ("error" if data["source_errors"] else "empty")
+    )
+    out["note"] = (
+        "优先使用 annual，按字段展示来源和日期。机构评级及一致预期明细为对照，FTTM单列。"
+    )
+    return out

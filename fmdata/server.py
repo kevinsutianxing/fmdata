@@ -343,6 +343,16 @@ def search_datasets(
             item["external_producer"] = lc["external_producer"]
         results.append(item)
 
+    if ql.strip() in {"一致预期", "盈利预测", "consensus", "eps", "分析师一致预期", "预期修正"}:
+        results.insert(0, {
+            "name": "consensus", "category": "fundamentals", "score": 110,
+            "endpoint": "/research/consensus/{code}",
+            "description": "A股年度一致预期，广发优先，东财及同花顺对照。示例 /research/consensus/600519.SH",
+            "fetch_method": "GET", "fetchable": False, "lifecycle": "active",
+            "available": True, "rows": None, "kind": "computed",
+        })
+        results = results[:30]
+
     return {
         "query": q,
         "matches": len(results),

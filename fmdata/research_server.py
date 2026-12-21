@@ -305,6 +305,23 @@ def stock_deep_research(
     return json.loads(json.dumps(report, ensure_ascii=False, default=_np_safe))
 
 
+@app.get("/research/consensus/{code}")
+def stock_consensus(code: str, as_of: str | None = None) -> dict[str, Any]:
+    """A股一致预期。按自然年度取值，单独给出滚动预期、来源、分歧及修正。"""
+    from fmdata.stock_research import _today_shanghai_ymd
+    try:
+        cutoff = date.fromisoformat(as_of if as_of is not None else _today_shanghai_ymd())
+    except ValueError as exc:
+        raise HTTPException(422, "invalid as_of") from exc
+    if cutoff > date.fromisoformat(_today_shanghai_ymd()):
+        raise HTTPException(422, "future as_of")
+    report = stock_deep_research(code, sections="consensus", as_of=cutoff.isoformat())
+    if "consensus" not in report:
+        return report
+    return {**{key: report[key] for key in ("code", "name", "as_of", "generated_at")},
+            **report["consensus"]}
+
+
 # ── gfclaw COS 数仓查询 (2026-11-15) ──────────────────────────────────
 # 91 表 Parquet 数仓(本地 /data/gfclaw), 与 /data 同姿态: localhost 免 key。
 # PIT: frozen_only=true 只读冻结分区(history/, 回测安全); 当月 current 层

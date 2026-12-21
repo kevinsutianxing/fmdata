@@ -3,6 +3,14 @@
 > 给所有 agent（CC / OC / Hermes / Codex / DeerFlow）的数据获取操作手册。
 > 服务地址：SZ81 `http://127.0.0.1:1934`。HK43 走 SSH：`ssh sz81 "curl -s http://127.0.0.1:1934/..."`。
 
+### A股一致预期
+
+单股查询优先用 `GET /research/consensus/600519.SH`，或 `/research/stock/600519.SH?sections=consensus`。历史研究加 `?as_of=2026-08-31`。读取 annual 中对应 year 的 eps、net_profit_cny 和 revenue_cny。每个数都有 value、source、as_of、basis。不要用其他财年或 FTTM 填空。EPS 单位为元/股，利润和收入均为元。
+
+- 默认使用 GFClaw 滚动值，缺失时按字段回退到东财 EPS 或同花顺详表。广发滚动、东财和同花顺分别限制在 7、14、14 个自然日内。东财和同花顺若仅有文件时间会标出 file_mtime，不能当作研报发布日期。源表 /data/analyst_consensus 仍只代表东财。
+- comparisons 为同年度对照，divergence 提示相对首选值偏差至少 5% 的数据。dispersion 按周期代码分别给出样本数与分布，不混合不同窗口。latest_reports 为最近 90 天可核对的广发机构预测记录节选，不等同于全部券商或分析师覆盖。
+- revisions 只比较同一预测年，按 30/90 天前当时可见的值计算。查看 revision_gaps、partial、source_errors 和各字段时间。历史按上海日末过滤，排除当月未冻结分区、事后更新记录及当前静态快照。缺原始入库版本时不能承诺严格历史可得性。不要将代理增速或停更表作当前预测。
+
 ## 0. 铁律
 
 1. **需要金融数据先查 fmdata**。不要 `import akshare/tushare` 裸连（必被封 IP）。
@@ -61,7 +69,7 @@ curl -s "http://127.0.0.1:1934/catalog?include=dated"     # 展开日期快照�
 不知道数据集叫啥时用。中英文都行，ranked 返回 top 30。URL 里的中文必须编码（`-G --data-urlencode`），直接拼进请求行会回 `Invalid HTTP request received.`、HTTP 400。
 
 ```bash
-curl -s -G --data-urlencode "q=一致预期" http://127.0.0.1:1934/search     # → analyst_consensus
+curl -s -G --data-urlencode "q=一致预期" http://127.0.0.1:1934/search     # → /research/consensus/{code}
 curl -s -G --data-urlencode "q=限售解禁" http://127.0.0.1:1934/search     # → restricted_release
 curl -s -G --data-urlencode "q=龙虎榜" http://127.0.0.1:1934/search       # → lhb_daily
 curl -s -G --data-urlencode "q=美元指数" http://127.0.0.1:1934/search     # → usd_index
@@ -82,7 +90,7 @@ curl -s -G --data-urlencode "q=treasury" http://127.0.0.1:1934/search     # → 
 
 ```bash
 curl -s http://127.0.0.1:1934/data/cpi                          # 通用取数
-curl -s http://127.0.0.1:1934/data/analyst_consensus            # 分析师一致预期
+curl -s http://127.0.0.1:1934/research/consensus/600519.SH    # 单股多源一致预期
 curl -s http://127.0.0.1:1934/data/sw_daily_v2                  # 申万行业日线
 ```
 
@@ -226,7 +234,7 @@ HK43 没有本地 fmdata，**必须走 SSH**：
 # HK43 上的 codex/hermes/oc agent
 ssh sz81 "curl -s http://127.0.0.1:1934/catalog"
 ssh sz81 "curl -s -G --data-urlencode 'q=一致预期' http://127.0.0.1:1934/search"
-ssh sz81 "curl -s 'http://127.0.0.1:1934/data/analyst_consensus'"
+ssh sz81 "curl -s 'http://127.0.0.1:1934/research/consensus/600519.SH'"
 ```
 
 HK43 **不能** `import fmdata`（包不在 HK43）。

@@ -1161,92 +1161,31 @@ def _sec_index_membership(ts: str, c6: str, as_of: str) -> dict[str, Any]:
 
 
 def _sec_consensus(ts: str, c6: str, as_of: str) -> dict[str, Any]:
-    src = ["analyst_consensus", "analyst_eps_forecast", "consensus_detail", "consensus_history"]
-    out: dict[str, Any] = {}
-    group_freshness: dict[str, dict[str, Any]] = {}
+    from fmdata import consensus
+    cutoff = consensus.day(as_of)
+    if not cutoff or cutoff > date.fromisoformat(_today_shanghai_ymd()):
+        return _fail("invalid or future consensus date", [])
     historical = _is_historical_as_of(as_of)
+    meta = {}
+    out = {"group_freshness": meta}
     if historical:
-        out["机构评级"] = _snapshot_blocked(as_of)
-        out["EPS预测"] = _snapshot_blocked(as_of)
-        out["一致预期明细"] = _snapshot_blocked(as_of)
-        for grp_name in ("机构评级", "EPS预测", "一致预期明细"):
-            group_freshness[grp_name] = {
-                "status": "unavailable_for_historical_as_of",
-                "data_cutoff": None,
-                "lag_days": None,
-                "stale": False,
-            }
+        for label in ("机构评级", "EPS预测", "一致预期明细"):
+            out[label] = _snapshot_blocked(as_of)
+            meta[label] = {**out[label], "data_cutoff": None, "lag_days": None, "stale": False}
     else:
-        try:
-            ac = _read_small("analyst_consensus")
-            f = ac[_code_mask(ac["SECURITY_CODE"], c6, ts)] if not ac.empty else pd.DataFrame()
-            out["机构评级"] = _records(f, 3)
-            group_freshness["机构评级"] = _snapshot_dataset_freshness("analyst_consensus", f, as_of, max_gap_days=45)
-        except Exception as exc:  # noqa: BLE001
-            out["机构评级"] = {"error": str(exc)[:200]}
-            group_freshness["机构评级"] = {"stale": True, "stale_reason": f"error: {str(exc)[:120]}"}
-        try:
-            ef = _read_small("analyst_eps_forecast")
-            f = ef[_code_mask(ef["代码"], c6, ts)] if not ef.empty else pd.DataFrame()
-            out["EPS预测"] = _records(f, 2)
-            group_freshness["EPS预测"] = _snapshot_dataset_freshness("analyst_eps_forecast", f, as_of, max_gap_days=45)
-        except Exception as exc:  # noqa: BLE001
-            out["EPS预测"] = {"error": str(exc)[:200]}
-            group_freshness["EPS预测"] = {"stale": True, "stale_reason": f"error: {str(exc)[:120]}"}
-        try:
-            cd = _read_small("consensus_detail")
-            f = cd[_code_mask(cd["SECURITY_CODE"], c6, ts)] if not cd.empty else cd
-            out["一致预期明细"] = _records(f, 8)
-            group_freshness["一致预期明细"] = _snapshot_dataset_freshness("consensus_detail", f, as_of, max_gap_days=45)
-        except Exception as exc:  # noqa: BLE001
-            out["一致预期明细"] = {"error": str(exc)[:200]}
-            group_freshness["一致预期明细"] = {"stale": True, "stale_reason": f"error: {str(exc)[:120]}"}
-    try:
-        ch = _scan_big(
-            "consensus_history",
-            lambda col: _code_mask(col["ts_code"], c6, ts),
-            usecols=["ts_code", "quarter", "eps_mean", "eps_std", "eps_count", "np_mean", "report_date"],
-            cache_id=ts,
-        )
-        ch = _through(ch, "report_date", as_of)
-        if not ch.empty:
-            ser = ch.sort_values("report_date").groupby("quarter").tail(1).sort_values("quarter").tail(8)
-            eps = [None if pd.isna(v) else float(v) for v in ser["eps_mean"]]
-            latest_rd = str(ser["report_date"].astype(str).max())
-            traj_meta = _staleness_meta(latest_rd, as_of, max_gap_days=120)
-            out["EPS预期修正轨迹"] = {
-                "quarters": ser["quarter"].tolist(),
-                "eps_mean": eps,
-                "latest_report_date": latest_rd,
-                "eps_mean_3q_change": round(eps[-1] - eps[-4], 3) if len(eps) >= 4 and eps[-1] is not None and eps[-4] is not None else None,
-                **traj_meta,
-                "note": "按 report_date <= as_of 点时过滤，同一 quarter 取不晚于 as_of 的最新报告",
-            }
-            group_freshness["EPS预期修正轨迹"] = traj_meta
-            out["data_cutoff"] = traj_meta["data_cutoff"]
-        else:
-            group_freshness["EPS预期修正轨迹"] = {
-                "data_cutoff": None,
-                "lag_days": None,
-                "stale": True,
-                "stale_reason": "no_data_cutoff",
-            }
-    except Exception as exc:  # noqa: BLE001
-        out["EPS预期修正轨迹"] = {"error": str(exc)[:200]}
-        group_freshness["EPS预期修正轨迹"] = {"stale": True, "stale_reason": f"error: {str(exc)[:120]}"}
-
-    out["group_freshness"] = group_freshness
-    stale_groups = [
-        k for k, v in group_freshness.items()
-        if isinstance(v, dict) and v.get("stale")
-    ]
-    out["stale"] = bool(stale_groups)
-    out["stale_groups"] = stale_groups
-    if stale_groups:
-        out["stale_reason"] = "; ".join(
-            f"{k}: {group_freshness[k].get('stale_reason', 'stale')}" for k in stale_groups
-        )
-    return _section("ok", out, src)
+        for name, label in ((consensus.EM,"机构评级"), (consensus.THS,"一致预期明细")):
+            try:
+                frame = _read_small(name)
+                matched = frame[_code_mask(frame["SECURITY_CODE"], c6, ts)] if not frame.empty else frame
+                fresh = _snapshot_dataset_freshness(name, matched, as_of, max_gap_days=consensus.MAX_DAYS[name])
+                if matched.empty or (fresh.get("lag_days") or 0) < 0:
+                    fresh.update(stale=True, stale_reason="no coverage or future snapshot")
+                meta[label] = fresh
+                out[label] = [] if fresh.get("stale") else _records(matched, 3 if name==consensus.EM else 24)
+            except Exception as exc:
+                out[label] = []
+                meta[label] = {"stale": True, "stale_reason": type(exc).__name__}
+    return consensus.attach(ts, cutoff, historical, out)
 
 
 def _sec_research_reports(ts: str, c6: str, as_of: str) -> dict[str, Any]:
