@@ -1,0 +1,417 @@
+"""Read-only A-share consensus queries. User text is never executed."""
+
+import re
+import unicodedata
+from collections import defaultdict
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from fastapi import HTTPException
+
+from . import consensus as c
+from . import stock_research as sr
+from .revisions import series
+
+SYMBOL = re.compile(r"(?<![0-9])(?:SH|SZ|BJ)?[0-9]{6}(?:\.(?:SH|SZ|BJ))?(?![0-9])")
+INTENT = re.compile(
+    r"一致预期|一致预测|盈利预期|盈利预测|预期修正|预期调整|上调|下调|滚动预期|滚动预测|滚动盈利|滚动净利|滚动EPS|预期盈利|盈利修正|业绩预期|预期净利|未来一年|未来(?:12|十二)个月|FTTM|EPS|CONSENSUS",
+    re.IGNORECASE,
+)
+DATES = re.compile(
+    r"(?<!\d)(?=\d{8}(?!\d)|\d{4}[-年/.])(20\d{2})[-年/.]?(\d{1,2})[-月/.]?(\d{1,2})日?(?!\d)"
+)
+ALIASES = {
+    "茅台": "贵州茅台",
+    "宁德": "宁德时代",
+    "宁王": "宁德时代",
+    "中际": "中际旭创",
+    "CATL": "宁德时代",
+    "BYD": "比亚迪",
+}
+MAX_CODES = 50
+
+
+def bad(message):
+    raise HTTPException(422, detail=message)
+
+
+def norm(text):
+    return unicodedata.normalize("NFKC", text).upper().strip()
+
+
+def master():
+    names = defaultdict(set)
+    for table in ("stock_basic_all", "stock_list"):
+        frame = sr._read_small(table)
+        if not {"ts_code", "name"} <= set(frame.columns):
+            continue
+        for code, name in (
+            frame[["ts_code", "name"]].dropna().itertuples(index=False, name=None)
+        ):
+            names[norm(str(name))].add(str(code))
+            names[str(code).split(".")[0]].add(str(code))
+    if not names:
+        raise HTTPException(503, "股票主表暂不可用")
+    return names
+
+
+def identify(token, names):
+    key = norm(token)
+    if re.fullmatch(r"(SH|SZ|BJ)\d{6}", key):
+        key = key[2:] + "." + key[:2]
+    if re.fullmatch(r"\d{6}\.(SH|SZ|BJ)", key):
+        hits = {key} & names.get(key[:6], set())
+    else:
+        hits = names.get(key) or names.get(ALIASES.get(key), set())
+    if len(hits) != 1:
+        bad("股票名称或代码不明确，请核对六位代码和交易所：" + key[:32])
+    return next(iter(hits))
+
+
+def symbols(question, names):
+    # Longest non-overlapping matches, preserving input order.
+    spans = [(m.start(), m.end(), m.group()) for m in SYMBOL.finditer(question)]
+    for name in set(names) | set(ALIASES):
+        if len(name) < 2 or name.isdecimal() or name not in question:
+            continue
+        pos = question.index(name)
+        spans.append((pos, pos + len(name), name))
+    found, end = [], 0
+    for lo, hi, token in sorted(spans, key=lambda s: (s[0], -s[1])):
+        if lo >= end:
+            found.append(identify(token, names))
+            end = hi
+    if not found:
+        bad("请给出A股证券简称或六位代码，例如查宁德时代近30天滚动一致预期")
+    # Detect unrecognised list entries without splitting names such as 和而泰.
+    masked = question
+    for _, _, token in sorted(spans, key=lambda s: -len(s[2])):
+        masked = masked.replace(token, "#")
+    for part in re.split(r"[、,]|以及|和|与", masked):
+        if "#" in part or not re.search(r"[、,和与]|以及", masked):
+            continue
+        candidate = INTENT.split(part, 1)[0]
+        candidate = re.sub(
+            r"^(?:帮我|请|看下|查一下|查|对比|比较|一下|看看|从FMDATA)+", "", candidate
+        )
+        candidate = re.split(r"的|最近|近\d|过去|昨日|昨天|最新", candidate)[0]
+        if (
+            re.fullmatch(r"[\u4e00-\u9fffA-Z*]{2,8}", candidate)
+            and candidate
+            not in {
+                "今天",
+                "回测",
+                "滚动",
+                "分别",
+                "请问",
+                "修正",
+                "变化",
+                "特别是",
+                "收益",
+                "净利润",
+                "营收",
+                "收入",
+                "利润",
+                "净利",
+                "EPS",
+                "趋势",
+            }
+            and not re.search(
+                r"滚动|分别|情况|一起|修正|数据|给我|多少|变化|对比|看看|截至|顺便|预测|预期|查询|去掉|剔除|显示|需要",
+                candidate,
+            )
+        ):
+            bad("请核对未识别的股票名称或改用股票代码：" + candidate)
+    return list(dict.fromkeys(found))
+
+
+def today():
+    return date.fromisoformat(sr._today_shanghai_ymd())
+
+
+def parse_day(value):
+    try:
+        return date.fromisoformat(value)
+    except (ValueError, TypeError):
+        bad("日期请用 YYYY-MM-DD，且必须是有效日期")
+
+
+def parse(q, mode=None, as_of=None, start=None):
+    q = norm(q)
+    if not q or len(q) > 512 or not INTENT.search(q):
+        bad("当前问答支持A股一致预期，例如查宁德时代和比亚迪最近一个月的滚动一致预期")
+    strict = bool(re.search(r"回测|冻结|防前视|PIT|严格历史", q))
+    if strict and mode and mode != "pit":
+        bad("回测请用 mode=pit")
+    dates = []
+    for m in DATES.finditer(q):
+        try:
+            dates.append(date(*map(int, m.groups())))
+        except ValueError:
+            bad("问题中的日期无效")
+    if not dates and re.search(r"\d{1,2}月\d{1,2}[日号]", q):
+        try:
+            dates = [
+                date(today().year, int(m[1]), int(m[2]))
+                for m in re.finditer(r"(\d{1,2})月(\d{1,2})[日号]", q)
+            ]
+        except ValueError:
+            bad("请提供有效年月日")
+    if len(dates) > 2 or (dates and ("昨天" in q or "昨日" in q)):
+        bad("请给出一个截止日或一对起止日期")
+    end = today()
+    if dates:
+        end = dates[-1]
+    elif re.search("昨天|昨日|昨晚", q):
+        end -= timedelta(days=1)
+    elif "前天" in q:
+        end -= timedelta(days=2)
+    if as_of:
+        if (dates or re.search("昨天|昨日|前天|今天", q)) and parse_day(as_of) != end:
+            bad("截止日冲突")
+        end = parse_day(as_of)
+    if len(dates) == 2:
+        if start and parse_day(start) != dates[0]:
+            bad("起始日冲突")
+        start = str(dates[0])
+    if "上个月" in q or "上月" in q:
+        end = end.replace(day=1) - timedelta(days=1)
+        start = str(end.replace(day=1))
+    elif "本月" in q or "这个月" in q:
+        start = str(end.replace(day=1))
+    span = re.search(
+        r"(?:最近|近|过去|前)\s*(\d{1,4}|一|两|二|三|半|七|三十|六十|九十)\s*个?(自然日|天|日|周|月|季度|年)",
+        q,
+    )
+    if not dates and re.search(r"\d{4}[-/.]\d{1,2}(?!\d)", q) and not SYMBOL.search(q):
+        bad("请把月份写成完整起止日期")
+    if "交易日" in q:
+        bad("滚动序列按自然日提供，请指定起止日期或自然日数")
+    if span and not start:
+        n = {
+            "一": 1,
+            "两": 2,
+            "二": 2,
+            "三": 3,
+            "半": 0.5,
+            "七": 7,
+            "三十": 30,
+            "六十": 60,
+            "九十": 90,
+        }.get(span[1], span[1])
+        length = int(
+            float(n) * {"年": 365, "季度": 90, "月": 30, "周": 7}.get(span[2], 1)
+        )
+        if not 1 <= length <= 366:
+            bad("单次可查1至366个自然日")
+        start = str(end - timedelta(days=length - 1))
+    if not start and re.search(
+        r"滚动|序列|走势|变化|趋势|历史|曲线|每日|每天|逐日|FTTM", q
+    ):
+        start = str(end - timedelta(days=29))
+    codes = symbols(DATES.sub(" ", q), master())
+    return codes, str(end), start, mode or ("pit" if strict else "research")
+
+
+def bounds(as_of, start, mode):
+    if mode not in ("pit", "research"):
+        bad("mode 仅支持 research 或 pit")
+    end = parse_day(as_of) if as_of is not None else today()
+    first = parse_day(start) if start is not None else end
+    if end > today() or first > end or first.year < 1990 or (end - first).days >= 366:
+        bad("请检查日期顺序，起点不得早于1990年，截止不得晚于今天，单次最多366天")
+    return first, end
+
+
+def fetch_pool(codes, first, end, frozen):
+    # A single projected scan per data source for the entire basket.
+    pools = {code: {} for code in codes}
+    errors = {}
+    for table, days in [(c.ROLL, 104), (c.SNAP, 30), (c.EVENT, 90)]:
+        low = end - timedelta(days=days)
+        if table == c.ROLL:
+            low = min(first, low)
+        for pool in pools.values():
+            pool[table] = []
+        try:
+            for row in c.load(table, codes, low, end, frozen):
+                pools[row["ticker_id"]][table].append(row)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+            errors[table] = type(exc).__name__
+            for pool in pools.values():
+                pool[table] = []
+    return pools, errors
+
+
+def lookup(codes, as_of=None, start=None, mode="research", full=False):
+    first, end = bounds(as_of, start, mode)
+    frozen = mode == "pit"
+    if not 1 <= len(codes) <= MAX_CODES or len(codes) * ((end - first).days + 1) > 5000:
+        bad("请拆分为每批最多50只且不超过5000个股票自然日")
+    pools, errors = fetch_pool(codes, first, end, frozen)
+    items = []
+    for code in codes:
+        rec, _ = sr._lookup_stock_master(code)
+        if rec is None:
+            bad("股票主表更新，请重新查询")
+        gate = sr._listing_gate(rec, str(end))
+        if gate:
+            items.append(dict(code=code, as_of=str(end), **gate))
+            continue
+        name = sr._resolve_name_as_of(code, code[:6], str(end), rec.get("name"))[0]
+        data = sr._sec_consensus(
+            code, code[:6], str(end), frozen=frozen, pool=pools[code]
+        )
+        data.update(
+            code=code,
+            name=name,
+            as_of=str(end),
+            generated_at=datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(
+                timespec="seconds"
+            ),
+        )
+        if errors:
+            data["source_errors"].update(errors)
+            data["partial"] = True
+            if data["status"] == "empty":
+                data["status"] = "error"
+        if start:
+            points = series(pools[code][c.ROLL], first, end, frozen)
+            data.update(
+                series=points,
+                series_count=len(points),
+                series_missing_days=(end - first).days + 1 - len(points),
+            )
+        if frozen and end.strftime("%Y-%m") == today().strftime("%Y-%m"):
+            data["warning"] = "回测排除本月未冻结分区，请检查实际数据日期。"
+        if not full:
+            data = {
+                k: v
+                for k, v in data.items()
+                if k
+                in {
+                    "name",
+                    "code",
+                    "as_of",
+                    "mode",
+                    "status",
+                    "partial",
+                    "fttm",
+                    "annual",
+                    "rolling_revisions",
+                    "revisions",
+                    "revision_gaps",
+                    "source_errors",
+                    "series",
+                    "series_count",
+                    "series_missing_days",
+                    "warning",
+                    "divergence",
+                    "primary_sources",
+                    "stale_groups",
+                    "newest_selected",
+                    "frozen_only",
+                }
+            }
+        items.append(data)
+    return items
+
+
+def fmt(x, scale=1, places=2):
+    return "缺失" if x is None else f"{x / scale:,.{places}f}"
+
+
+def describe(d):
+    title = (d.get("name") or "") + " " + d["code"]
+    v = d.get("fttm")
+    lines = [title]
+    if v:
+        lines.append(
+            f"{v['as_of']} 广发未来12个月 EPS {fmt(v['eps'], 1, 4)} 元，净利润 {fmt(v['net_profit_cny'], 1e8)} 亿元，营收 {fmt(v['revenue_cny'], 1e8)} 亿元。"
+        )
+    else:
+        lines.append("没有可用的滚动一致预期。")
+    for row in d.get("annual", []):
+
+        def field(k, scale=1, row=row):
+            obs = row.get(k)
+            return fmt(obs["value"], scale) if obs else "缺失"
+
+        changes = {
+            r["window_days"]: r["change_pct"]
+            for r in d.get("revisions", [])
+            if r["year"] == row["year"]
+        }
+        delta = (
+            "，同年EPS修正 "
+            + "，".join(
+                f"{w}天 {fmt(changes.get(w))}%"
+                if changes.get(w) is not None
+                else f"{w}天 缺失"
+                for w in (7, 30, 60, 90)
+            )
+            if changes
+            else ""
+        )
+        lines.append(
+            f"{row['year']}E 每股收益 {field('eps')} 元，净利润 {field('net_profit_cny', 1e8)} 亿元{delta}。"
+        )
+    if d.get("rolling_revisions"):
+        lines.append(
+            "EPS变化（原始 / 固定期末权重，单位%） "
+            + "，".join(
+                f"{x['window_days']}天 {fmt(x['raw_pct'])} / {fmt(x['adjusted_pct'])}"
+                for x in d["rolling_revisions"]
+            )
+        )
+    if "series_count" in d:
+        lines.append(
+            f"滚动序列 {d['series_count']} 天，缺 {d['series_missing_days']} 天。"
+        )
+    if d.get("warning"):
+        lines.append(d["warning"])
+    if d.get("partial") or d.get("status") != "ok":
+        lines.append("部分数据不可用，请核对缺口和来源。")
+    return "\n".join(lines)
+
+
+def answer(codes, as_of=None, start=None, mode="research"):
+    items = lookup(codes, as_of, start, mode)
+    return {
+        "answer": "\n\n".join(map(describe, items)),
+        "results": items,
+        "count": len(items),
+        "resolved_codes": codes,
+        "as_of": items[0]["as_of"],
+        "start": start,
+        "mode": mode,
+        "scope": (
+            "排除当月未冻结分区，按日末可见性过滤。没有历史入库版本证明。"
+            if mode == "pit"
+            else "日常研究可读本月，不能用于严格回测。"
+        ),
+        "units": {
+            "eps": "CNY/share",
+            "net_profit_cny": "CNY",
+            "revenue_cny": "CNY",
+            "change_pct": "%",
+            "adjusted_pct": "%",
+            "raw_pct": "%",
+        },
+    }
+
+
+def ask(q, mode=None, as_of=None, start=None):
+    return answer(*parse(q, mode, as_of, start))
+
+
+def basket(codes, as_of=None, start=None, mode="research"):
+    if len(codes) > 1024:
+        bad("股票列表过长")
+    names = master()
+    ids = list(
+        dict.fromkeys(
+            identify(x, names) for x in re.split(r"[,，、;；\s]+", codes.strip()) if x
+        )
+    )
+    return answer(ids, as_of, start, mode)

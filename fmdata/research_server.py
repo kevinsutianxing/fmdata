@@ -289,6 +289,9 @@ def stock_deep_research(
 
     wanted = [s.strip() for s in sections.split(",") if s.strip()] if sections else None
     unknown = [s for s in (wanted or []) if s not in SECTION_ORDER]
+    if not code.strip().split(".")[0].isdigit():
+        from fmdata.consensus_query import identify, master
+        code = identify(code, master())
     report = build_stock_report(code, wanted, as_of)
     if unknown:
         report["unknown_sections_ignored"] = unknown
@@ -305,21 +308,43 @@ def stock_deep_research(
     return json.loads(json.dumps(report, ensure_ascii=False, default=_np_safe))
 
 
+@app.get("/ask")
+@app.get("/research/consensus/ask")
+def ask_fmdata(q: str | None = None, mode: str | None = None, as_of: str | None = None,
+               start: str | None = None) -> dict[str, Any]:
+    """中文问句，例如「查宁德时代和比亚迪近30天滚动一致预期」。"""
+    if q is None:
+        from fastapi.responses import HTMLResponse
+        from fmdata.ask_page import PAGE
+        return HTMLResponse(PAGE)
+    from fmdata.consensus_query import ask
+    return ask(q, mode, as_of, start)
+
+
+@app.get("/research/consensus/batch")
+def consensus_batch(codes: str, as_of: str | None = None, start: str | None = None,
+                    mode: str = "research") -> dict[str, Any]:
+    """股票池一致预期。用逗号分隔名称或股票代码。"""
+    from fmdata.consensus_query import basket
+    return basket(codes, as_of, start, mode)
+
+
+@app.get("/research/consensus/{code}/series")
+def consensus_series(code: str, start: str | None = None, end: str | None = None,
+                     mode: str = "research") -> dict[str, Any]:
+    """指定起止日的逐日 FTTM。默认最近30个自然日。"""
+    from datetime import timedelta
+    from fmdata import consensus_query as cq
+    cutoff = cq.bounds(end, start, mode)[1]
+    first = start or str(cutoff - timedelta(days=29))
+    return cq.lookup([cq.identify(code, cq.master())], str(cutoff), first, mode)[0]
+
+
 @app.get("/research/consensus/{code}")
-def stock_consensus(code: str, as_of: str | None = None) -> dict[str, Any]:
-    """A股一致预期。按自然年度取值，单独给出滚动预期、来源、分歧及修正。"""
-    from fmdata.stock_research import _today_shanghai_ymd
-    try:
-        cutoff = date.fromisoformat(as_of if as_of is not None else _today_shanghai_ymd())
-    except ValueError as exc:
-        raise HTTPException(422, "invalid as_of") from exc
-    if cutoff > date.fromisoformat(_today_shanghai_ymd()):
-        raise HTTPException(422, "future as_of")
-    report = stock_deep_research(code, sections="consensus", as_of=cutoff.isoformat())
-    if "consensus" not in report:
-        return report
-    return {**{key: report[key] for key in ("code", "name", "as_of", "generated_at")},
-            **report["consensus"]}
+def stock_consensus(code: str, as_of: str | None = None, mode: str = "research") -> dict[str, Any]:
+    """A股年度、FTTM 及预期修正，日常查询允许未冻结月份。回测显式用 mode=pit。"""
+    from fmdata import consensus_query as cq
+    return cq.lookup([cq.identify(code, cq.master())], as_of, mode=mode, full=True)[0]
 
 
 # ── gfclaw COS 数仓查询 (2026-11-15) ──────────────────────────────────
@@ -360,6 +385,9 @@ def gfclaw_query(
 
     from fmdata import gfclaw_store
 
+    if table == "ana_consensus_rolling_daily" and ticker_id:
+        from fmdata.consensus_query import identify, master
+        ticker_id = identify(ticker_id, master())
     cols = [c.strip() for c in columns.split(",") if c.strip()] if columns else None
     try:
         result = gfclaw_store.query(

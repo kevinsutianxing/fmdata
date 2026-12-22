@@ -4,6 +4,10 @@ A lightweight FastAPI service that acts as a **data governance layer** between A
 
 **One API. Cached. Validated. Proxy-aware.**
 
+## 中文查询一致预期
+
+在 fmdata 的 `/ask` 输入「查宁德时代昨天的滚动一致预期」，或直接把问题说给 agent。支持批量、逐日序列及7/30/60/90天 EPS 修正。指定历史日期默认日常投研口径，回测须加 `mode=pit`。详见[使用指南](docs/CONSENSUS.md)。
+
 ## Why fmdata?
 
 AI agents calling `tushare` or `akshare` directly cause three problems:
@@ -178,7 +182,7 @@ curl http://127.0.0.1:1934/how-to-add
 # Access any dataset by name (works for all categories)
 curl http://127.0.0.1:1934/data/cpi
 curl http://127.0.0.1:1934/data/sw_first_level_close
-curl http://127.0.0.1:1934/data/analyst_consensus
+curl http://127.0.0.1:1934/research/consensus/300750
 ```
 
 ## Python API

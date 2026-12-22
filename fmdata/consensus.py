@@ -68,8 +68,10 @@ def load(name, ticker, start, end, historical):
     from zoneinfo import ZoneInfo
 
     current = dt.datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m")
+    many = isinstance(ticker, (list, tuple))
+    ids = ds.field("ticker_id")
     condition = (
-        (ds.field("ticker_id") == ticker)
+        (ids.isin(ticker) if many else ids == ticker)
         & (ds.field(field) >= start)
         & (ds.field(field) <= end)
     )
@@ -88,7 +90,7 @@ def load(name, ticker, start, end, historical):
                 raise FileNotFoundError(month)
             batches = ds.dataset(paths, format="parquet").to_batches(
                 filter=condition,
-                columns=COLUMNS[name].split(),
+                columns=COLUMNS[name].split() + (["ticker_id"] if many else []),
                 batch_size=8192,
                 batch_readahead=1,
                 fragment_readahead=1,
@@ -114,12 +116,13 @@ def latest_by(rows, key, stamp):
     return out
 
 
-def annual(rows, cutoff):
+def annual(rows, cutoff, *, known_by=None):
     result = {}
     valid = []
     for r in rows:
         if (
-            not visible(r, cutoff)
+            not visible(r, known_by or cutoff)
+            or day(r["sample_day"]) > cutoff
             or (cutoff - day(r["sample_day"])).days > MAX_DAYS[ROLL]
         ):
             continue
@@ -314,12 +317,17 @@ def choose(candidates, year, metric, warnings):
     return {**selected, "comparisons": values[1:]}
 
 
-def resolve(ticker, asof, historical, legacy):
+def resolve(ticker, asof, historical, legacy, *, frozen=None, pool=None):
+    from fmdata.revisions import WINDOWS, rolling_changes
+    if frozen is None:
+        frozen = historical
     errors = {}
 
     def pull(name, days):
         try:
-            return load(name, ticker, asof - timedelta(days=days), asof, historical)
+            if pool is not None and name in pool:
+                return pool[name]
+            return load(name, ticker, asof - timedelta(days=days), asof, frozen)
         except Exception as exc:
             errors[name] = type(exc).__name__
             return []
@@ -360,7 +368,7 @@ def resolve(ticker, asof, historical, legacy):
         selected = row["eps"]
         if not selected or selected["source"] != ROLL:
             continue
-        for days in (30, 90):
+        for days in WINDOWS:
             when = day(selected["as_of"]) - timedelta(days=days)
             old = annual(rolling, when).get(year)
             if not old or old["eps"] is None:
@@ -397,6 +405,8 @@ def resolve(ticker, asof, historical, legacy):
     ]
     return dict(
         revision_gaps=unavailable,
+        rolling_revisions=rolling_changes(rolling, fttm, asof),
+        frozen_only=frozen,
         excluded_late_or_undated_rows=excluded,
         coverage=coverage,
         annual=forecasts,
@@ -412,14 +422,14 @@ def resolve(ticker, asof, historical, legacy):
         oldest_selected=min((x["as_of"] for x in live), default=None),
         newest_selected=max((x["as_of"] for x in live), default=None),
         freshness_days=MAX_DAYS,
-        mode="historical_frozen" if historical else "current",
+        mode="historical_frozen" if frozen else ("research" if historical else "current"),
         units={"eps": "CNY/share", "net_profit_cny": "CNY", "revenue_cny": "CNY"},
-        historical_scope="按日末过滤预测日期和源更新时间，历史查询排除当月未冻结分区。未重建历史入库版本，不能证明当时已入库。",
+        historical_scope="按日末过滤预测日期和源更新时间，仅冻结模式排除当月未冻结分区。未重建历史入库版本，不能证明当时已入库。",
     )
 
 
-def attach(ticker, asof, historical, out):
-    data = resolve(ticker, asof, historical, out)
+def attach(ticker, asof, historical, out, **options):
+    data = resolve(ticker, asof, historical, out, **options)
     out.update(data)
     meta = out["group_freshness"]
     if not historical:
@@ -468,7 +478,7 @@ def attach(ticker, asof, historical, out):
             "eps_mean": [points[k] for k in sorted(points)],
             "latest_report_date": last,
             "eps_mean_3q_change": None,
-            "note": "同一预测财年的滚动EPS，分年度30/90日变动见revisions",
+            "note": "同一预测财年的滚动EPS，分年度7/30/60/90日变动见revisions",
         }
     else:
         out["EPS预期修正轨迹"] = {

@@ -106,7 +106,7 @@ def test_same_horizon(monkeypatch):
     r = c.resolve("600519.SH", A, True, aux())
     assert len(r["revisions"]) == 1 and r["revisions"][0]["change"] == 5
     assert (
-        r["revision_gaps"][0]["window_days"] == 90
+        {g["window_days"] for g in r["revision_gaps"]} == {7, 60, 90}
         and r["annual"][0]["eps"]["comparisons"] == []
     )
 

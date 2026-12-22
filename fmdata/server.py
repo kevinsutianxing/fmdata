@@ -343,11 +343,12 @@ def search_datasets(
             item["external_producer"] = lc["external_producer"]
         results.append(item)
 
-    if ql.strip() in {"一致预期", "盈利预测", "consensus", "eps", "分析师一致预期", "预期修正"}:
+    from fmdata.consensus_query import INTENT
+    if INTENT.search(ql):
         results.insert(0, {
             "name": "consensus", "category": "fundamentals", "score": 110,
-            "endpoint": "/research/consensus/{code}",
-            "description": "A股年度一致预期，广发优先，东财及同花顺对照。示例 /research/consensus/600519.SH",
+            "endpoint": "/ask", "params": {"q": q},
+            "description": "将用户原问作为 q 交给 /ask，例如查宁德时代近30天滚动一致预期。单股 /research/consensus/{code}，回测用 mode=pit。",
             "fetch_method": "GET", "fetchable": False, "lifecycle": "active",
             "available": True, "rows": None, "kind": "computed",
         })

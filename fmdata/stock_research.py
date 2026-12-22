@@ -1160,12 +1160,12 @@ def _sec_index_membership(ts: str, c6: str, as_of: str) -> dict[str, Any]:
     return _section("ok", out, src, note="按全指数<=as_of最新完整截面匹配，since按连续任期计算，已剔除不返旧权重")
 
 
-def _sec_consensus(ts: str, c6: str, as_of: str) -> dict[str, Any]:
+def _sec_consensus(ts: str, c6: str, as_of: str, *, frozen=None, pool=None) -> dict[str, Any]:
     from fmdata import consensus
     cutoff = consensus.day(as_of)
     if not cutoff or cutoff > date.fromisoformat(_today_shanghai_ymd()):
         return _fail("invalid or future consensus date", [])
-    historical = _is_historical_as_of(as_of)
+    historical = bool(frozen) or _is_historical_as_of(as_of)
     meta = {}
     out = {"group_freshness": meta}
     if historical:
@@ -1192,7 +1192,7 @@ def _sec_consensus(ts: str, c6: str, as_of: str) -> dict[str, Any]:
             except Exception as exc:
                 out[label] = []
                 meta[label] = {"stale": True, "stale_reason": type(exc).__name__}
-    return consensus.attach(ts, cutoff, historical, out)
+    return consensus.attach(ts, cutoff, historical, out, frozen=frozen, pool=pool)
 
 
 def _sec_research_reports(ts: str, c6: str, as_of: str) -> dict[str, Any]:
