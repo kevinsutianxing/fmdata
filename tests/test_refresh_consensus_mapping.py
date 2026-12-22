@@ -60,12 +60,12 @@ def test_next_year_the_first_column_is_still_marked_actual_without_anyone_editin
     assert out["YEAR_MARK1"].iloc[0] == "A" and out["EPS2"].iloc[0] == 2.5  # 2027 那一列
 
 
-def test_the_suffix_rule_is_left_as_it_was():
+def test_zero_padded_shenzhen_suffix():
     _, map_profit_forecast = _load()
     frame = _em_frame([2025, 2026, 2027, 2028], n=2)
     frame["代码"] = ["1", "300750"]
     out = map_profit_forecast(frame, 2026)
-    assert out["SECUCODE"].tolist() == ["1.SH", "300750.SZ"]  # 和改之前一样，没有顺带改后缀规则
+    assert out["SECUCODE"].tolist() == ["000001.SZ", "300750.SZ"]
 
 
 def test_the_second_row_eastmoney_returns_for_the_same_stock_is_dropped():
@@ -93,3 +93,11 @@ def test_fewer_than_four_year_columns_is_an_error_so_the_old_files_stay_untouche
     _, map_profit_forecast = _load()
     with pytest.raises(ValueError, match="不足 4 个"):
         map_profit_forecast(_em_frame([2026, 2027, 2028]), 2026)
+
+def test_exchange_and_leading_zeros():
+    _, mapper = _load()
+    frame = _em_frame([2025,2026,2027,2028], 6)
+    frame["代码"] = [1, "300750", "600519", "920268", "830799", "430047"]
+    out = mapper(frame, 2026)
+    assert out.SECUCODE.tolist() == ["000001.SZ","300750.SZ","600519.SH","920268.BJ","830799.BJ","430047.BJ"]
+    assert out.SECURITY_CODE.iloc[0] == "000001"

@@ -10,6 +10,7 @@ from datetime import date
 import pyarrow.dataset as ds
 
 from fmdata import consensus as c
+from fmdata.eps_review import listed_eps
 from fmdata import consensus_query as q
 
 
@@ -62,11 +63,20 @@ def compare(raw, output, day, counts, http=False):
             value = (obs or {}).get("value") if nested else obs
             stamp = (obs or {}).get("as_of") if nested else item.get("as_of")
             counts["checked"] += 1
+            expected = (
+                listed_eps(
+                    row.get("ticker_id"),
+                    row[raw_key],
+                    row.get("base_share_consensus_qty"),
+                )
+                if attr == "eps"
+                else row[raw_key]
+            )
             if value is None:
                 counts["missing"] += 1
             elif (
                 c.number(value) is None
-                or abs(value - row[raw_key]) > 1e-6
+                or abs(value - expected) > 1e-6
                 or stamp != str(day)
                 or (obs if nested else item).get("source") != c.ROLL
             ):

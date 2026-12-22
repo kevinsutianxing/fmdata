@@ -43,9 +43,21 @@ def map_profit_forecast(df, this_year):
     years = forecast_years(df.columns)
     if len(years) < 4:
         raise ValueError("东财返回里「预测每股收益」的年份列不足 4 个：%s" % years)
+    # Preserve six digits when upstream data inferred an integer. 900xxx is Shanghai B.
+    codes = df['代码'].astype(str).str.strip().str.replace(r'\.0+$', '', regex=True).str.zfill(6)
+    if not codes.str.fullmatch(r'[0-9]{6}').all():
+        raise ValueError("Invalid Eastmoney security code")
+    def qualified(code):
+        if code.startswith(('4', '8', '920')):
+            return code + '.BJ'
+        if code.startswith(('0', '2', '3')):
+            return code + '.SZ'
+        if code.startswith(('6', '900')):
+            return code + '.SH'
+        raise ValueError("Unrecognised Eastmoney market")
     mapped = pd.DataFrame({
-        'SECUCODE': df['代码'].apply(lambda x: f"{x}.SZ" if x.startswith(('0','3')) else f"{x}.SH"),
-        'SECURITY_CODE': df['代码'],
+        'SECUCODE': codes.map(qualified),
+        'SECURITY_CODE': codes,
         'SECURITY_NAME_ABBR': df['名称'],
         'RATING_ORG_NUM': df['研报数'],
         'RATING_BUY_NUM': df['机构投资评级(近六个月)-买入'],

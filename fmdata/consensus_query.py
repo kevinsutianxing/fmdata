@@ -260,7 +260,7 @@ def fetch_pool(codes, first, end, frozen):
     # A single projected scan per data source for the entire basket.
     pools = {code: {} for code in codes}
     errors = {}
-    for table, days in [(c.ROLL, 104), (c.SNAP, 30), (c.EVENT, 90)]:
+    for table, days in [(c.ROLL, 104), (c.SNAP, 30), (c.EVENT, 179)]:
         low = end - timedelta(days=days)
         if table == c.ROLL:
             low = min(first, low)
@@ -353,6 +353,7 @@ def lookup(codes, as_of=None, start=None, mode="research", full=False):
                     "mode",
                     "status",
                     "partial",
+                    "units",
                     "fttm",
                     "empty_fttm_dates",
                     "annual",
@@ -428,7 +429,43 @@ def describe(d):
             else ""
         )
         lines.append(
-            f"{row['year']}E 每股收益 {field('eps')} 元，净利润 {field('net_profit_cny', 1e8)} 亿元{delta}。"
+            f"{row['year']}E {('广发口径' if (row.get('eps_review') or {}).get('status') in ('opposite', 'divergent', 'supported') and (row.get('eps') or {}).get('source') == c.ROLL else '')}每股收益 {field('eps')} 元，净利润 {field('net_profit_cny', 1e8)} 亿元{delta}。"
+        )
+        verdict = row.get("eps_review") or {}
+        if verdict.get("status") in ("opposite", "divergent", "supported"):
+            labels = {
+                "ana_consensus_rolling_daily": "广发",
+                "analyst_consensus": "东财",
+                "consensus_detail": "同花顺",
+            }
+            sources = "，".join(
+                f"{labels.get(v['source'], v['source'])} {v['value']:.4f}（{v['as_of']}）"
+                for v in verdict["source_values"]
+            )
+            evidence = verdict["report_check"]
+            reason = "盈亏方向相反" if verdict["status"] == "opposite" else "来源分歧"
+            recommendation = (
+                "暂不取单值"
+                if verdict["screening_eps"] is None
+                else f"复算支持 {verdict['screening_eps']:.4f}，仅作参考"
+            )
+            rc = verdict.get("rc_check") or {}
+            detail = (
+                f"均值 {evidence['mean']:.4f}，中位数 {evidence['median']:.4f}，最近 {evidence['latest']}。"
+                if evidence["n"]
+                else ""
+            )
+            detail += (
+                f"另一研报库 {rc['n']} 家，中位数 {rc['median']:.4f}。"
+                if rc
+                else "另一研报库无可比值。"
+            )
+            lines.append(
+                f"{reason}，{sources}。180天每机构取最新，{evidence['n']}家可比。{detail}{recommendation}。"
+            )
+    if d.get("code") == "689009.SH":
+        lines.append(
+            "九号公司每股基础股票对应10份CDR，年度及滚动EPS按每份存托凭证列示。"
         )
     if d.get("rolling_revisions"):
         lines.append(
@@ -479,7 +516,7 @@ def answer(codes, as_of=None, start=None, mode="research"):
             else "日常研究可读本月，不能用于严格回测。"
         ),
         "units": {
-            "eps": "CNY/share",
+            "eps": "see results[].units" if "689009.SH" in codes else "CNY/share",
             "net_profit_cny": "CNY",
             "revenue_cny": "CNY",
             "change_pct": "%",

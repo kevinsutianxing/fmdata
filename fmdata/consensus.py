@@ -10,6 +10,7 @@ from datetime import date, timedelta
 import pyarrow.dataset as ds
 
 from fmdata import gfclaw_store as gf
+from fmdata.eps_review import listed_eps, review, confirm, report_reference
 
 ROLL = "ana_consensus_rolling_daily"
 SNAP = "ana_consensus_snap"
@@ -21,9 +22,9 @@ SPREAD = 0.05
 # Keep concurrent scans under the service's 1.6 GiB cgroup limit.
 _SCANS = threading.BoundedSemaphore(2)
 COLUMNS = {
-    ROLL: "sample_day benchmark_horizon_day source_updated_at rolling_type_tag eps_value net_profit_value revenue_value",
+    ROLL: "sample_day benchmark_horizon_day source_updated_at rolling_type_tag eps_value net_profit_value revenue_value base_share_consensus_qty",
     SNAP: "sample_day horizon_day source_updated_at forecast_cycle_type institution_count eps_institution_count eps_mean eps_median eps_min eps_max eps_dispersion",
-    EVENT: "forecast_day ingest_day horizon_day source_updated_at collected_at forecast_record_id research_org_label analyst_label consensus_eligible_flag eps_basic_forecast eps_calculated valid_until_day",
+    EVENT: "forecast_day ingest_day horizon_day source_updated_at collected_at forecast_record_id research_org_label analyst_label consensus_eligible_flag eps_basic_forecast eps_calculated valid_until_day net_profit_forecast_amt research_org_id",
 }
 
 
@@ -97,9 +98,22 @@ def load(name, ticker, start, end, historical):
                     continue
                 rows.missing.append(month)
                 continue
-            batches = ds.dataset(paths, format="parquet").to_batches(
+            dataset = ds.dataset(paths, format="parquet")
+            schema = dataset.schema.names
+            batches = dataset.to_batches(
                 filter=condition,
-                columns=COLUMNS[name].split() + (["ticker_id"] if many else []),
+                columns=[
+                    k
+                    for k in COLUMNS[name].split()
+                    if k
+                    not in (
+                        "base_share_consensus_qty",
+                        "research_org_id",
+                        "net_profit_forecast_amt",
+                    )
+                    or k in schema
+                ]
+                + ["ticker_id"],
                 batch_size=8192,
                 batch_readahead=1,
                 fragment_readahead=1,
@@ -177,6 +191,17 @@ def annual(rows, cutoff, *, known_by=None):
             "basis": r["rolling_type_tag"],
             "base_period": str(r["benchmark_horizon_day"]),
         }
+        obs = result[year]
+        adj = listed_eps(
+            r.get("ticker_id"), obs["eps"], r.get("base_share_consensus_qty")
+        )
+        if adj != obs["eps"]:
+            obs.update(
+                raw_eps_per_share=obs["eps"],
+                eps=adj,
+                eps_unit="CNY/CDR",
+                cdr_per_share=10,
+            )
     return result
 
 
@@ -224,7 +249,7 @@ def snapshots(rows, asof):
     return sorted(result, key=lambda r: (r["year"], -(r["coverage"] or 0), r["as_of"]))
 
 
-def reports(rows, asof):
+def reports(rows, asof, limit=12):
     eligible = [
         r
         for r in rows
@@ -253,6 +278,8 @@ def reports(rows, asof):
             {
                 "source": EVENT,
                 "org": r.get("research_org_label"),
+                "org_id": str(r.get("research_org_id") or ""),
+                "profit_wan": number(r.get("net_profit_forecast_amt")),
                 "analyst": r.get("analyst_label"),
                 "forecast_day": str(r["forecast_day"]),
                 "horizon_day": str(r["horizon_day"]),
@@ -262,7 +289,7 @@ def reports(rows, asof):
                 "eps_calculated": number(r.get("eps_calculated")),
             }
         )
-    return out[:12]
+    return out[:limit]
 
 
 def alternative(data, meta, source, asof, historical):
@@ -336,6 +363,10 @@ def choose(candidates, year, metric, warnings):
                     relative_gap=round(ratio, 6) if ratio is not None else None,
                 )
             )
+    if metric != "eps":
+        for v in values:
+            for k in ("raw_eps_per_share", "eps_unit", "cdr_per_share"):
+                v.pop(k, None)
     return {**selected, "comparisons": values[1:]}
 
 
@@ -373,7 +404,22 @@ def resolve(ticker, asof, historical, legacy, *, frozen=None, pool=None):
         }
     )
     snap = snapshots(pull(SNAP, 30), asof)
-    events = reports(pull(EVENT, 90), asof)
+    all_events = reports(pull(EVENT, 179), asof, limit=None)
+    events = [e for e in all_events if (asof - day(e["ingest_day"])).days <= 90][:12]
+    shares = None
+    basis_day = None
+    if not historical and not frozen and main:
+        from fmdata.stock_research import _read_small
+
+        try:
+            daily = _read_small("daily_basic")
+            matched = daily.loc[daily["ts_code"] == ticker]
+            if len(matched) == 1:
+                basis_day = day(matched.iloc[0]["trade_date"])
+                if basis_day and 0 <= (asof - basis_day).days <= 7:
+                    shares = number(matched.iloc[0]["total_share"])
+        except (OSError, KeyError, ValueError, TypeError):
+            shares = None
     meta = legacy["group_freshness"]
     em = alternative(
         legacy.get("机构评级"), meta.get("机构评级", {}), EM, asof, historical
@@ -401,6 +447,11 @@ def resolve(ticker, asof, historical, legacy, *, frozen=None, pool=None):
             row[metric] = choose(candidates, year, metric, warnings)
         if not any(row[k] for k in ("eps", "net_profit_cny", "revenue_cny")):
             continue
+        row["eps_review"] = review(row["eps"], all_events, year, asof, shares, SPREAD)
+        if row["eps_review"] and "report_check" in row["eps_review"]:
+            row["eps_review"]["share_date"] = str(basis_day) if shares else None
+            reference = report_reference(ticker, year, asof, shares) if shares else None
+            confirm(row["eps_review"], reference, SPREAD)
         forecasts.append(row)
         selected = row["eps"]
         if not selected or selected["source"] != ROLL:
@@ -467,12 +518,31 @@ def resolve(ticker, asof, historical, legacy, *, frozen=None, pool=None):
         mode="historical_frozen"
         if frozen
         else ("research" if historical else "current"),
-        units={"eps": "CNY/share", "net_profit_cny": "CNY", "revenue_cny": "CNY"},
+        units={
+            **(
+                {
+                    "latest_reports.eps": "source_native",
+                    "dispersion.eps": "source_native",
+                }
+                if ticker == "689009.SH"
+                else {}
+            ),
+            "eps": "CNY/CDR" if ticker == "689009.SH" else "CNY/share",
+            "net_profit_cny": "CNY",
+            "revenue_cny": "CNY",
+        },
         historical_scope="按日末过滤预测日期和源更新时间，仅冻结模式排除当月未冻结分区。未重建历史入库版本，不能证明当时已入库。",
     )
 
 
 def attach(ticker, asof, historical, out, **options):
+    for rating in out.get("机构评级") or []:
+        if (
+            isinstance(rating, dict)
+            and ticker.endswith(".BJ")
+            and rating.get("SECUCODE") == ticker[:6] + ".SH"
+        ):
+            rating["SECUCODE"] = ticker
     data = resolve(ticker, asof, historical, out, **options)
     out.update(data)
     meta = out["group_freshness"]
