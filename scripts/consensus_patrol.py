@@ -8,6 +8,7 @@ from urllib.parse import urlencode
 from urllib.request import urlopen
 
 from fmdata import consensus as c
+from fmdata.eps_review import exchange_code, listed_eps
 from fmdata import stock_research as sr
 from scripts.audit_consensus_coverage import compare, source
 
@@ -38,7 +39,9 @@ def cross_source(groups, day):
                 and c.visible(row, day)
                 and c.number(row["eps_value"]) is not None
             ):
-                gf[code] = float(row["eps_value"])
+                gf[code] = listed_eps(
+                    code, float(row["eps_value"]), row.get("base_share_consensus_qty")
+                )
     frame = sr._read_small(c.EM)
     path = sr._store_path(c.EM)
     if frame.empty or path is None:
@@ -58,7 +61,7 @@ def cross_source(groups, day):
                 and r.get(f"YEAR_MARK{i}") == "E"
                 and eps is not None
             ):
-                em[r["SECUCODE"]] = eps
+                em[exchange_code(r["SECUCODE"])] = eps
     common = gf.keys() & em.keys()
     gaps = {
         k

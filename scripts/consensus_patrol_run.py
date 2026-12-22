@@ -142,6 +142,19 @@ def run(now, live=False, force=False):
     if not live:
         print(json.dumps(result, ensure_ascii=False))
         return int(bool(result["issues"]))
+    try:
+        result["stats"]["report_reference"] = subprocess.run(
+            [sys.executable, "-m", "scripts.build_consensus_reference"],
+            cwd=ROOT,
+            check=True,
+            timeout=120,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        result["issues"]["report_reference"] = (
+            "研报交叉复核更新失败，请检查研报文件与缓存"
+        )
     transition(state, result, now, send)
     state["slot"] = stamp.isoformat()
     write(path, json.dumps(state, ensure_ascii=False, indent=2))
