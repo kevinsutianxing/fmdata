@@ -12,12 +12,12 @@ def pct(new, old):
     return round(100 * (new - old) / old, 6) if old > 0 else None
 
 
-def fixed_pair(rows, when, year, known_by):
+def fixed_pair(rows, when, year, known_by, metric="eps"):
     # Never substitute a nearby date, a different fiscal year or another source.
     values = annual(rows, when, known_by=known_by)
     pair = [values.get(y) for y in (year, year + 1)]
-    if all(p and day(p["as_of"]) == when and p["eps"] is not None for p in pair):
-        return [v["eps"] for v in pair]
+    if all(p and day(p["as_of"]) == when and p.get(metric) is not None for p in pair):
+        return [v[metric] for v in pair]
 
 
 def rolling_changes(rows, latest, asof, *, show_restated=False):
@@ -27,7 +27,8 @@ def rolling_changes(rows, latest, asof, *, show_restated=False):
     end = day(latest["as_of"])
     year = end.year
     weight = (date(year, 12, 31) - end).days / (365 + int(isleap(year)))
-    now = fixed_pair(rows, end, year, asof)
+    now = fixed_pair(rows, end, year, asof, "eps")
+    now_np = fixed_pair(rows, end, year, asof, "net_profit_cny")
     result = []
     for length in WINDOWS:
         target = end - timedelta(days=length)
@@ -69,17 +70,37 @@ def rolling_changes(rows, latest, asof, *, show_restated=False):
             from_eps=old["eps"],
             raw_pct=pct(latest["eps"], old["eps"]),
         )
-        before = fixed_pair(rows, start, year, target)
+        if latest.get("net_profit_cny") is not None and old.get("net_profit_cny") is not None:
+            item.update(
+                to_net_profit_cny=latest["net_profit_cny"],
+                from_net_profit_cny=old["net_profit_cny"],
+                raw_net_profit_pct=pct(latest["net_profit_cny"], old["net_profit_cny"]),
+            )
+        before = fixed_pair(rows, start, year, target, "eps")
+        before_np = fixed_pair(rows, start, year, target, "net_profit_cny")
+        if now_np and before_np:
+            old_np_fixed, new_np_fixed = [
+                a * weight + b * (1 - weight) for a, b in (before_np, now_np)
+            ]
+            item.update(
+                fixed_from_net_profit_cny=round(old_np_fixed, 2),
+                fixed_to_net_profit_cny=round(new_np_fixed, 2),
+                adjusted_net_profit_pct=pct(new_np_fixed, old_np_fixed),
+            )
         if not now or not before:
             item["gap"] = "missing matched fiscal years on endpoint dates"
             continue
         old_fixed, new_fixed = [a * weight + b * (1 - weight) for a, b in (before, now)]
+        adj_eps = pct(new_fixed, old_fixed)
         item.update(
             fixed_from_eps=round(old_fixed, 6),
             fixed_to_eps=round(new_fixed, 6),
-            adjusted_pct=pct(new_fixed, old_fixed),
+            adjusted_pct=adj_eps,
             fixed_change=round(new_fixed - old_fixed, 6),
         )
+        adj_np = item.get("adjusted_net_profit_pct")
+        if adj_eps is not None and adj_np is not None:
+            item["share_dilution_flag"] = abs(adj_eps - adj_np) >= 2.0
         if old_fixed <= 0 or old["eps"] <= 0:
             item["gap"] = "nonpositive denominator"
     return result
