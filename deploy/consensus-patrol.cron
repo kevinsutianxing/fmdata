@@ -1,0 +1,5 @@
+# fmdata consensus patrol BEGIN
+25 23 * * * /data/fmdata/deploy/consensus-patrol-run.sh >> "$HOME/.openclaw/logs/consensus-watch.log" 2>&1
+40 7 * * * /data/fmdata/deploy/consensus-morning-run.sh >> "$HOME/.openclaw/logs/consensus-watch.log" 2>&1
+*/15 * * * * cd /data/fmdata && /usr/bin/nice -n 12 /usr/bin/python3 -m scripts.consensus_patrol_run --live >> "$HOME/.openclaw/logs/consensus-watch.log" 2>&1
+# fmdata consensus patrol END

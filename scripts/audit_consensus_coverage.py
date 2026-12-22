@@ -51,6 +51,9 @@ def compare(raw, output, day, counts, http=False):
             ("net_profit_cny", "net_profit_value"),
             ("revenue_cny", "revenue_value"),
         ]:
+            if row[raw_key] is not None and c.number(row[raw_key]) is None:
+                counts["invalid"] += 1
+                continue
             if row[raw_key] is None:
                 counts["null_field"] += 1
                 continue
@@ -61,7 +64,12 @@ def compare(raw, output, day, counts, http=False):
             counts["checked"] += 1
             if value is None:
                 counts["missing"] += 1
-            elif abs(value - row[raw_key]) > 1e-6 or stamp != str(day):
+            elif (
+                c.number(value) is None
+                or abs(value - row[raw_key]) > 1e-6
+                or stamp != str(day)
+                or (obs if nested else item).get("source") != c.ROLL
+            ):
                 counts["different"] += 1
 
 
@@ -125,7 +133,7 @@ def main():
         print("name checks", len(stocks), "failures", bad)
         assert not bad
     assert total["checked"] and not (
-        total["missing"] or total["different"] or total["errors"]
+        total["invalid"] or total["missing"] or total["different"] or total["errors"]
     )
 
 
