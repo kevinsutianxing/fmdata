@@ -343,6 +343,17 @@ def search_datasets(
             item["external_producer"] = lc["external_producer"]
         results.append(item)
 
+    from fmdata.consensus_query import INTENT
+    if INTENT.search(ql):
+        results.insert(0, {
+            "name": "consensus", "category": "fundamentals", "score": 110,
+            "endpoint": "/ask", "params": {"q": q},
+            "description": "将用户原问作为 q 交给 /ask，例如查宁德时代近30天滚动一致预期。单股 /research/consensus/{code}，回测用 mode=pit。",
+            "fetch_method": "GET", "fetchable": False, "lifecycle": "active",
+            "available": True, "rows": None, "kind": "computed",
+        })
+        results = results[:30]
+
     return {
         "query": q,
         "matches": len(results),

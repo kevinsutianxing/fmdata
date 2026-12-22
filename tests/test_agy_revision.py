@@ -393,12 +393,14 @@ def test_consensus_current_flags_static_eps_and_old_trajectory_and_keeps_histori
     monkeypatch.setattr(sr, "_read_small", lambda name, usecols=None: small_map.get(name, pd.DataFrame()))
     monkeypatch.setattr(sr, "_scan_big", lambda name, *a, **k: ch if name == "consensus_history" else pd.DataFrame())
 
-    # Current as_of: static EPS forecast and stale trajectory (>120d old) must be explicitly flagged stale
+    # Simulate a missing GF feed. Expired data must not be exposed as current estimates.
+    from fmdata import consensus
+    monkeypatch.setattr(consensus, "load", lambda *args: [])
     cur = sr._sec_consensus("600519.SH", "600519", today_iso)
     assert cur["group_freshness"]["EPS预测"]["stale"] is True
-    assert cur["group_freshness"]["EPS预测"]["static_snapshot"] is True
+    assert cur["EPS预测"] == [] and "analyst_eps_forecast" in cur["excluded_datasets"]
     assert cur["EPS预期修正轨迹"]["stale"] is True
-    assert cur["EPS预期修正轨迹"]["data_cutoff"] == "20250531"
+    assert cur["EPS预期修正轨迹"]["eps_mean"] == [] and "consensus_history" in cur["excluded_datasets"]
     assert cur["stale"] is True
     assert "EPS预测" in cur["stale_groups"]
     assert "EPS预期修正轨迹" in cur["stale_groups"]
@@ -408,8 +410,7 @@ def test_consensus_current_flags_static_eps_and_old_trajectory_and_keeps_histori
     assert hist["机构评级"]["status"] == "unavailable_for_historical_as_of"
     assert hist["EPS预测"]["status"] == "unavailable_for_historical_as_of"
     assert hist["一致预期明细"]["status"] == "unavailable_for_historical_as_of"
-    assert hist["EPS预期修正轨迹"]["eps_mean"] == [68.47]
-    assert hist["EPS预期修正轨迹"]["latest_report_date"] == "2023-05-31"
+    assert hist["annual"] == [] and hist["EPS预期修正轨迹"]["eps_mean"] == []
 
 
 # ── 5. Lifecycle, health, catalog, and fetch consistency ───────────────

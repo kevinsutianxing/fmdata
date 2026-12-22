@@ -3,6 +3,12 @@
 > 给所有 agent（CC / OC / Hermes / Codex / DeerFlow）的数据获取操作手册。
 > 服务地址：SZ81 `http://127.0.0.1:1934`。HK43 走 SSH：`ssh sz81 "curl -s http://127.0.0.1:1934/..."`。
 
+### A股一致预期
+
+用户可直接问「从 fmdata 查宁德时代和比亚迪近一个月的滚动一致预期」。首选 `GET /ask`，把原问作为 q 编码传入。返回 answer、resolved_codes 和 results。可用内网查询页 `/ask`。详见[中文查询、批量、修正与回测](CONSENSUS.md)。
+
+日常和指定昨天默认读本月。**回测需显式 mode=pit**，不可静默切换。年度看 annual，滚动看 fttm 和 series，同年 EPS 看 revisions，固定期末权重估算看 rolling_revisions.adjusted_pct。注意时间、来源和缺口。旧单源表只供交叉核对。
+
 ## 0. 铁律
 
 1. **需要金融数据先查 fmdata**。不要 `import akshare/tushare` 裸连（必被封 IP）。
@@ -61,7 +67,7 @@ curl -s "http://127.0.0.1:1934/catalog?include=dated"     # 展开日期快照�
 不知道数据集叫啥时用。中英文都行，ranked 返回 top 30。URL 里的中文必须编码（`-G --data-urlencode`），直接拼进请求行会回 `Invalid HTTP request received.`、HTTP 400。
 
 ```bash
-curl -s -G --data-urlencode "q=一致预期" http://127.0.0.1:1934/search     # → analyst_consensus
+curl -s -G --data-urlencode "q=一致预期" http://127.0.0.1:1934/search     # → /ask?q=原始问题
 curl -s -G --data-urlencode "q=限售解禁" http://127.0.0.1:1934/search     # → restricted_release
 curl -s -G --data-urlencode "q=龙虎榜" http://127.0.0.1:1934/search       # → lhb_daily
 curl -s -G --data-urlencode "q=美元指数" http://127.0.0.1:1934/search     # → usd_index
@@ -82,7 +88,7 @@ curl -s -G --data-urlencode "q=treasury" http://127.0.0.1:1934/search     # → 
 
 ```bash
 curl -s http://127.0.0.1:1934/data/cpi                          # 通用取数
-curl -s http://127.0.0.1:1934/data/analyst_consensus            # 分析师一致预期
+curl -s http://127.0.0.1:1934/research/consensus/600519.SH    # 单股多源一致预期
 curl -s http://127.0.0.1:1934/data/sw_daily_v2                  # 申万行业日线
 ```
 
@@ -226,7 +232,7 @@ HK43 没有本地 fmdata，**必须走 SSH**：
 # HK43 上的 codex/hermes/oc agent
 ssh sz81 "curl -s http://127.0.0.1:1934/catalog"
 ssh sz81 "curl -s -G --data-urlencode 'q=一致预期' http://127.0.0.1:1934/search"
-ssh sz81 "curl -s 'http://127.0.0.1:1934/data/analyst_consensus'"
+ssh sz81 "curl -s 'http://127.0.0.1:1934/research/consensus/600519.SH'"
 ```
 
 HK43 **不能** `import fmdata`（包不在 HK43）。

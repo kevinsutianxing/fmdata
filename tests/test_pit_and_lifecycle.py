@@ -28,13 +28,23 @@ def test_consensus_historical_as_of_blocks_snapshots_and_filters_history(monkeyp
     monkeypatch.setattr(sr, "_read_small", lambda name, **k: snap)
     monkeypatch.setattr(sr, "_scan_big", lambda name, *a, **k: hist)
 
+    from fmdata import consensus as c
+    def fake_load(name, *args):
+        if name != c.ROLL:
+            return []
+        return [dict(sample_day="2024-01-04", benchmark_horizon_day="2022-12-31",
+                     rolling_type_tag="FY2",eps_value=eps,source_updated_at=d)
+                for d,eps in [("2024-01-04",68.47),("2025-04-30",68.28)]]
+    monkeypatch.setattr(c, "load", fake_load)
     out = sr._sec_consensus("600519.SH", "600519", "2024-01-05")
     assert out["机构评级"]["status"] == "unavailable_for_historical_as_of"
     assert out["EPS预测"]["status"] == "unavailable_for_historical_as_of"
     assert out["一致预期明细"]["status"] == "unavailable_for_historical_as_of"
-    traj = out["EPS预期修正轨迹"]
-    assert traj["eps_mean"] == [68.47]
-    assert traj["latest_report_date"] == "2023-05-31"
+    assert out["annual"][0]["year"] == 2024
+    assert out["annual"][0]["eps"]["value"] == 68.47
+    assert out["annual"][0]["eps"]["as_of"] == "2024-01-04"
+    assert out["excluded_late_or_undated_rows"] == 1
+    assert out["annual"][0]["eps"]["comparisons"] == []
 
 
 def test_financials_and_reports_filter_as_of(monkeypatch):
