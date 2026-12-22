@@ -279,7 +279,7 @@ def fetch_pool(codes, first, end, frozen):
     return pools, errors
 
 
-def lookup(codes, as_of=None, start=None, mode="research", full=False):
+def lookup(codes, as_of=None, start=None, mode="research", full=False, include_legacy=True):
     first, end = bounds(as_of, start, mode)
     frozen = mode == "pit"
     if not 1 <= len(codes) <= MAX_CODES or len(codes) * ((end - first).days + 1) > 5000:
@@ -340,7 +340,14 @@ def lookup(codes, as_of=None, start=None, mode="research", full=False):
                 series_missing_days=(end - first).days + 1 - len(points) - int(pending),
             )
         if frozen and end.strftime("%Y-%m") == today().strftime("%Y-%m"):
-            data["warning"] = "回测排除本月未冻结分区，请检查实际数据日期。"
+            prev_month_end = str(end.replace(day=1) - timedelta(days=1))
+            data["latest_frozen_date"] = prev_month_end
+            data["warning"] = (
+                f"回测排除本月未冻结分区，最新已冻结截止日为 {prev_month_end}，请检查实际数据日期。"
+            )
+        if full and not include_legacy:
+            for legacy_key in ("机构评级", "EPS预测", "一致预期明细", "EPS预期修正轨迹"):
+                data.pop(legacy_key, None)
         if not full:
             data = {
                 k: v
@@ -366,6 +373,8 @@ def lookup(codes, as_of=None, start=None, mode="research", full=False):
                     "series_missing_days",
                     "pending_today",
                     "warning",
+                    "latest_frozen_date",
+                    "fallback_days",
                     "divergence",
                     "primary_sources",
                     "stale_groups",
@@ -491,6 +500,10 @@ def describe(d):
         )
     if d.get("pending_today"):
         lines.append("今天尚无新记录，未计作历史缺口。")
+    if any(r.get("share_dilution_flag") for r in d.get("rolling_revisions", [])) or any(
+        r.get("share_dilution_flag") for r in d.get("revisions", [])
+    ):
+        lines.append("EPS与净利润修正幅度存在明显背离（≥2pct），可能受送转股或增发稀释影响，请结合净利润修正核实。")
     if d.get("warning"):
         lines.append(d["warning"])
     if d.get("divergence"):

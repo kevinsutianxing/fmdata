@@ -341,10 +341,12 @@ def consensus_series(code: str, start: str | None = None, end: str | None = None
 
 
 @app.get("/research/consensus/{code}")
-def stock_consensus(code: str, as_of: str | None = None, mode: str = "research") -> dict[str, Any]:
+def stock_consensus(code: str, as_of: str | None = None, mode: str = "research",
+                    include_legacy: bool = True) -> dict[str, Any]:
     """A股年度、FTTM 及预期修正，日常查询允许未冻结月份。回测显式用 mode=pit。"""
     from fmdata import consensus_query as cq
-    return cq.lookup([cq.identify(code, cq.master())], as_of, mode=mode, full=True)[0]
+    return cq.lookup([cq.identify(code, cq.master())], as_of, mode=mode, full=True,
+                     include_legacy=include_legacy)[0]
 
 
 # ── gfclaw COS 数仓查询 (2026-11-15) ──────────────────────────────────

@@ -225,12 +225,24 @@ def snapshots(rows, asof):
         count = number(r.get("eps_institution_count"))
         if count is None:
             count = number(r.get("institution_count"))
+        cycle_num = number(r["forecast_cycle_type"])
+        cycle_int = int(cycle_num) if cycle_num is not None else None
+        cycle_days, cycle_code, cycle_label = {
+            263001000: (30, "30d", "近30天"),
+            263002000: (90, "90d", "近90天"),
+            263003000: (180, "180d", "近180天"),
+            263004000: (180, "post_event_180d", "大事后180天"),
+        }.get(cycle_int, (None, None, None))
         result.append(
             {
                 "source": SNAP,
                 "year": day(r["horizon_day"]).year,
                 "as_of": str(r["sample_day"]),
-                "cycle": number(r["forecast_cycle_type"]),
+                "cycle": cycle_num,
+                "cycle_days": cycle_days,
+                "cycle_code": cycle_code,
+                "cycle_label": cycle_label,
+                "is_primary_cycle": cycle_int == 263003000,
                 "institutions": number(r.get("institution_count")),
                 "eps_institutions": number(r.get("eps_institution_count")),
                 "coverage": count,
@@ -290,6 +302,30 @@ def reports(rows, asof, limit=12):
             }
         )
     return out[:limit]
+
+
+def group_reports(events):
+    grouped = {}
+    for e in events:
+        key = (e["forecast_day"], e.get("org") or "", e.get("analyst") or "")
+        entry = grouped.setdefault(
+            key,
+            {
+                "source": e["source"],
+                "org": e.get("org"),
+                "analyst": e.get("analyst"),
+                "forecast_day": e["forecast_day"],
+                "source_updated_at": e["source_updated_at"],
+                "ingest_day": e["ingest_day"],
+                "forecasts": {},
+            },
+        )
+        yr = str(e["horizon_day"])[:4]
+        entry["forecasts"][yr] = {
+            "eps_basic": e.get("eps_basic"),
+            "eps_calculated": e.get("eps_calculated"),
+        }
+    return list(grouped.values())
 
 
 def alternative(data, meta, source, asof, historical):
@@ -470,21 +506,41 @@ def resolve(ticker, asof, historical, legacy, *, frozen=None, pool=None):
                 )
                 continue
             diff = selected["value"] - old["eps"]
-            changes.append(
-                dict(
-                    source=ROLL,
-                    year=year,
-                    window_days=days,
-                    from_date=old["as_of"],
-                    to_date=selected["as_of"],
-                    from_eps=old["eps"],
-                    to_eps=selected["value"],
-                    change=round(diff, 6),
-                    change_pct=round(100 * diff / old["eps"], 4)
-                    if old["eps"] > 0
-                    else None,
-                )
+            eps_pct = round(100 * diff / old["eps"], 4) if old["eps"] > 0 else None
+            rec = dict(
+                source=ROLL,
+                year=year,
+                window_days=days,
+                from_date=old["as_of"],
+                to_date=selected["as_of"],
+                from_eps=old["eps"],
+                to_eps=selected["value"],
+                change=round(diff, 6),
+                change_pct=eps_pct,
             )
+            sel_np = row.get("net_profit_cny")
+            if (
+                sel_np
+                and sel_np["source"] == ROLL
+                and sel_np["as_of"] == selected["as_of"]
+                and old.get("net_profit_cny") is not None
+            ):
+                np_pct = (
+                    round(
+                        100 * (sel_np["value"] - old["net_profit_cny"]) / old["net_profit_cny"],
+                        4,
+                    )
+                    if old["net_profit_cny"] > 0
+                    else None
+                )
+                rec.update(
+                    from_net_profit_cny=old["net_profit_cny"],
+                    to_net_profit_cny=sel_np["value"],
+                    net_profit_change_pct=np_pct,
+                )
+                if eps_pct is not None and np_pct is not None:
+                    rec["share_dilution_flag"] = abs(eps_pct - np_pct) >= 2.0
+            changes.append(rec)
     live = [
         row[m]
         for row in forecasts
@@ -506,6 +562,9 @@ def resolve(ticker, asof, historical, legacy, *, frozen=None, pool=None):
         fttm=fttm,
         dispersion=snap,
         latest_reports=events,
+        latest_reports_grouped=group_reports(events),
+        latest_report_count=len(group_reports(events)),
+        fallback_days=(asof - day(fttm["as_of"])).days if fttm else None,
         revisions=changes,
         divergence=warnings,
         divergence_threshold=SPREAD,
