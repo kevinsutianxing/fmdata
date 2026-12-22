@@ -58,6 +58,14 @@ def months(start, end):
         cur = (cur.replace(day=28) + timedelta(days=4)).replace(day=1)
 
 
+class PartitionRows(list):
+    """Partial coverage must not erase every other month in the window."""
+
+    def __init__(self):
+        super().__init__()
+        self.missing = []
+
+
 def load(name, ticker, start, end, historical):
     """Bound the scan, with explicit projection, update-time gate and no in-flight PIT partitions."""
     field = "ingest_day" if name == EVENT else "sample_day"
@@ -75,7 +83,7 @@ def load(name, ticker, start, end, historical):
         & (ds.field(field) >= start)
         & (ds.field(field) <= end)
     )
-    rows = []
+    rows = PartitionRows()
     with _SCANS:
         for month in months(start, end):
             if historical and month >= current:
@@ -87,7 +95,8 @@ def load(name, ticker, start, end, historical):
             if not paths:
                 if month == current:
                     continue
-                raise FileNotFoundError(month)
+                rows.missing.append(month)
+                continue
             batches = ds.dataset(paths, format="parquet").to_batches(
                 filter=condition,
                 columns=COLUMNS[name].split() + (["ticker_id"] if many else []),
@@ -116,6 +125,13 @@ def latest_by(rows, key, stamp):
     return out
 
 
+def blank(row):
+    return all(
+        number(row.get(f)) is None
+        for f in ("eps_value", "net_profit_value", "revenue_value")
+    )
+
+
 def annual(rows, cutoff, *, known_by=None):
     result = {}
     valid = []
@@ -140,11 +156,17 @@ def annual(rows, cutoff, *, known_by=None):
         if year != "FTTM" and not cutoff.year - 1 <= year <= cutoff.year + 3:
             continue
         valid.append((year, r))
-    for year, (_, r) in latest_by(
+    dated = latest_by(
         valid,
+        lambda pair: (pair[0], str(pair[1]["sample_day"])),
+        lambda pair: str(pair[1]["source_updated_at"]),
+    )
+    for year, record in latest_by(
+        (v for v in dated.values() if not blank(v[1])),
         lambda pair: pair[0],
-        lambda p: (str(p[1]["sample_day"]), str(p[1]["source_updated_at"])),
+        lambda pair: str(pair[1]["sample_day"]),
     ).items():
+        r = record[1]
         result[year] = {
             "eps": number(r.get("eps_value")),
             "net_profit_cny": number(r.get("net_profit_value")),
@@ -319,6 +341,7 @@ def choose(candidates, year, metric, warnings):
 
 def resolve(ticker, asof, historical, legacy, *, frozen=None, pool=None):
     from fmdata.revisions import WINDOWS, rolling_changes
+
     if frozen is None:
         frozen = historical
     errors = {}
@@ -327,7 +350,10 @@ def resolve(ticker, asof, historical, legacy, *, frozen=None, pool=None):
         try:
             if pool is not None and name in pool:
                 return pool[name]
-            return load(name, ticker, asof - timedelta(days=days), asof, frozen)
+            rows = load(name, ticker, asof - timedelta(days=days), asof, frozen)
+            if getattr(rows, "missing", None):
+                errors[name] = "missing partitions: " + ",".join(rows.missing)
+            return rows
         except Exception as exc:
             errors[name] = type(exc).__name__
             return []
@@ -335,6 +361,17 @@ def resolve(ticker, asof, historical, legacy, *, frozen=None, pool=None):
     rolling = pull(ROLL, 104)
     main = annual(rolling, asof)
     fttm = main.pop("FTTM", None)
+    empty_dates = sorted(
+        {
+            str(r["sample_day"])
+            for r in rolling
+            if r.get("rolling_type_tag") == "FTTM"
+            and visible(r, asof)
+            and (asof - day(r["sample_day"])).days <= MAX_DAYS[ROLL]
+            and blank(r)
+            and (not fttm or str(r["sample_day"]) > fttm["as_of"])
+        }
+    )
     snap = snapshots(pull(SNAP, 30), asof)
     events = reports(pull(EVENT, 90), asof)
     meta = legacy["group_freshness"]
@@ -403,9 +440,14 @@ def resolve(ticker, asof, historical, legacy, *, frozen=None, pool=None):
         for m in ("eps", "net_profit_cny", "revenue_cny")
         if row[m]
     ]
+    if fttm:
+        live.append(fttm)
     return dict(
         revision_gaps=unavailable,
-        rolling_revisions=rolling_changes(rolling, fttm, asof),
+        rolling_revisions=rolling_changes(
+            rolling, fttm, asof, show_restated=not frozen
+        ),
+        empty_fttm_dates=empty_dates,
         frozen_only=frozen,
         excluded_late_or_undated_rows=excluded,
         coverage=coverage,
@@ -422,7 +464,9 @@ def resolve(ticker, asof, historical, legacy, *, frozen=None, pool=None):
         oldest_selected=min((x["as_of"] for x in live), default=None),
         newest_selected=max((x["as_of"] for x in live), default=None),
         freshness_days=MAX_DAYS,
-        mode="historical_frozen" if frozen else ("research" if historical else "current"),
+        mode="historical_frozen"
+        if frozen
+        else ("research" if historical else "current"),
         units={"eps": "CNY/share", "net_profit_cny": "CNY", "revenue_cny": "CNY"},
         historical_scope="按日末过滤预测日期和源更新时间，仅冻结模式排除当月未冻结分区。未重建历史入库版本，不能证明当时已入库。",
     )
@@ -490,11 +534,19 @@ def attach(ticker, asof, historical, out, **options):
             "stale": True,
             "stale_reason": "no comparable same-year observations",
         }
-    out["data_cutoff"] = (data["oldest_selected"] or "").replace("-", "") or None
+    out["data_cutoff"] = (
+        data["oldest_selected"] or (data["fttm"] or {}).get("as_of", "")
+    ).replace("-", "") or None
     out["stale_groups"] = [k for k, v in meta.items() if v.get("stale")]
     out["stale"] = not data["has_estimates"]
     out["partial"] = bool(
-        out["stale_groups"]
+        data["empty_fttm_dates"]
+        or not data["annual"]
+        or not data["fttm"]
+        or any(
+            data["fttm"][m] is None for m in ("eps", "net_profit_cny", "revenue_cny")
+        )
+        or any(r.get("gap") for r in data["rolling_revisions"])
         or data["source_errors"]
         or data["revision_gaps"]
         or any(
@@ -505,7 +557,7 @@ def attach(ticker, asof, historical, out, **options):
     )
     if out["stale"]:
         out["stale_reason"] = (
-            "No usable annual estimates. Do not use a proxy or extrapolate."
+            "No usable annual or rolling estimates. Do not use a proxy or extrapolate."
         )
     out["source_datasets"] = [ROLL, SNAP, EVENT] + ([] if historical else [EM, THS])
     out["selection_policy"] = (

@@ -20,7 +20,7 @@ def fixed_pair(rows, when, year, known_by):
         return [v["eps"] for v in pair]
 
 
-def rolling_changes(rows, latest, asof):
+def rolling_changes(rows, latest, asof, *, show_restated=False):
     """Reprice the old forecast curve at the final date's fixed calendar weights."""
     if not latest or latest["eps"] is None:
         return []
@@ -45,6 +45,21 @@ def rolling_changes(rows, latest, asof):
         }
         result.append(item)
         old = annual(rows, target).get("FTTM")
+        if show_restated:
+            updated = annual(rows, target, known_by=asof).get("FTTM")
+            if (
+                updated
+                and day(updated["as_of"]) == target
+                and updated["eps"] is not None
+                and day(updated["source_updated_at"]) > target
+            ):
+                item["restated"] = {
+                    "from_date": str(target),
+                    "source_updated_at": updated["source_updated_at"],
+                    "from_eps": updated["eps"],
+                    "raw_pct": pct(latest["eps"], updated["eps"]),
+                    "eligible_for_backtest": False,
+                }
         if not old or old["eps"] is None:
             item["gap"] = f"missing FTTM baseline within {MAX_DAYS[ROLL]} days"
             continue

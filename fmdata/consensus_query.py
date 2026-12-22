@@ -17,9 +17,73 @@ INTENT = re.compile(
     r"一致预期|一致预测|盈利预期|盈利预测|预期修正|预期调整|上调|下调|滚动预期|滚动预测|滚动盈利|滚动净利|滚动EPS|预期盈利|盈利修正|业绩预期|预期净利|未来一年|未来(?:12|十二)个月|FTTM|EPS|CONSENSUS",
     re.IGNORECASE,
 )
+# Separated dates must have explicit separators. "2026年11月" is a month, never Jan 1.
 DATES = re.compile(
-    r"(?<!\d)(?=\d{8}(?!\d)|\d{4}[-年/.])(20\d{2})[-年/.]?(\d{1,2})[-月/.]?(\d{1,2})日?(?!\d)"
+    r"(?<!\d)(?:(?P<cy>19\d{2}|20\d{2})(?P<cm>\d{2})(?P<cd>\d{2})"
+    r"|(?P<y>19\d{2}|20\d{2})[-./](?P<m>\d{1,2})[-./](?P<d>\d{1,2})"
+    r"|(?:(?P<zy>19\d{2}|20\d{2})年)?(?P<zm>\d{1,2})月(?P<zd>\d{1,2})[日号]?"
+    r"|(?P<sy>19\d{2}|20\d{2})[-./](?P<sm>\d{1,2})(?![-./]\d)"
+    r"|(?:(?P<my>19\d{2}|20\d{2})年)?(?P<mm>\d{1,2})月)(?!\d)"
 )
+
+
+def calendar_bounds(q, as_of, start):
+    from calendar import monthrange
+
+    now = today()
+    anchor = parse_day(as_of) if as_of else now
+    parts = []
+    for m in DATES.finditer(q):
+        explicit_year = m["cy"] or m["y"] or m["zy"] or m["sy"] or m["my"]
+        year = (
+            int(explicit_year)
+            if explicit_year
+            else (parts[-1][0].year if parts else anchor.year)
+        )
+        month = int(m["cm"] or m["m"] or m["zm"] or m["sm"] or m["mm"])
+        dom = m["cd"] or m["d"] or m["zd"]
+        if parts and not explicit_year and month < parts[-1][0].month:
+            year += 1
+        try:
+            a = date(year, month, int(dom or 1))
+            z = a if dom else date(year, month, monthrange(year, month)[1])
+        except ValueError:
+            bad("问题中的日期无效")
+        parts.append((a, z, not dom))
+    relative = re.findall(
+        "昨天|昨日|昨晚|前天|今天|今日|上个月|上月|本月|这个月|上周|本周|这周|上星期|上个星期",
+        q,
+    )
+    if len(parts) > 2 or (parts and relative) or len(relative) > 1:
+        bad("请给出一个截止日或一对起止日期")
+    low, end = None, anchor
+    if parts:
+        end = parts[-1][1]
+        if parts[-1][2] and parts[-1][0] <= anchor <= end:
+            end = anchor
+        if len(parts) == 2 or parts[0][2]:
+            low = parts[0][0]
+    if relative:
+        value = relative[0]
+        end = now
+        if value in ("昨天", "昨日", "昨晚", "前天"):
+            end -= timedelta(days=2 if value == "前天" else 1)
+        elif value in ("上个月", "上月", "本月", "这个月"):
+            if value.startswith("上"):
+                end = now.replace(day=1) - timedelta(days=1)
+            low = end.replace(day=1)
+        elif "周" in value or "星期" in value:
+            low = now - timedelta(days=now.weekday())
+            if value.startswith("上"):
+                end = low - timedelta(days=1)
+                low -= timedelta(days=7)
+    if as_of and end != anchor:
+        bad("截止日冲突")
+    if start and low and parse_day(start) != low:
+        bad("起始日冲突")
+    return end, str(low) if low else start
+
+
 ALIASES = {
     "茅台": "贵州茅台",
     "宁德": "宁德时代",
@@ -48,7 +112,11 @@ def master():
         for code, name in (
             frame[["ts_code", "name"]].dropna().itertuples(index=False, name=None)
         ):
-            names[norm(str(name))].add(str(code))
+            key = norm(str(name))
+            names[key].add(str(code))
+            plain = re.sub(r"-(?:U|W|UW|WD|D|V)$", "", key)
+            if plain != key:
+                names[plain].add(str(code))
             names[str(code).split(".")[0]].add(str(code))
     if not names:
         raise HTTPException(503, "股票主表暂不可用")
@@ -117,7 +185,7 @@ def symbols(question, names):
                 "趋势",
             }
             and not re.search(
-                r"滚动|分别|情况|一起|修正|数据|给我|多少|变化|对比|看看|截至|顺便|预测|预期|查询|去掉|剔除|显示|需要",
+                r"是否|有没有|分析|分别|滚动|分别|情况|一起|修正|数据|给我|多少|变化|对比|看看|截至|顺便|预测|预期|查询|去掉|剔除|显示|需要",
                 candidate,
             )
         ):
@@ -143,50 +211,15 @@ def parse(q, mode=None, as_of=None, start=None):
     strict = bool(re.search(r"回测|冻结|防前视|PIT|严格历史", q))
     if strict and mode and mode != "pit":
         bad("回测请用 mode=pit")
-    dates = []
-    for m in DATES.finditer(q):
-        try:
-            dates.append(date(*map(int, m.groups())))
-        except ValueError:
-            bad("问题中的日期无效")
-    if not dates and re.search(r"\d{1,2}月\d{1,2}[日号]", q):
-        try:
-            dates = [
-                date(today().year, int(m[1]), int(m[2]))
-                for m in re.finditer(r"(\d{1,2})月(\d{1,2})[日号]", q)
-            ]
-        except ValueError:
-            bad("请提供有效年月日")
-    if len(dates) > 2 or (dates and ("昨天" in q or "昨日" in q)):
-        bad("请给出一个截止日或一对起止日期")
-    end = today()
-    if dates:
-        end = dates[-1]
-    elif re.search("昨天|昨日|昨晚", q):
-        end -= timedelta(days=1)
-    elif "前天" in q:
-        end -= timedelta(days=2)
-    if as_of:
-        if (dates or re.search("昨天|昨日|前天|今天", q)) and parse_day(as_of) != end:
-            bad("截止日冲突")
-        end = parse_day(as_of)
-    if len(dates) == 2:
-        if start and parse_day(start) != dates[0]:
-            bad("起始日冲突")
-        start = str(dates[0])
-    if "上个月" in q or "上月" in q:
-        end = end.replace(day=1) - timedelta(days=1)
-        start = str(end.replace(day=1))
-    elif "本月" in q or "这个月" in q:
-        start = str(end.replace(day=1))
+    end, start = calendar_bounds(q, as_of, start)
     span = re.search(
         r"(?:最近|近|过去|前)\s*(\d{1,4}|一|两|二|三|半|七|三十|六十|九十)\s*个?(自然日|天|日|周|月|季度|年)",
         q,
     )
-    if not dates and re.search(r"\d{4}[-/.]\d{1,2}(?!\d)", q) and not SYMBOL.search(q):
-        bad("请把月份写成完整起止日期")
     if "交易日" in q:
         bad("滚动序列按自然日提供，请指定起止日期或自然日数")
+    if span and start:
+        bad("请勿同时指定完整区间和相对天数")
     if span and not start:
         n = {
             "一": 1,
@@ -234,7 +267,10 @@ def fetch_pool(codes, first, end, frozen):
         for pool in pools.values():
             pool[table] = []
         try:
-            for row in c.load(table, codes, low, end, frozen):
+            records = c.load(table, codes, low, end, frozen)
+            if getattr(records, "missing", None):
+                errors[table] = "missing partitions: " + ",".join(records.missing)
+            for row in records:
                 pools[row["ticker_id"]][table].append(row)
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             errors[table] = type(exc).__name__
@@ -250,6 +286,12 @@ def lookup(codes, as_of=None, start=None, mode="research", full=False):
         bad("请拆分为每批最多50只且不超过5000个股票自然日")
     pools, errors = fetch_pool(codes, first, end, frozen)
     items = []
+    listed = sr._read_small("stock_list") if end == today() else None
+    current = (
+        dict(zip(listed.ts_code, listed.name, strict=True))
+        if listed is not None and {"ts_code", "name"} <= set(listed.columns)
+        else {}
+    )
     for code in codes:
         rec, _ = sr._lookup_stock_master(code)
         if rec is None:
@@ -258,7 +300,10 @@ def lookup(codes, as_of=None, start=None, mode="research", full=False):
         if gate:
             items.append(dict(code=code, as_of=str(end), **gate))
             continue
-        name = sr._resolve_name_as_of(code, code[:6], str(end), rec.get("name"))[0]
+        name = (
+            current.get(code)
+            or sr._resolve_name_as_of(code, code[:6], str(end), rec.get("name"))[0]
+        )
         data = sr._sec_consensus(
             code, code[:6], str(end), frozen=frozen, pool=pools[code]
         )
@@ -277,10 +322,22 @@ def lookup(codes, as_of=None, start=None, mode="research", full=False):
                 data["status"] = "error"
         if start:
             points = series(pools[code][c.ROLL], first, end, frozen)
+            pending = bool(
+                not frozen
+                and end == today()
+                and points
+                and points[-1]["as_of"] == str(end - timedelta(days=1))
+                and not any(
+                    c.day(r.get("sample_day")) == end
+                    and r.get("rolling_type_tag") == "FTTM"
+                    for r in pools[code][c.ROLL]
+                )
+            )
             data.update(
                 series=points,
+                pending_today=pending,
                 series_count=len(points),
-                series_missing_days=(end - first).days + 1 - len(points),
+                series_missing_days=(end - first).days + 1 - len(points) - int(pending),
             )
         if frozen and end.strftime("%Y-%m") == today().strftime("%Y-%m"):
             data["warning"] = "回测排除本月未冻结分区，请检查实际数据日期。"
@@ -297,6 +354,7 @@ def lookup(codes, as_of=None, start=None, mode="research", full=False):
                     "status",
                     "partial",
                     "fttm",
+                    "empty_fttm_dates",
                     "annual",
                     "rolling_revisions",
                     "revisions",
@@ -305,6 +363,7 @@ def lookup(codes, as_of=None, start=None, mode="research", full=False):
                     "series",
                     "series_count",
                     "series_missing_days",
+                    "pending_today",
                     "warning",
                     "divergence",
                     "primary_sources",
@@ -318,19 +377,34 @@ def lookup(codes, as_of=None, start=None, mode="research", full=False):
 
 
 def fmt(x, scale=1, places=2):
-    return "缺失" if x is None else f"{x / scale:,.{places}f}"
+    if x is None:
+        return "缺失"
+    return f"{x / scale:z,.{places}f}"
 
 
 def describe(d):
     title = (d.get("name") or "") + " " + d["code"]
     v = d.get("fttm")
     lines = [title]
+    if d.get("status") in {"not_listed", "delisted"}:
+        return title + " " + d.get("error", "查询日期不在上市区间。")
+    if d.get("empty_fttm_dates"):
+        lines.append(
+            "广发 "
+            + "、".join(d["empty_fttm_dates"])
+            + " 的滚动记录为空，以下按实际有效日期展示。"
+        )
     if v:
         lines.append(
             f"{v['as_of']} 广发未来12个月 EPS {fmt(v['eps'], 1, 4)} 元，净利润 {fmt(v['net_profit_cny'], 1e8)} 亿元，营收 {fmt(v['revenue_cny'], 1e8)} 亿元。"
         )
     else:
-        lines.append("没有可用的滚动一致预期。")
+        if c.ROLL in d.get("source_errors", {}):
+            lines.append("广发滚动数据读取不完整，请检查来源，不能据此判定没有覆盖。")
+        elif d.get("series_count"):
+            lines.append("截止日附近无有效滚动值，区间内仍有历史数据。")
+        else:
+            lines.append("截止日附近无符合日期及可见性要求的滚动记录。")
     for row in d.get("annual", []):
 
         def field(k, scale=1, row=row):
@@ -364,12 +438,26 @@ def describe(d):
                 for x in d["rolling_revisions"]
             )
         )
+    for rev in d.get("rolling_revisions", []):
+        if rev.get("from_date") and rev["from_date"] != rev["target_date"]:
+            lines.append(
+                f"{rev['window_days']}天修正基准取 {rev['from_date']}，目标日 {rev['target_date']}。"
+            )
+        late = rev.get("restated")
+        if late:
+            lines.append(
+                f"{rev['window_days']}天目标日 {late['from_date']} 的记录于 {late['source_updated_at'][:10]} 补录，按补录值计算的滚动EPS变化为 {fmt(late['raw_pct'])}%，不能用于当时回测。"
+            )
     if "series_count" in d:
         lines.append(
             f"滚动序列 {d['series_count']} 天，缺 {d['series_missing_days']} 天。"
         )
+    if d.get("pending_today"):
+        lines.append("今天尚无新记录，未计作历史缺口。")
     if d.get("warning"):
         lines.append(d["warning"])
+    if d.get("divergence"):
+        lines.append("存在同年预测来源偏差至少5%或基准为零的情况，请核对各字段来源。")
     if d.get("partial") or d.get("status") != "ok":
         lines.append("部分数据不可用，请核对缺口和来源。")
     return "\n".join(lines)

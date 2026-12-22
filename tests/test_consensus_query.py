@@ -160,3 +160,68 @@ def test_routes(monkeypatch):
     assert len(seen) == 3 and not any(f for _, f in seen)
     d = client.get("/research/consensus/宁德时代?as_of=2026-12-21&mode=pit").json()
     assert d["fttm"] is None and d["frozen_only"] and all(f for _, f in seen[-3:])
+
+
+@pytest.mark.parametrize(
+    ("text", "start", "end"),
+    [
+        ("2026年11月", "2026-11-01", "2026-11-30"),
+        ("2026-11", "2026-11-01", "2026-11-30"),
+        ("12月", "2026-12-01", "2026-12-22"),
+        ("2026年11月21日到12月21日", "2026-11-21", "2026-12-21"),
+        ("2025年12月21日到1月2日", "2025-12-21", "2026-01-02"),
+        ("上周", "2026-12-14", "2026-12-20"),
+        ("2024年2月", "2024-02-01", "2024-02-29"),
+        ("20261221", "2026-11-22", "2026-12-21"),
+    ],
+)
+def test_calendar(text, start, end):
+    assert q.parse("查宁德时代" + text + "的滚动一致预期")[1:3] == (end, start)
+
+
+def test_extra_clause():
+    assert len(q.parse("查询宁德时代和比亚迪的一致预期，看看有没有上调")[0]) == 2
+    with pytest.raises(HTTPException):
+        q.parse("查询宁德时代2026年13月一致预期")
+
+
+def test_empty_row_is_not_a_data_point():
+    prior = D - timedelta(days=1)
+    rows = [sample(prior, "FTTM", 1.3), sample(D, "FTTM", None)]
+    assert c.annual(rows, D)["FTTM"]["as_of"] == str(prior)
+    assert len(series(rows, prior, D, False)) == 1
+    assert not c.annual(rows, prior + timedelta(days=8))
+    assert c.annual([sample(D, "FTTM", 0)], D)["FTTM"]["eps"] == 0
+    same_day = [sample(D, "FTTM", 1.3), sample(D, "FTTM", None, 1)]
+    assert not c.annual(same_day, D, known_by=D + timedelta(days=1))
+
+
+def test_late_revision_is_separate():
+    t = D - timedelta(days=90)
+    rows = [sample(t, "FTTM", 10, 1), sample(D, "FTTM", 11)]
+    latest = c.annual(rows, D)["FTTM"]
+    pit = rolling_changes(rows, latest, D)[-1]
+    research = rolling_changes(rows, latest, D, show_restated=True)[-1]
+    assert "restated" not in pit
+    assert research["raw_pct"] is None and research["restated"]["raw_pct"] == 10
+    assert not research["restated"]["eligible_for_backtest"]
+
+
+def test_missing_partition_keeps_remaining_observations(monkeypatch, tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    monkeypatch.setattr(c.gf, "GFCLAW_ROOT", tmp_path)
+    month = tmp_path / c.ROLL / "period=2025-12"
+    month.mkdir(parents=True)
+    day = date(2025, 12, 21)
+    item = dict(
+        sample(day, "FTTM", 3, base="2024-12-31"),
+        ticker_id="300750.SZ",
+        net_profit_value=100,
+        revenue_value=200,
+    )
+    pq.write_table(pa.Table.from_pylist([item]), month / "test.parquet")
+    rows = c.load(c.ROLL, ["300750.SZ"], date(2025, 11, 1), day, False)
+    assert rows.missing == ["2025-11"] and len(rows) == 1
+    assert c.annual(rows, day)["FTTM"]["eps"] == 3
