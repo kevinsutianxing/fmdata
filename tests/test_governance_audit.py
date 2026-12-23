@@ -370,3 +370,17 @@ def test_audit_only_does_not_take_the_lock(gov, monkeypatch):
     for name in ("audit_daily_freshness", "audit_factor_library", "audit_agent_recipe_registration"):
         monkeypatch.setattr(gov, name, lambda *a, **k: None)
     gov.main()
+
+
+def test_critical_and_receipts(gov,tmp_path):
+    from scripts.refresh_receipt import save
+    assert gov.refresh_verdict(["daily_matrix"])[0] == 2
+    root = tmp_path/".local/state/fmdata-overseas"
+    early = datetime(2026,12,22,3,15)
+    assert not gov.morning_owned(tmp_path,early)
+    save(root,"early",["sp500","news_market"],datetime(2026,12,21,6))
+    assert gov.morning_owned(tmp_path,early) == {"sp500"}
+    save(root,"risk",["fred_risk_series"],datetime(2026,12,21,6,20))
+    assert gov.morning_owned(tmp_path,early)=={"sp500","fred_risk_series"}
+    assert not gov.morning_owned(tmp_path,early.replace(hour=19))
+    assert not gov.morning_owned(tmp_path,early.replace(day=23))

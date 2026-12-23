@@ -5,6 +5,7 @@ import math
 from functools import lru_cache
 import os
 import re
+from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, Query, Request, HTTPException
@@ -45,6 +46,46 @@ ADMIN_KEY = os.environ.get("FMDATA_ADMIN_KEY", "")
 
 # Recipe name validation: only alphanumeric, underscore, hyphen
 RECIPE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+# 2026-12-18 fmguard: 目录型数据集白名单。只有 sw_ml_vit 放行, 且只读其静态
+# recipe 确定的固定 coverage.csv(与 build_factor_catalog.py 同一路径)——不提供
+# 任意路径/文件参数, 不泛化成"读目录里任何文件"; 其余目录型数据集维持 404。
+_DIR_FIXED_FILES = {
+    "sw_ml_vit": "factors/sw_ml_vit/coverage.csv",
+}
+# 目录型数据集的正确访问端点: catalog/search 不再指向失效的 /data/{name} 通用接口。
+_ENDPOINT_OVERRIDES = {
+    "stock_fina": "/market/fundamentals",
+}
+# Pin each approved external link to a store, key, relative path and real target.
+_PRODUCTION_STORE_REAL = os.environ.get("FMDATA_TRUSTED_STORE", "/data/fmdata/store")
+
+
+def _trusted_links():
+    """Host-specific targets stay outside version control. Fail closed without a policy."""
+    path = Path(os.environ.get("FMDATA_LINK_POLICY") or Path.home()/".config/fmdata/external-links.json")
+    try:
+        with path.open() as f:
+            st = os.fstat(f.fileno())
+            if st.st_uid not in (0,os.geteuid()) or st.st_mode & 0o022:
+                return {}, None
+            data = json.load(f)
+        report = data.get("report_directory")
+        links = {k:v for k,v in data["links"].items()
+                 if isinstance(v,dict) and isinstance(v.get("file"),str)
+                 and isinstance(v.get("real"),str) and Path(v["real"]).is_absolute()}
+        return links, Path(report) if report and Path(report).is_absolute() else None
+    except (ValueError, OSError, KeyError, AttributeError, TypeError):
+        return {}, None
+
+
+_EXTERNAL_SYMLINKS, _REPORT_DIRECTORY = _trusted_links()
+
+
+def _within_store(p, store_real):
+    """路径 realpath 必须落在 store 内(软链逃逸防护的containment判断)。"""
+    rp = os.path.realpath(p)
+    return rp == store_real or rp.startswith(store_real + os.sep)
 
 SAFE_SOURCES = {"tushare", "akshare", "eastmoney_mx", "sw_mcp", "westock_mcp"}
 DANGEROUS_SOURCES = {"agent", "remote"}
@@ -135,7 +176,7 @@ def _df_to_json(df, order_col=None, order="asc", extra_meta=None, allow_oversize
 @app.get("/status")
 def get_status(summary: bool = False):
     """Get status of all datasets."""
-    datasets = list_datasets()
+    datasets, _ = _discovery(keep_missing=True)
     if summary:
         data = {
             name: {
@@ -143,6 +184,9 @@ def get_status(summary: bool = False):
                 "last_updated": ds.get("last_updated"),
                 "category": ds.get("category", ""),
                 "has_recipe": "recipe" in ds,
+                "available": ds.get("available"),
+                "rows_status": ds.get("rows_status"),
+                "latest_observation": ds.get("latest_observation"),
             }
             for name, ds in datasets.items()
         }
@@ -158,7 +202,7 @@ def get_status(summary: bool = False):
 @app.get("/status/{dataset}")
 def get_dataset_status(dataset: str):
     """Get status of a specific dataset."""
-    datasets = list_datasets()
+    datasets, _ = _discovery(keep_missing=True, only=dataset)
     ds = datasets.get(dataset)
     if not ds:
         return JSONResponse(status_code=404, content={"error": f"dataset {dataset} not found"})
@@ -190,6 +234,50 @@ def _classify_dataset(name: str) -> str:
     return "named"
 
 
+def _resolve_data_path(name: str, ds: dict, store_dir):
+    """GET /data/{name} 与 /catalog、/search 的 available 共用的文件定位（单一口径，
+    2026-12-18 fmguard：目录 available 与 GET 结果一致）。
+    目录白名单数据集只认 store 内固定文件；其余按 registry 的 file 再退探测候选；
+    只接受文件。解析结果 realpath 必须仍在 store 内（registry 的 file / 候选路径带
+    `..` 或软链指到 store 外的一律不认，杜绝软链接逃逸）——例外仅限
+    _EXTERNAL_SYMLINKS 三元组白名单(生产 store + name + file 相对路径 + 精确
+    realpath 全部相符的合法外部软链)。"""
+    store_real = os.path.realpath(store_dir)
+
+    def _external_ok(p):
+        if store_real != _PRODUCTION_STORE_REAL:
+            return False
+        entry = _EXTERNAL_SYMLINKS.get(name)
+        if not entry:
+            return False
+        if str(ds.get("file") or "") != entry["file"] or p != Path(store_dir)/entry["file"]:
+            return False
+        return os.path.realpath(p) == entry["real"]
+
+    if name in _DIR_FIXED_FILES:
+        fixed = Path(store_dir) / _DIR_FIXED_FILES[name]
+        return fixed if fixed.is_file() and _within_store(fixed, store_real) else None
+    candidates = [
+        Path(store_dir) / (ds.get("file") or ""),
+        Path(store_dir) / f"{ds.get('category','')}/{name}.csv",
+        Path(store_dir) / f"market/{name}.csv",
+        Path(store_dir) / f"macro/{name}.csv",
+        Path(store_dir) / f"overseas/{name}.csv",
+    ]
+    for c in candidates:
+        if c.exists() and not c.is_dir() and (_within_store(c, store_real) or _external_ok(c)):
+            return c
+    return None
+
+
+def _override_endpoint_available(name: str, store_dir) -> bool:
+    """端点覆盖型数据集(如 stock_fina→/market/fundamentals)的 available 口径:
+    按专用端点实际读的数据文件判断, 不再与失效的 /data/{name} 挂钩。"""
+    if name == "stock_fina":
+        return any((Path(store_dir) / "fundamentals/stock_fina").glob("fina_*.csv"))
+    return False
+
+
 def _catalog_entry(name: str, ds: dict, recipes: dict) -> dict:
     from fmdata.lifecycle import can_fetch_on_demand, resolve_lifecycle
     recipe = recipes.get(name, {})
@@ -207,7 +295,10 @@ def _catalog_entry(name: str, ds: dict, recipes: dict) -> dict:
         "fetchable": fetchable,
         "lifecycle": lc["lifecycle"],
         "available": ds.get("available"),
-        "endpoint": f"/data/{name}",
+        "rows_status": ds.get("rows_status"),
+        "file_updated_at": ds.get("file_updated_at"),
+        "latest_observation": ds.get("latest_observation"),
+        "endpoint": _ENDPOINT_OVERRIDES.get(name, f"/data/{name}"),
     }
     if lc.get("replaced_by"):
         entry["replaced_by"] = lc["replaced_by"]
@@ -257,6 +348,8 @@ def get_catalog(
         ql = q.lower()
         entries = [e for e in entries if ql in e["name"].lower() or ql in (e["description"] or "").lower()]
 
+    entries.sort(key=lambda e: (e["lifecycle"] not in ("active", "external"),
+                                not e["available"], e["name"]))
     by_cat = {}
     for e in entries:
         by_cat.setdefault(e["category"] or "other", []).append(e["name"])
@@ -287,7 +380,15 @@ def search_datasets(
         return JSONResponse(status_code=400, content={"error": "q 参数不能为空"})
 
     datasets, recipes = _discovery()
-    ql = q.lower()
+    ql = q.strip().lower()
+    from fmdata.lifecycle import resolve_lifecycle
+    aliases = {"沪深300权重": "index_weight_000300_full",
+               "沪深300成分股": "index_weight_000300_full", "沪深300成分权重": "index_weight_000300_full",
+               "中证500权重": "index_weight_000905_full", "中证1000权重": "index_weight_000852_full",
+               "北向资金": "north_money", "市盈率": "daily_basic", "市净率": "daily_basic",
+               "股息率": "daily_basic", "个股行情": "daily_matrix",
+               "日线": "daily_matrix", "daily": "daily_matrix"}
+    key = _re.sub(r"\s+", "", ql)
 
     # Score every dataset (incl. code-splits — search should find them)
     scored = []
@@ -297,7 +398,8 @@ def search_datasets(
         cat = ds.get("category", recipe.get("category", ""))
         haystack = f"{name} {desc} {cat}".lower()
 
-        if ql not in haystack:
+        alias = aliases.get(key) == name
+        if not alias and ql not in haystack:
             continue
 
         # Rank: exact name > name prefix > description > category
@@ -317,6 +419,12 @@ def search_datasets(
         if _classify_dataset(name) != "named":
             score -= 20
 
+        if alias:
+            score = 105
+        if resolve_lifecycle(name, ds, recipe)["lifecycle"] not in ("active","external"):
+            score -= 150
+        if not ds.get("available"):
+            score -= 300
         scored.append((score, name, ds, recipe, desc, cat))
 
     scored.sort(key=lambda x: (-x[0], x[1]))
@@ -330,8 +438,9 @@ def search_datasets(
             "description": desc,
             "category": cat,
             "score": score,
+            "latest_observation": ds.get("latest_observation"),
             "rows": ds.get("rows", 0),
-            "endpoint": f"/data/{name}",
+            "endpoint": _ENDPOINT_OVERRIDES.get(name, f"/data/{name}"),
             "fetch_method": _method(recipe, lc=lc, name=name, ds=ds),
             "fetchable": fetchable,
             "lifecycle": lc["lifecycle"],
@@ -343,8 +452,8 @@ def search_datasets(
             item["external_producer"] = lc["external_producer"]
         results.append(item)
 
-    from fmdata.consensus_query import INTENT
-    if INTENT.search(ql):
+    from fmdata.consensus_query import ACTUAL, forecast_intent
+    if forecast_intent(ql):
         results.insert(0, {
             "name": "consensus", "category": "fundamentals", "score": 110,
             "endpoint": "/ask", "params": {"q": q},
@@ -352,8 +461,43 @@ def search_datasets(
             "fetch_method": "GET", "fetchable": False, "lifecycle": "active",
             "available": True, "rows": None, "kind": "computed",
         })
-        results = results[:30]
-
+    else:
+        from fmdata.actuals import FIELDS
+        from fmdata.market_contracts import report_params, route
+        mappings = {
+            "资产负债表": "total_assets,total_liab", "balancesheet": "total_assets,total_liab",
+            "负债合计": "total_liab", "现金流量表": "n_cashflow_act,fcff",
+            "自由现金流": "fcff", "cashflow": "n_cashflow_act,fcff",
+            "利润表": "total_revenue,n_income_attr_p,basic_eps", "income": "total_revenue,n_income_attr_p,basic_eps",
+            "营业总收入": "total_revenue", "营业收入": "revenue", "营收": "revenue",
+            "归母净利润": "n_income_attr_p", "实际eps": "basic_eps", "基本eps": "basic_eps",
+            "基本每股收益": "basic_eps", "稀释eps": "diluted_eps", "稀释每股收益":"diluted_eps",
+            "roe": "roe", "roic": "roic", "fcff": "fcff"}
+        fields = mappings.get(key)
+        if fields is None and key in FIELDS:
+            fields = key
+        if not fields:
+            fields = next((v for k,v in mappings.items() if not k.isascii() and k in key), None)
+        if not fields and ACTUAL.search(key) and "eps" in key and "扣非" not in key:
+            fields = "basic_eps,diluted_eps"
+        if key in ("财报","正式财报"):
+            fields = "revenue,total_revenue,n_income_attr_p,basic_eps"
+        if _re.search("预期|预测|快报|预告|目标价|同比|环比|增速|增长率|单季|收入占比", key):
+            fields = None
+        if fields or key in ("lpr", "贷款市场报价利率"):
+            results.insert(0, dict(
+                name="reported_actuals" if fields else "verified_lpr", score=110,
+                category="fundamentals" if fields else "macro", kind="computed",
+                lifecycle="active", fetchable=False, available=True, rows=None,
+                fetch_method="GET", endpoint="/research/actuals/{code}" if fields else "/macro/lpr",
+                params=report_params(key, fields) if fields else {},
+                description="合并财报，指定 period 与 as_of。FCFF 为企业自由现金流。"
+                            if fields else "LPR 合并序列，保留来源与补充日期"))
+        elif key not in datasets:
+            route(key, results)
+    results = results[:30]
+    for item in results:
+        item["historical_only"] = item["lifecycle"] not in ("active","external")
     return {
         "query": q,
         "matches": len(results),
@@ -362,23 +506,52 @@ def search_datasets(
     }
 
 
-def _discovery():
+def _live_path(name, ds, store_dir):
+    if name == "stock_fina":
+        paths = sorted((Path(store_dir) / "fundamentals/stock_fina").glob("fina_*.csv"))
+        if paths and paths[-1].is_file():
+            root = os.path.realpath(store_dir)
+            last = paths[-1]
+            if _within_store(last, root):
+                return last
+            # Match only the dedicated quarterly report mirror, never user input.
+            if (root == _PRODUCTION_STORE_REAL and re.fullmatch(r"fina_[0-9]{8}\.csv", last.name)
+                    and _REPORT_DIRECTORY and last.resolve() == _REPORT_DIRECTORY / last.name):
+                return last
+        return None
+    return _resolve_data_path(name, ds, store_dir)
+
+
+def _discovery(keep_missing=False, only=None):
     """Overlay live recipes without rebuilding or mutating the shared registry."""
     from fmdata.config import STORE_DIR
     datasets = list_datasets()
     recipes = load_all_recipes()
     for name, recipe in recipes.items():
         datasets.setdefault(name, {"category": recipe.get("category", ""), "file": recipe.get("file")})
+    from fmdata.live_metadata import observe
+    from fmdata.lifecycle import resolve_lifecycle
+    if only is not None:
+        datasets = {only: datasets[only]} if only in datasets else {}
     for name, ds in list(datasets.items()):
         path = STORE_DIR / (ds.get("file") or "")
-        if not path.exists() and name not in recipes:
+        if not keep_missing and not path.exists() and name not in recipes and _live_path(name, ds, STORE_DIR) is None:
             del datasets[name]
             continue
-        if name == "factor_catalog" and path.is_file():
-            import csv
-            with path.open(newline="") as stream:
-                ds["rows"] = max(0, sum(1 for _ in csv.reader(stream)) - 1)
-        ds["available"] = path.is_file()
+        actual = _live_path(name, ds, STORE_DIR)
+        tier = resolve_lifecycle(name, ds, recipes.get(name))["lifecycle"]
+        if tier in ("active", "external") or name == "factor_catalog":
+            observe(ds, actual, full=name == "factor_catalog", name=name)
+            ds["latest_observation"] = (ds.get("observation_range") or [None])[-1]
+            if ds.get("observation_column"):
+                ds["date_range"] = ds.get("observation_range") or [None,None]
+            if actual and ds.get("file_updated_at"):
+                ds["registry_last_updated"] = ds.get("last_updated")
+                ds["last_updated"] = ds["file_updated_at"][:10]
+        else:
+            ds["available"] = ds["exists"] = actual is not None
+        ds.pop("csv_identity", None)
+        ds.pop("indexed_rows", None)
     return datasets, recipes
 
 
@@ -526,6 +699,7 @@ def health_data(
     from datetime import date as _date
     from fmdata.config import STORE_DIR
     from fmdata.lifecycle import max_age_days_for, resolve_lifecycle
+    from fmdata.freshness import policy, upstream_status
 
     datasets = list_datasets()
     recipes = load_all_recipes()
@@ -549,6 +723,7 @@ def health_data(
     total = 0
     today = _date.today()
     sampled = []
+    event_dates = {}
 
     for name, ds in datasets.items():
         if category and ds.get("category") != category:
@@ -570,9 +745,12 @@ def health_data(
             continue
 
         # File missing on disk
-        file_rel = (recipe or {}).get("file") or ds.get("file", "")
-        fpath = STORE_DIR / file_rel if file_rel else None
-        if not file_rel or fpath is None or not fpath.exists():
+        cadence, date_col = policy(name, freq)
+        file_rel = ds.get("file") or (recipe or {}).get("file", "")
+        fpath = _live_path(name, ds, STORE_DIR)
+        if fpath is None and tier not in ("active", "external") and file_rel and (STORE_DIR / file_rel).is_dir():
+            fpath = STORE_DIR / file_rel
+        if fpath is None or not fpath.exists():
             file_missing.append({"name": name, "file": file_rel, "lifecycle": tier})
             continue
 
@@ -612,7 +790,12 @@ def health_data(
 
             # Also verify actual content date inside CSV (catches re-touched / re-synced stale files)
             if fpath.is_file() and fpath.suffix == ".csv":
-                has_dcol, latest_dt = _inspect_csv_data_date(fpath, recipe)
+                date_recipe = {"fetch": {"date_col": date_col}} if date_col else recipe
+                has_dcol, latest_dt = _inspect_csv_data_date(fpath, date_recipe)
+                if date_col and not has_dcol:
+                    stale_or_unknown.append(dict(name=name, category=ds.get("category",""),
+                                                  lifecycle=tier, reason="missing_date_column"))
+                    continue
                 if has_dcol:
                     if fsize > 8 * 1024 * 1024:
                         sampled.append(name)
@@ -625,9 +808,25 @@ def health_data(
                         })
                         continue
                     data_age_days = (today - latest_dt).days
-                    if freq == "monthly":
+                    if cadence == "event":
+                        event_dates[name] = latest_dt.isoformat()
+                        continue
+                    if name in ("macro_lpr", "shibor_lpr"):
+                        # A daily fetch does not imply a new rate every day.
+                        # Check against the most recent release in the two feeds.
+                        other = "macro_lpr" if name == "shibor_lpr" else "shibor_lpr"
+                        peer = _live_path(other, datasets.get(other, {}), STORE_DIR)
+                        peer_dt = _inspect_csv_data_date(peer, recipes.get(other))[1] if peer else None
+                        if peer_dt and peer_dt > latest_dt:
+                            stale_or_unknown.append(dict(name=name,category=ds.get("category",""),
+                                lifecycle=tier,reason=f"observation_behind_peer ({latest_dt} < {peer_dt})"))
+                        elif data_age_days > 35 or (today.day >= 23 and latest_dt.month != today.month):
+                            stale_or_unknown.append(dict(name=name,category=ds.get("category",""),
+                                lifecycle=tier,reason=f"monthly_release_overdue ({latest_dt})"))
+                        continue
+                    if cadence == "monthly":
                         data_max_age = max(max_age_days, 60.0)
-                    elif freq == "quarterly":
+                    elif cadence == "quarterly":
                         data_max_age = max(max_age_days, 150.0)
                     else:
                         data_max_age = max_age_days
@@ -646,6 +845,8 @@ def health_data(
         "total_datasets": total,
         "by_lifecycle": by_lifecycle,
         "sampled_date_datasets": sampled,
+        "event_dates": event_dates,
+        "source_checks": upstream_status(_time.time()),
         "date_check_note": "CSV files over 8 MiB use head/tail sampling; file dates do not certify PIT or completeness.",
         "empty_count": len(empty),
         "stale_count": len(stale_or_unknown),
@@ -700,24 +901,16 @@ def get_dataset_data(
         if c_ts not in stock_map:
             return JSONResponse(status_code=422, content={"error": "invalid_code", "message": f"{c_ts} 不在股票列表中，请先调 /validate 确认代码正确"})
     ds = dataset_meta(name)
+    if not ds and name in _DIR_FIXED_FILES:
+        # 2026-12-18 fmguard: 目录白名单数据集(sw_ml_vit)只在 recipe、不在 registry——
+        # 用合成元数据放行, 但仍只读固定 coverage.csv(见 _resolve_data_path)。
+        ds = {"category": "factors", "file": _DIR_FIXED_FILES[name],
+              "description": "sw_ml_vit static coverage (fixed read-only path)"}
     if not ds:
         return JSONResponse(status_code=404, content={"error": f"dataset '{name}' not found"})
 
-    file_path = STORE_DIR / ds.get("file", "")
-    if not file_path.exists() or file_path.is_dir():
-        # Try common patterns
-        candidates = [
-            STORE_DIR / f"{ds.get('category','')}/{name}.csv",
-            STORE_DIR / f"market/{name}.csv",
-            STORE_DIR / f"macro/{name}.csv",
-            STORE_DIR / f"overseas/{name}.csv",
-        ]
-        for c in candidates:
-            if c.exists() and not c.is_dir():
-                file_path = c
-                break
-
-    if not file_path.exists() or file_path.is_dir():
+    file_path = _resolve_data_path(name, ds, STORE_DIR)
+    if file_path is None:
         return JSONResponse(status_code=404, content={"error": f"data file for '{name}' not found on disk"})
 
     try:
@@ -732,9 +925,13 @@ def get_dataset_data(
         # parquet 优先(2026-11-18):store 有同名 .parquet 且不比 CSV 旧(mtime>=)时读 parquet,
         # zstd 列式通常快 3-10x;mtime 校验保证 auto-refresh 刷新 CSV 后旧 parquet 自动
         # 失效回退 CSV,永不出陈旧数据。读失败自动回退 CSV,零破坏。
+        # 2026-12-18 fmguard: 固定白名单文件(sw_ml_vit coverage)只读 CSV 本体, 不吃
+        # .parquet 侧车; 其余的侧车也必须 realpath 落在 store 内, 不读越界文件。
         pq_path = file_path.with_suffix(".parquet")
         read_path = file_path
-        if pq_path.is_file() and pq_path.stat().st_mtime >= file_path.stat().st_mtime:
+        if (name not in _DIR_FIXED_FILES and pq_path.is_file()
+                and _within_store(pq_path, os.path.realpath(STORE_DIR))
+                and pq_path.stat().st_mtime >= file_path.stat().st_mtime):
             read_path = pq_path
         args = (limit, full, tail, columns, ts_code if ts_code is not None else code,
                 symbol, start, end, date_col, source)
@@ -746,6 +943,8 @@ def get_dataset_data(
             if read_path == file_path:
                 raise
             df = scan(file_path, *args)
+        if name == "actual_financials" and "SECUCODE" in df:
+            df["SECUCODE"] = df["SECUCODE"].str.replace(r"^(92[0-9]{4})[.]SZ$", r"\1.BJ", regex=True)
         if format == "csv":
             from fastapi.responses import Response
             return Response(df.to_csv(index=False), media_type="text/csv")
@@ -753,6 +952,9 @@ def get_dataset_data(
         recipe_obj = load_recipe(name)
         lc = resolve_lifecycle(name, ds, recipe_obj)
         extra_meta = None
+        if name in ("index_weight_000300_full","index_weight_000905_full","index_weight_000852_full"):
+            extra_meta = dict(selection="file_head" if limit else "file_tail" if tail else "raw",
+                              latest_endpoint="/market/index-weights?index="+name.split("_")[2])
         if lc["lifecycle"] in ("deprecated", "archived", "frozen") or lc.get("replaced_by"):
             extra_meta = {"dataset_meta": lc}
         return _df_to_json(df, extra_meta=extra_meta, allow_oversize=full)
@@ -1065,50 +1267,52 @@ def get_fundamentals_extended():
     return _df_to_json(stock_fina_extended())
 
 
+@app.get("/market/index-weights")
+def index_weights(request: Request, index: str, as_of: Optional[str] = None):
+    """Latest complete snapshot on/before as_of, never the first N rows."""
+    from fmdata.market_contracts import INDEX_SIZES, index_snapshot
+    from fmdata.config import STORE_DIR
+    import pandas as pd
+    check_market_params(request, {"index", "as_of"})
+    if index not in INDEX_SIZES:
+        raise HTTPException(422, "unsupported index")
+    name = f"index_weight_{index}_full"
+    ds = dataset_meta(name)
+    path = _resolve_data_path(name, ds, STORE_DIR) if ds else None
+    if path is None:
+        raise HTTPException(503, "missing index weights")
+    try:
+        frame = pd.read_csv(path, dtype=str, usecols=lambda k: k in {"index_code","con_code","weight","trade_date"})
+        frame, meta = index_snapshot(frame, index, as_of)
+        frame["weight"] = pd.to_numeric(frame.weight)
+    except (ValueError, KeyError, OSError, pd.errors.ParserError):
+        raise HTTPException(503, "unreadable index snapshot") from None
+    return _df_to_json(frame, extra_meta=meta)
+
+
+def check_market_params(request, allowed):
+    params = request.query_params
+    if set(params)-allowed or len(params.multi_items()) != len(set(params)):
+        raise HTTPException(422, "unknown or duplicate query parameter")
+
+
 @app.get("/market/stock-daily")
 def get_stock_daily(
-    code: str = Query(..., description="股票代码，如 002594 或 002594.SZ"),
-    start_date: Optional[str] = Query(None, description="起始日期 YYYYMMDD"),
-    end_date: Optional[str] = Query(None, description="截止日期 YYYYMMDD"),
-    source: str = Query("tushare", description="数据源: tushare 或 akshare"),
-    validate_first: bool = Query(False, description="自动验证代码有效性，无效返回422"),
-    order: str = Query("asc", description="排序方向: asc (升序，默认) 或 desc (降序)"),
+    request: Request, code: str, start_date: Optional[str] = None,
+    end_date: Optional[str] = None, source: str = "tushare",
+    validate_first: bool = False, order: str = "asc", adjust: str = "none",
 ):
-    """个股日线 OHLCV。fmdata 代理查询并缓存，agent 无需直接调 tushare/akshare。"""
-    from fmdata.fetcher import TushareFetcher, AkshareFetcher
+    """A股日线。两个源默认均为不复权，复权参数必须显式指定。"""
+    from fmdata.market_contracts import prices, symbol
     from fmdata.reference import stock_list
-
-    ts_code = code if "." in code else f"{code}.SZ" if code.startswith(("0", "3")) else f"{code}.BJ" if code.startswith(("4", "8", "92")) else f"{code}.SH"
-
-    if validate_first:
-        df_ref = stock_list()
-        stock_map = dict(zip(df_ref["ts_code"], df_ref["name"]))
-        if ts_code not in stock_map:
-            return JSONResponse(status_code=422, content={"error": "invalid_code", "message": f"{ts_code} 不在股票列表中，请先调 /validate 确认代码正确"})
-
-    if source == "akshare":
-        af = AkshareFetcher()
-        params = dict(symbol=ts_code.split(".")[0], period="daily", adjust="qfq")
-        if start_date:
-            params["start_date"] = start_date
-        if end_date:
-            params["end_date"] = end_date
-        df = af._call("stock_zh_a_hist", cache_key=f"stock_daily:{ts_code}:{start_date}:{end_date}", **params)
-    else:
-        tf = TushareFetcher()
-        kwargs = dict(ts_code=ts_code)
-        if start_date:
-            kwargs["start_date"] = start_date
-        if end_date:
-            kwargs["end_date"] = end_date
-        df = tf._call("daily", cache_key=f"stock_daily:{ts_code}:{start_date}:{end_date}", **kwargs)
-
-    if df is None or (hasattr(df, "empty") and df.empty):
-        return JSONResponse(status_code=404, content={"status": "empty", "message": f"no data for {ts_code}"})
-
-    # Determine date column name
-    date_col = "trade_date" if "trade_date" in df.columns else ("date" if "date" in df.columns else None)
-    return _df_to_json(df, order_col=date_col, order=order)
+    check_market_params(request, {"code","start_date","end_date","source","validate_first","order","adjust"})
+    if order not in ("asc", "desc"):
+        raise HTTPException(422, "invalid order")
+    ts = symbol(code)
+    if validate_first and ts not in set(stock_list()["ts_code"]):
+        raise HTTPException(422, "invalid listing")
+    frame, meta = prices(ts, source, adjust, start_date, end_date)
+    return _df_to_json(frame, order_col="trade_date", order=order, extra_meta=meta)
 
 
 @app.get("/market/factor-matrix")
@@ -1127,7 +1331,7 @@ def get_macro(name: str):
     df = get_macro_df(name)
     if df.empty:
         return JSONResponse(status_code=404, content={"error": f"macro dataset '{name}' not found or empty"})
-    return _df_to_json(df)
+    return _df_to_json(df, extra_meta=df.attrs.get("provenance"))
 
 
 @app.post("/recipes")

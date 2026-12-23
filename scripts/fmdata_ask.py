@@ -15,6 +15,7 @@ def main():
     parser = argparse.ArgumentParser(description="fmdata 一致预期问答")
     parser.add_argument("question", nargs="?")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--mode", choices=("research", "screening", "pit"))
     args = parser.parse_args()
     q = (args.question or sys.stdin.read(2049)).strip()
     if not 1 <= len(q) <= 512:
@@ -33,8 +34,12 @@ def main():
         ]
         if args.json:
             cmd.append("--json")
+        if args.mode:
+            cmd.extend(["--mode", args.mode])
         return subprocess.run(cmd, input=q.encode(), timeout=65, check=False).returncode
-    url = "http://127.0.0.1:1934/ask?" + urlencode({"q": q})
+    url = "http://127.0.0.1:1934/ask?" + urlencode(
+        {"q": q, **({"mode": args.mode} if args.mode else {})}
+    )
     try:
         with urlopen(url, timeout=50) as response:
             data = json.load(response)

@@ -187,10 +187,16 @@ class FactorStore:
 
     def _sw_table_path(self, table):
         """SW 表路径。raw/chip/neutral 随 root; sw2_indrot 走动态 glob
-        (自定义 root 时在 <root>/csi1800_data 下解析, 默认 root 与旧全局常量等价)。"""
+        (自定义 root 时在 <root>/csi1800_data 下解析, 默认 root 与旧全局常量等价)。
+        2026-12-18 fmguard: 对照用 realpath——~/fmdata 是指向 /data/fmdata 的软链,
+        经软链传入的默认根(如 facade 的 /home/ubuntu/fmdata/store/factors)与 STORE
+        abspath 不同、曾被误判成自定义根, 在不存在的 <root>/csi1800_data 下找
+        sw2_indrot 而查空; realpath 归一后与默认根等价。真自定义根(如测试 tmp)
+        realpath 仍不同, 目录隔离不变。"""
         if table == "sw2_indrot":
             csi_dir = None
-            if os.path.abspath(self.root) != os.path.abspath(STORE):
+            if (os.path.realpath(os.path.abspath(self.root))
+                    != os.path.realpath(os.path.abspath(STORE))):
                 csi_dir = os.path.join(self.root, "csi1800_data")
             return _resolve_sw2_indrot_path(csi_dir)
         return os.path.join(self.root, _SW_TABLES[table])
@@ -322,7 +328,7 @@ class FactorStore:
         df = pd.read_parquet(path, filters=[("ym", "=", ym_raw)])
         if df.empty:
             raise KeyError(f"cjpy.{name}: no rows for ym={ym_raw} (window 202101..202610)")
-        return df.set_index("ts_code")["value"].sort_index()
+        return df.set_index("ts_code")["value"].sort_index().replace([float("inf"), -float("inf")], float("nan"))
 
     def _htsc_series(self, factor, ym_raw):
         """htsc.<slug> 月末截面 → Series(index=ts_code)。长表 ym/ts_code/value, 取数即冻结。"""
@@ -347,8 +353,8 @@ class FactorStore:
             raise KeyError(f"rce.{name}: no rows for ym={ym_raw} (window 201712..202609)")
         return df.set_index("ts_code")["value"].sort_index()
 
-    def _pit_series(self, factor, ym_raw, base_dir=None, label="pit"):
-        """pit.<name>/pit_v8.<name> 截面 → Series(index=ts_code)。支持 'YYYY-MM'/'YYYYMM'(默认ME), 'YYYY-MM-M15', 'YYYYMMDD'。"""
+    def _pit_filtered(self, factor, ym_raw, base_dir=None, label="pit"):
+        """按 ym/期型/日期过滤 pit 长表 → DataFrame(原样含 trade_date/ts_code/value)。"""
         name = factor.split(".", 1)[1]
         pdir = base_dir or self._pit_v7_dir
         path = os.path.join(pdir, f"{name}.parquet")
@@ -366,7 +372,34 @@ class FactorStore:
         df = pd.read_parquet(path, filters=filters)
         if df.empty:
             raise KeyError(f"pit.{name}: no rows for ym/date={ym_raw}")
+        return df
+
+    def _pit_series(self, factor, ym_raw, base_dir=None, label="pit"):
+        """pit.<name>/pit_v8.<name> 截面 → Series(index=ts_code)。支持 'YYYY-MM'/'YYYYMM'(默认ME), 'YYYY-MM-M15', 'YYYYMMDD'。"""
+        df = self._pit_filtered(factor, ym_raw, base_dir=base_dir, label=label)
         return df.set_index("ts_code")["value"].sort_index()
+
+    def pit_period_dates(self, factor, ym_raw, base_dir=None, label="pit"):
+        """截面实际交易日: 与 _pit_series 同一过滤口径, 返回 Series(index=ts_code → 'YYYYMMDD')。
+        2026-12-18 fmguard/UAT 加固:
+          - 缺 trade_date 列 / 存在空或非法 trade_date → KeyError(绝不臆造日期,
+            也不把空值转成字符串 'nan' 输出);
+          - 同一期出现多个交易日 → KeyError(拒绝猜其中之一);
+          - 同期重复 ts_code → KeyError(不静默取 last)。"""
+        df = self._pit_filtered(factor, ym_raw, base_dir=base_dir, label=label)
+        if "trade_date" not in df.columns:
+            raise KeyError(f"{label} {factor}: parquet 缺 trade_date 列, 无法给出实际交易日")
+        td = pd.to_numeric(df["trade_date"], errors="coerce")
+        if td.isna().any():
+            raise KeyError(f"{label} {factor}: 该期存在空/非法 trade_date, 拒绝臆造日期")
+        dates = td.astype("int64").astype(str)
+        uniq = sorted(set(dates.unique()))
+        if len(uniq) != 1:
+            raise KeyError(f"{label} {factor}: 同一期出现多个交易日 {uniq}, 拒绝猜测")
+        if df["ts_code"].duplicated().any():
+            raise KeyError(f"{label} {factor}: 同期存在重复 ts_code, 拒绝静默去重")
+        s = pd.Series(dates.to_numpy(), index=pd.Index(df["ts_code"].to_numpy()))
+        return s.sort_index()
 
     @staticmethod
     def _ym_compact(ym):
@@ -432,7 +465,7 @@ class FactorStore:
             df = pd.read_parquet(path, filters=[("ts_code", "=", ts_code)])
             if df.empty:
                 raise KeyError(f"cjpy.{name}: no rows for {ts_code}")
-            s = df.set_index("ym")["value"].sort_index()
+            s = df.set_index("ym")["value"].sort_index().replace([float("inf"), -float("inf")], float("nan"))
             s.index = s.index.str[:4] + "-" + s.index.str[4:]
             return s
         if factor_id.startswith("htsc."):

@@ -27,7 +27,7 @@ from pathlib import Path
 import pandas as pd
 import requests
 
-sys.path.insert(0, "/home/ubuntu/fmdata")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from fmdata.recipe_fetcher import _get_qg_proxy, _qg_ip_failed, _set_requests_proxy  # noqa: E402
 
 URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
@@ -77,7 +77,7 @@ def make_secucode(code):
         return f"{code}.SZ"
     elif code.startswith('6'):
         return f"{code}.SH"
-    elif code.startswith('8') or code.startswith('4'):
+    elif code.startswith(('4','8','92')):
         return f"{code}.BJ"
     return f"{code}.SZ"
 
@@ -282,7 +282,19 @@ def main(out=OUT, now=None, force_full=False):
     now_dt = now or datetime.now()
     sunday = (now_dt.astimezone(CN_TZ) if now_dt.tzinfo else now_dt).weekday() == 6
     periods = recent_periods(now_dt)
-    existing = None if (force_full or sunday) else read_existing(out)
+    # The early job also catches corrections outside the first page.
+    local_time = now_dt.astimezone(CN_TZ) if now_dt.tzinfo else now_dt
+    def identity():
+        try:
+            stat = Path(out).stat()
+            return stat.st_ino, stat.st_size, stat.st_mtime_ns
+        except FileNotFoundError:
+            return None
+    original = identity()
+    previous = read_existing(out)
+    if original is not None and previous is None:
+        raise FetchFailed("current snapshot unreadable, refusing to overwrite")
+    existing = None if (force_full or sunday or local_time.hour == 3) else previous
     fetcher = Fetcher()
     # 老式假取页器（只有 whole_period，比如测试里的 FakeFetcher）零影响：没有 fetch_or_reuse 就一律整期翻
     can_reuse = existing is not None and hasattr(fetcher, "fetch_or_reuse")
@@ -302,6 +314,19 @@ def main(out=OUT, now=None, force_full=False):
                 print(f"  Retry {period}: {e}")
                 rows = fetcher.whole_period(period)
             df, mode = None, "full"
+        if mode != "reused":
+            expected = set(previous[period]["SECURITY_CODE"]) if previous and period in previous else set()
+            for attempt in range(2):
+                codes = [str(r.get("SECURITY_CODE", "")).zfill(6) for r in rows]
+                invalid = any(not str(r.get("SECURITY_CODE", "")).isdigit() or len(c) != 6
+                              for r, c in zip(rows, codes))
+                missing = len(expected - set(codes))
+                duplicates = len(codes) - len(set(codes))
+                if not (missing or duplicates or invalid):
+                    break
+                if attempt:
+                    raise FetchFailed(f"{period} missing={missing} duplicate={duplicates} invalid={int(invalid)}; previous snapshot retained")
+                rows = fetcher.whole_period(period)
         if mode == "reused":
             reused[period] = df.copy()
             print(f"  Reused {period}: {len(df)} rows (unchanged)")
@@ -321,6 +346,9 @@ def main(out=OUT, now=None, force_full=False):
     combined = pd.concat([by_period[p] for p in sorted(by_period)], ignore_index=True)
     final = combined.reindex(columns=OUT_COLUMNS).drop_duplicates(
         subset=['SECURITY_CODE', 'REPORTDATE'], keep='last')
+    final["SECUCODE"] = final["SECURITY_CODE"].map(make_secucode)
+    if identity() != original:
+        raise FetchFailed("concurrent update, retry with fresh baseline")
     write_atomic(final, out)             # 全部复用也重写一遍：治理 Phase 4b 按修改时间审计
     print(f"Saved {len(final)} rows to {out}")
     return 0

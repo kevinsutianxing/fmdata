@@ -3,6 +3,30 @@
 > 给所有 agent（CC / OC / Hermes / Codex / DeerFlow）的数据获取操作手册。
 > 服务地址：SZ81 `http://127.0.0.1:1934`。HK43 走 SSH：`ssh sz81 "curl -s http://127.0.0.1:1934/..."`。
 
+## 结构化查询速查
+
+| 研究需求 | 推荐 GET 请求 | 结果验收 |
+| --- | --- | --- |
+| 最新沪深300权重 | `/market/index-weights?index=000300` | 检查 trade_date、300 个不同证券、权重合计约 100。中证500 用 000905，中证1000 用 000852 |
+| 指定成分日期的权重快照 | `/market/index-weights?index=000300&as_of=20260630` | 返回不晚于截止日的最新整期。成分日期不能证明当日已发布，不可直接用作 PIT 证据 |
+| 宁德时代半年报 | `/research/actuals/300750?period=20260630&fields=revenue,total_revenue,n_income_attr_p,basic_eps` | 区分营业收入 revenue 和营业总收入 total_revenue。核对 period、basis、missing_fields，采用 recommended_value |
+| 滚动一致预期 | `/research/consensus/300750` | 检查 fttm.as_of、fallback_days、来源和缺项。最新可用日可能早于请求日 |
+| 不复权日线 | `/market/stock-daily?code=300750&start_date=20260105&end_date=20260630&source=tushare&adjust=none` | 切换 source=akshare 仍为不复权。显式指定 akshare 可选 qfq、hfq。成交量 vol 单位为手，成交额 amount 单位为千元 |
+| 市场情绪和择时 | `/data/sw_market_sentiment`、`/data/sw_sentiment_timing_daily`、`/data/sw_sentiment_timing_weekly` | 市场时间序列按 trade_date 和列名读取，避免当成个股截面 |
+
+`/search` 提供候选接口，调用前填入证券代码和日期。遇到无法唯一确定的指标、年份或口径，请先澄清。`/ask` 用于一致预期。原始表的 limit 从文件开头截行，tail 从结尾截行，均不保证是最新完整截面。原始财报快照按 REPORTDATE 筛选，NOTICE_DATE 来自上游更新日期，不能证明首次披露时间。多序列表的最新日期只代表其中最晚的一条，逐序列检查后再使用。
+
+日线请求失败时保留原请求的复权口径、证券、日期和排序。禁止将未复权收益率用于替代复权收益率。遇到 422 请核实字段，遇到 502 或 503 请记录来源和未通过的校验。
+
+## 结构化取数约定（2026-12-23）
+
+先确认证券、报告期、查询截止日和用途。明确指标时直接调用相应接口，核对返回的代码、期间、来源、单位、推荐值和可用性。问句中的实际值、快报、机构观点和预测需拆开取数。服务返回 422 时修正参数，禁止绕开时间限制或用其他口径冒充。
+
+- 财报实绩用 `GET /research/actuals/300750.SZ?period=2026-09-30&fields=basic_eps,diluted_eps,q_eps,n_income_attr_p,total_liab,fcff`。示例日期按需替换，`period` 为期末，`as_of` 为查询截止日。省略 period 时锁定同一最新报告期，默认回看截止日前五年。用 `metrics.<字段>.recommended_value`，核对 available_date、basis、unit、missing_reason。basic_eps 与 diluted_eps 为年初至期末，q_eps 为单季，fcff 是企业自由现金流。空值保持为空。observed_value 只供核查。
+- 年度预测用 `GET /research/consensus/{code}?mode=screening` 或批量 `/research/consensus/batch?codes=...&mode=screening`。按 year 选年度，读 `annual[].recommended.eps.value`，利润与收入分别取 recommended 下的 net_profit_cny.value 和 revenue_cny.value。EPS 审核见 `eps_review.screening_eps`。核对 status、source、as_of、source_count 和 missing_reason。筛选禁止用主源、旧版 EPS预测或 0 填空。single 仅单源。仅需多源确认时剔除 single 和 partial。滚动未来十二个月单独读 `fttm` 或 `series`，不可用年度数替代。
+- 日常研究默认 research。个股综合接口的 consensus 与专用入口同模式同口径。筛选或回测通过个股综合接口必须指定 `sections=consensus`。回测显式传 `mode=pit`，仅供核查冻结分区与当时可见性。只有取得独立的历史入库和修订证据，才能将 `usable_for_backtest=false` 的结果用于回测。严禁自动降级。
+- 收盘价用个股 price_volume.close_check.recommended_value，估值取 valuation.recommended，核对观察日期、conflicts 与 window_rows。LPR 取 `/macro/lpr`。搜索时排除 historical_only。广发原表查询显式列出 columns，核对 rows_truncated 和 columns_truncated，冻结查询排除快照和未定期分区。
+
 ### A股一致预期
 
 用户可直接问「从 fmdata 查宁德时代和比亚迪近一个月的滚动一致预期」。首选 `GET /ask`，把原问作为 q 编码传入。返回 answer、resolved_codes 和 results。可用内网查询页 `/ask`。详见[中文查询、批量、修正与回测](CONSENSUS.md)。
@@ -12,7 +36,7 @@
 ## 0. 铁律
 
 1. **需要金融数据先查 fmdata**。不要 `import akshare/tushare` 裸连（必被封 IP）。
-2. **先发现，再取数**。用 `/catalog` 或 `/search` 定位数据，不要在 `/status` 的 1.4 万条里硬找。
+2. **先发现，再取数**。用 `/catalog` 或 `/search` 定位数据，原始表只用于核对，常用指标优先采用上述结构化入口。
 3. **缺数据先注册 recipe**，不要绕过 fmdata 自己拉（见 §5）。
 4. **涉及股票代码先 `/validate`**（见 §4），避免代码记混（603377≠宏和科技，是 ST东时）。
 
@@ -76,7 +100,7 @@ curl -s -G --data-urlencode "q=treasury" http://127.0.0.1:1934/search     # → 
 
 返回每个匹配的 `name / description / endpoint / fetch_method / score`。
 
-> **已知限制**：搜索是整体子串匹配。`沪深300权重`（无空格）搜不到「沪深300历史成分权重」。用更短的关键词（`沪深300` 或 `权重`）或换 `/catalog?category=market` 浏览。
+> 搜索支持部分精确别名，例如「沪深300权重」。其余按子串检索，未命中时查询目录和广发字段字典。
 
 ---
 
@@ -96,7 +120,7 @@ curl -s http://127.0.0.1:1934/data/sw_daily_v2                  # 申万行业�
 
 ```bash
 curl -s "http://127.0.0.1:1934/market/stock-daily?code=002594"        # 个股日线（没有会自动从 tushare 拉）
-curl -s "http://127.0.0.1:1934/market/stock-daily?code=002594&start=20260101&end=20260630"
+curl -s "http://127.0.0.1:1934/market/stock-daily?code=002594&start_date=20260101&end_date=20260630"
 curl -s http://127.0.0.1:1934/market/daily-matrix                    # 日线矩阵
 curl -s http://127.0.0.1:1934/market/sw-close                        # 申万行业收盘
 curl -s "http://127.0.0.1:1934/market/fundamentals?period=20260331"  # 季度财报
@@ -270,3 +294,14 @@ HK43 **不能** `import fmdata`（包不在 HK43）。
 ---
 
 *本指南随 fmdata 仓库版本化（`docs/AGENT_GUIDE.md`）。有改进提 PR 到 `kevinsutianxing/fmdata`。*
+
+## 核实数据可用性和观察日期
+
+先通过 /catalog 或 /search 取得数据集的 endpoint，按该端点的参数取一小段记录。普通 CSV 可用 /data/{name}?limit=1。stock_fina 走 /market/fundamentals。不要依据旧的注册表或单独一个行数断言没有数据。/status 和 /catalog 用相同的文件解析。rows_status 为 pending 或 unverified 时，rows 可以为空，仍可直接查询。file_updated_at 表示写入时间，最新观察日请用日期列核对。
+
+/health/data 分别检查交付时间和数据日期。月度宏观量、季报按观察周期判断，事件数据列出最近一次事件日期。source_checks 给出最近一次上游对照的时间和日期，aligned 只说明两侧同步。上游数据本身仍可能过时，引用时写明观察日期。日历和成分调整日期不能当作最新行情日期。
+
+查询最新 LPR 请用 /macro/lpr。该接口在最近十二期一致时，使用 macro_lpr 补充 shibor_lpr 尚未发布的后续观察日，并返回来源和 supplemented_dates。原始两条 /data 接口保持各自口径。禁止用期货替代 WTI 现货，或沿用旧 QDII 状态充当今日状态。
+因子查询遇到无穷值会保留证券和日期，将数值置空。策略使用前继续检查覆盖率。PIT 按可得日去重，revision_safe 为 false 时不能假定历史未修订。
+
+在用数据集的 last_updated 取实际文件日期，registry_last_updated 仅用于排查原注册表记录。latest_observation 是有明确口径的数据集的最大观察日期，缺失时请按具体日期字段检查，不代表空表。指数权重按成分日期，PIT 财务数据按可得日，FMP 美股财报按申报日。查询 LPR 时先看 primary_through 和 supplemented_dates 区分两个来源。

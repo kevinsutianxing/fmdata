@@ -8,7 +8,7 @@ from urllib.parse import urlencode
 from urllib.request import urlopen
 
 from fmdata import consensus as c
-from fmdata.eps_review import exchange_code, listed_eps
+from fmdata.eps_review import exchange_code
 from fmdata import stock_research as sr
 from scripts.audit_consensus_coverage import compare, source
 
@@ -24,24 +24,14 @@ def field_count(groups):
     )
 
 
-def cross_source(groups, day):
+def cross_source(groups, day, year=None):
     """Compare identical fiscal years, including FY2 before the annual release."""
-    year = day.year
+    year = day.year if year is None else year
     gf = {}
     for code, rows in groups.items():
-        for row in rows:
-            tag = row["rolling_type_tag"]
-            base = c.day(row.get("benchmark_horizon_day"))
-            if (
-                base
-                and tag in ("FY1", "FY2", "FY3")
-                and base.year + int(tag[-1]) == year
-                and c.visible(row, day)
-                and c.number(row["eps_value"]) is not None
-            ):
-                gf[code] = listed_eps(
-                    code, float(row["eps_value"]), row.get("base_share_consensus_qty")
-                )
+        row = c.annual(rows, day).get(year, {})
+        if row.get("eps") is not None:
+            gf[code] = row["eps"]
     frame = sr._read_small(c.EM)
     path = sr._store_path(c.EM)
     if frame.empty or path is None:
@@ -52,7 +42,7 @@ def cross_source(groups, day):
     stamp = datetime.fromtimestamp(
         path.stat().st_mtime, ZoneInfo("Asia/Shanghai")
     ).date()
-    em = {}
+    em, ambiguous = {}, set()
     for r in frame.to_dict("records"):
         for i in range(1, 5):
             eps = c.number(r.get(f"EPS{i}"))
@@ -61,7 +51,12 @@ def cross_source(groups, day):
                 and r.get(f"YEAR_MARK{i}") == "E"
                 and eps is not None
             ):
-                em[exchange_code(r["SECUCODE"])] = eps
+                key = exchange_code(r["SECUCODE"])
+                if key in em:
+                    ambiguous.add(key)
+                em[key] = eps
+    for key in ambiguous:
+        em.pop(key, None)
     common = gf.keys() & em.keys()
     gaps = {
         k
@@ -73,6 +68,9 @@ def cross_source(groups, day):
         "year": year,
         "em_date": str(stamp),
         "overlap": len(common),
+        "gf_coverage": len(gf),
+        "em_coverage": len(em),
+        "ambiguous": len(ambiguous),
         "gaps": len(gaps),
         "rate": round(len(gaps) / len(common), 6) if common else None,
         "opposite": len(signs),
@@ -161,6 +159,12 @@ def probe(groups, day, stats):
             continue
         out = {a["year"]: a for a in item["annual"]}
         out["FTTM"] = item.get("fttm")
+        for row in item.get("annual", []):
+            verdict = row.get("eps_review") or {}
+            if verdict.get("status") in ("divergent", "opposite"):
+                decision = row.get("recommended", {}).get("eps", {})
+                if "value" not in decision or decision["value"] is not None:
+                    bad.append(code)
         one = Counter()
         compare(groups[code], out, day, one, True)
         if (
@@ -198,16 +202,53 @@ def probe(groups, day, stats):
     return None
 
 
+def forward_checks(groups, day, stats, history, issues):
+    # The third fiscal year may not yet exist before annual reporting season.
+    stats["forward"] = {}
+    for year in (day.year + 1, day.year + 2):
+        metrics, _ = cross_source(groups, day, year)
+        key = str(year)
+        stats["forward"][key] = metrics
+        past = [
+            v["forward"][key] | {"day": v["day"]}
+            for v in history
+            if key in v.get("forward", {}) and v["forward"][key].get("rate") is not None
+        ]
+        if not past and year == day.year + 2 and metrics["gf_coverage"] < 100:
+            metrics["state"] = "limited_horizon"
+            continue
+        current = {**stats, **metrics}
+        for name, detail in assess(current, past).items():
+            if name in ("spread", "overlap", "sign"):
+                issues[key + "." + name] = f"{year}E " + detail
+        if metrics["ambiguous"]:
+            issues[key + ".ambiguous"] = f"{year}E 存在重复机构快照"
+
+
 def check(day, history):
     groups = source(day)
     stats = {"day": str(day), "coverage": field_count(groups)}
     issues = {}
     daily = []
+    previous = 0
     for offset in range(1, 8):
         try:
-            daily.append(field_count(source(day - timedelta(days=offset))))
+            count = field_count(source(day - timedelta(days=offset)))
         except (OSError, ValueError):
             continue
+        daily.append(count)
+        if offset == 1:
+            previous = count
+    stats["prev_coverage"] = previous
+    if not stats["coverage"]:
+        # A later day without this one, or two empty days, is not a late release.
+        coming = 0
+        for offset in (1, 2):
+            try:
+                coming = max(coming, field_count(source(day + timedelta(days=offset))))
+            except (OSError, ValueError):
+                continue
+        stats["next_coverage"] = coming
     old = [v["coverage"] for v in history if v["day"] < str(day)][-7:]
     stats["reference"] = max(median(daily) if daily else 0, median(old) if old else 0)
     if len(daily) < 7:
@@ -225,11 +266,12 @@ def check(day, history):
     try:
         metrics, signs = cross_source(groups, day)
         stats.update(metrics)
+        if metrics["ambiguous"]:
+            issues["ambiguous"] = "当年 EPS 存在重复快照"
+        forward_checks(groups, day, stats, history, issues)
     except Exception as exc:  # noqa: BLE001
         issues["cross"] = "东财对照失败 " + type(exc).__name__
     issues.update(assess(stats, history))
-    if signs and "sign" in issues:
-        issues["sign"] += "，示例 " + ",".join(sorted(signs)[:3])
     if groups:
         try:
             error = probe(groups, day, stats)

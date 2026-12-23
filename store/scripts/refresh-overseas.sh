@@ -20,6 +20,24 @@ mapfile -t DATASETS < <(grep -lE '^category:\s*overseas' "${RECIPES}"/*.yaml 2>/
   | grep -vE '^cboe_historical$' \
   | grep -vE '^dxy_index$')  # 20260929 摘出 us_stock_spot(东财指纹敏感改独立时段单跑); 20261107 摘出 cboe_iv_surface(weekly 已有周六06:07专用cron, 日批重复全量下载且周六与其并发读写竞争); 20261112 摘出 us_equity_kline_em(GVRM美股主源, 增量+尾窗自校验/除权日单标的重锚, 平常日~4-5min,失败面隔离, 专用cron 06:15/15:25 直跑脚本); 20261115 摘出 moomoo_iv_history(生产链在HK43+scp同步, SZ81 /fetch allowlist 拒绝, 治理跳过名单6735386已收而此处漏同步→每日假告警)；20261127 摘出 cboe_historical(专用cron 06:09/22:33直跑脚本, 经/fetch被AGENT_SCRIPT_ALLOWLIST拒绝→自11-22起每日假失败, SZ3-034)；20261127 摘出 dxy_index(广发数仓美元指数物化, 专用cron 23:30直跑脚本, 同样不经/fetch)
 
+# No arguments retain the existing single cron. When splitting the run,
+# install both the early batch and the 06:20 risk batch together.
+batch=${1:-all}
+case "$batch" in
+  all) ;;
+  early)
+    rest=()
+    for ds in "${DATASETS[@]}"; do
+      if [ "$ds" != fred_risk_series ]; then rest+=("$ds"); fi
+    done
+    DATASETS=("${rest[@]}") ;;
+  risk)
+    [[ " ${DATASETS[*]} " == *" fred_risk_series "* ]] || exit 2
+    DATASETS=(fred_risk_series) ;;
+  *) exit 2 ;;
+esac
+[ "${#DATASETS[@]}" -gt 0 ] || { echo 'empty overseas refresh list'; exit 2; }
+
 # 2026-11-30 (SZ3-061): fmdata 自 11-29 起对「命令退出 0 但输出文件没变」回 status=unchanged。两条港股日线的抓取脚本
 # 按交易日历判「文件已到最近一个已收盘的港股交易日」时不调上游、不写盘, 天天 unchanged, 只认 ok 就天天假告警。
 # 这两条改按数据日期判: 文件最新日期已到最近收盘交易日算成功(记 FRESH), 没到才算失败; 日历读不到也算失败。
@@ -94,5 +112,9 @@ if [ "$fail" -gt 0 ]; then
   printf '影响：失败的数据集今天停在上一期的值，依赖它们的应用拿到的是旧数据。\n'
   printf '排查：grep -E "%s" %s\n' "$(echo $failed | tr ' ' '|')" "$LOG"
   exit 1
+fi
+receipt="$(dirname -- "$0")/../../scripts/refresh_receipt.py"
+if [ -f "$receipt" ] && [ -z "${RECIPES_DIR:-}" ]; then
+  python3 "$receipt" "$batch" "${DATASETS[@]}" || exit 2
 fi
 exit 0

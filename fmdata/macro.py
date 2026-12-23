@@ -24,7 +24,14 @@ def get(name: str) -> pd.DataFrame:
     if not path.exists():
         logger.warning(f"macro file not found: {path}")
         return pd.DataFrame()
-    return pd.read_csv(path)
+    frame = pd.read_csv(path)
+    if name == "lpr" and (MACRO_DIR/"macro_lpr.csv").is_file():
+        from fmdata.lpr import combine
+        try:
+            return combine(frame, pd.read_csv(MACRO_DIR/"macro_lpr.csv"))
+        except (KeyError, ValueError, OSError, TypeError):
+            frame.attrs["provenance"] = dict(primary="shibor_lpr", warning="LPR cross-check unavailable or inconsistent")
+    return frame
 
 
 def macro_monthly() -> pd.DataFrame:
