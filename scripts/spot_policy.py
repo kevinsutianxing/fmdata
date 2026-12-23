@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from datetime import datetime
+from pathlib import Path
 import json
 
 
@@ -79,6 +80,19 @@ def run(checker, now=None, retry=None):
         items = list(c.first_check(name, ctx))
         if name == c.FIN:
             try:
+                pending = (Path(c.STORE) / c.REL[name]).with_suffix(".review.json")
+                if pending.exists():
+                    review = json.loads(pending.read_text())
+                    if review.get("pending", True):
+                        items.append(
+                            c.Item(
+                                name,
+                                "待核验",
+                                "FAIL",
+                                f"上游 {review.get('period', '')} 复查仍异常，减少 {len(review.get('removed', []))} 个代码，"
+                                f"重复 {review.get('duplicates', 0)} 行。当前保留上次快照",
+                            )
+                        )
                 keys = financial_keys(c.read_rows(name) or [])
                 losses = key_delta(state.get("fin_keys", {}), keys)
                 for period, lost in losses.items():
@@ -156,7 +170,6 @@ def main():
     """Optional entry point for the existing host scheduler."""
     import os
     import sys
-    from pathlib import Path
 
     os.umask(0o077)
     try:

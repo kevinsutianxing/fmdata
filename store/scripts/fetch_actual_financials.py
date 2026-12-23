@@ -17,6 +17,9 @@
   全部复用也重写一遍，保修改时间给治理 Phase 4b 审计。
 """
 import argparse
+import fcntl
+import json
+import tempfile
 import math
 import os
 import sys
@@ -278,7 +281,33 @@ def write_atomic(df: pd.DataFrame, out_path) -> None:
             tmp.unlink()
 
 
+def record_review(path, data):
+    """Restrict the local diff to the service account. Never expose keys in logs."""
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
+        json.dump(data, stream)
+    os.replace(stream.name, path)
+
+
 def main(out=OUT, now=None, force_full=False):
+    # Serialize writers across governance, scheduled repair and manual re-fetch.
+    # No lock file in the data catalog. Readers see only atomic replacements.
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(Path(out).parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise FetchFailed("financial snapshot refresh already in progress") from None
+        return refresh(out, now, force_full)
+    finally:
+        os.close(fd)
+
+
+def refresh(out, now, force_full):
+    pending = Path(out).with_suffix(".review.json")
+    if pending.exists() and json.loads(pending.read_text()).get("pending", True):
+        # A failed comparison may be outside page 1 even if total count is unchanged.
+        force_full = True
     now_dt = now or datetime.now()
     sunday = (now_dt.astimezone(CN_TZ) if now_dt.tzinfo else now_dt).weekday() == 6
     periods = recent_periods(now_dt)
@@ -325,6 +354,8 @@ def main(out=OUT, now=None, force_full=False):
                 if not (missing or duplicates or invalid):
                     break
                 if attempt:
+                    record_review(pending, dict(period=period, removed=sorted(expected-set(codes)),
+                                  duplicates=duplicates, invalid=bool(invalid), pending=True))
                     raise FetchFailed(f"{period} missing={missing} duplicate={duplicates} invalid={int(invalid)}; previous snapshot retained")
                 rows = fetcher.whole_period(period)
         if mode == "reused":
@@ -350,6 +381,8 @@ def main(out=OUT, now=None, force_full=False):
     if identity() != original:
         raise FetchFailed("concurrent update, retry with fresh baseline")
     write_atomic(final, out)             # 全部复用也重写一遍：治理 Phase 4b 按修改时间审计
+    if pending.exists() and force_full:
+        record_review(pending, dict(pending=False))
     print(f"Saved {len(final)} rows to {out}")
     return 0
 

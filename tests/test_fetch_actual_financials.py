@@ -529,3 +529,10 @@ def test_reused_bj_codes_and_equal_count_key_loss(tmp_path, monkeypatch):
     with pytest.raises(af.FetchFailed,match="missing=1"):
         af.main(out,now,True)
     assert out.read_bytes()==old
+    import json
+    review=out.with_suffix(".review.json")
+    assert json.loads(review.read_text())["removed"]==["920001"]
+    assert review.stat().st_mode & 0o077 == 0
+    Stub.code="920001"
+    af.main(out,now)
+    assert json.loads(review.read_text())["pending"] is False
