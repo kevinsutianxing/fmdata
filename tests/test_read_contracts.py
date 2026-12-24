@@ -176,3 +176,33 @@ def test_guarded_links_exact_file_only(tmp_path, monkeypatch):
     assert server._resolve_data_path("demo", {"file": link.name}, store) == link
     assert server._resolve_data_path("wrong", {"file": link.name}, store) is None
     assert server._resolve_data_path("demo", {"file": "other.csv"}, store) is None
+
+
+@pytest.mark.parametrize("order", ["asc", "desc"])
+@pytest.mark.parametrize("days", [1, 200, 999, None])
+def test_stock_daily_recent_bars(client, monkeypatch, order, days):
+    dates = pd.bdate_range("2025-01-01", periods=210).strftime("%Y%m%d").tolist()
+    bars = [dict(ts_code="300750.SZ", trade_date=d, open=1, high=2, low=1,
+                 close=2, pre_close=1, vol=i+0.25, amount=100+i)
+            for i, d in enumerate(dates)]
+    monkeypatch.setattr(fetcher.TushareFetcher, "_call",
+                        lambda *a, **kw: pd.DataFrame(bars[::-1]))
+    params = dict(code="300750", order=order, start_date=dates[2], end_date=dates[-3])
+    if days is not None:
+        params["days"] = days
+    response = client.get("/market/stock-daily", params=params)
+    assert response.status_code == 200
+    data = response.json()
+    expected = bars[2:-2][-(days or len(bars)):]
+    if order == "desc":
+        expected.reverse()
+    assert data["data"] == expected
+    assert data["rows"] == len(expected)
+    assert data["date_range"] == [expected[0]["trade_date"], expected[-1]["trade_date"]]
+    assert data["units"]["vol"] == "lot_100"
+
+
+@pytest.mark.parametrize("bad", ["days=0", "days=-1", "days=1.5", "days=x",
+                                "days=", "days=2&days=3", "dayz=2"])
+def test_bad_daily_window(client, bad):
+    assert client.get("/market/stock-daily?code=300750&" + bad).status_code == 422

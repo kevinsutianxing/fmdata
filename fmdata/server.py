@@ -1301,17 +1301,21 @@ def get_stock_daily(
     request: Request, code: str, start_date: Optional[str] = None,
     end_date: Optional[str] = None, source: str = "tushare",
     validate_first: bool = False, order: str = "asc", adjust: str = "none",
+    days: Optional[int] = Query(None, ge=1, description="日期区间内最近 N 根日线，先截取再按 order 排序"),
 ):
     """A股日线。两个源默认均为不复权，复权参数必须显式指定。"""
     from fmdata.market_contracts import prices, symbol
     from fmdata.reference import stock_list
-    check_market_params(request, {"code","start_date","end_date","source","validate_first","order","adjust"})
+    check_market_params(request, {"code","start_date","end_date","source","validate_first","order","adjust","days"})
     if order not in ("asc", "desc"):
         raise HTTPException(422, "invalid order")
     ts = symbol(code)
     if validate_first and ts not in set(stock_list()["ts_code"]):
         raise HTTPException(422, "invalid listing")
     frame, meta = prices(ts, source, adjust, start_date, end_date)
+    if days is not None:
+        # Upstream providers can return either order. Limit only the filtered bars.
+        frame = frame.sort_values("trade_date").tail(days)
     return _df_to_json(frame, order_col="trade_date", order=order, extra_meta=meta)
 
 
