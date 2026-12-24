@@ -90,7 +90,8 @@ def _read_small(name: str, usecols: list[str] | None = None) -> pd.DataFrame:
     path = _store_path(name)
     if path is None or not path.exists():
         return pd.DataFrame()
-    mtime = path.stat().st_mtime
+    st = path.stat()
+    mtime = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
     key = (name, str(sorted(usecols)) if usecols else "*", mtime)
     cached = _cache_get(key)
     if cached is not None:
@@ -113,7 +114,8 @@ def _scan_big(
     path = _store_path(name)
     if path is None or not path.exists():
         return pd.DataFrame()
-    mtime = path.stat().st_mtime
+    st = path.stat()
+    mtime = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
     key = (name, cache_id, str(sorted(usecols)) if usecols else "*", mtime)
     cached = _cache_get(key)
     if cached is not None:
@@ -479,7 +481,7 @@ def _gfclaw_daily_prices(ts: str, as_of: str) -> pd.DataFrame:
         df["trade_date"] = df["mark_day"].astype(str).str.replace("-", "", regex=False).str[:8].astype(int)
         df = df.sort_values("trade_date").drop_duplicates("trade_date", keep="last").reset_index(drop=True)
         px_col = "restated_last_px" if "restated_last_px" in df.columns and df["restated_last_px"].notna().any() else "day_last_px"
-        df["pct_chg"] = (pd.to_numeric(df[px_col], errors="coerce").pct_change() * 100.0).round(4)
+        df["pct_chg"] = (pd.to_numeric(df[px_col], errors="coerce").pct_change(fill_method=None) * 100.0).round(4)
         return pd.DataFrame({
             "ts_code": df["ticker_id"].astype(str),
             "trade_date": df["trade_date"],
@@ -503,14 +505,25 @@ def _gfclaw_statement(table: str, ts: str, as_of: str, col_map: dict[str, str]) 
         ref = datetime.strptime(as_of.replace("-", "")[:8], "%Y%m%d")
         start = (ref - timedelta(days=365 * 5)).strftime("%Y-%m-%d")
         end = ref.strftime("%Y-%m-%d")
-        want_cols = list(dict.fromkeys(["ticker_id", "post_day", "cutoff_day", "scope_tag"] + list(col_map.keys())))
-        res = g.query(table, ticker_id=ts, start=start, end=end, columns=want_cols, limit=80, date_col="post_day")
+        scope = "合并报表" if table == "fdm_indicator_core" else "408001000"
+        dates = ["post_day"] if table == "fdm_indicator_core" else ["post_day", "release_day"]
+        want_cols = list(dict.fromkeys(["ticker_id", "cutoff_day", "scope_tag", *dates, *col_map]))
+        res = g.query(table, ticker_id=ts, start=start, end=end, columns=want_cols, limit=512, date_col="post_day")
+        if res.get("truncated"):
+            raise ValueError("incomplete statement scan")
         rows = res.get("data") or []
         if not rows:
             return pd.DataFrame()
         df = pd.DataFrame(rows)
-        if "scope_tag" in df.columns and (df["scope_tag"].astype(str) == "408001000").any():
-            df = df[df["scope_tag"].astype(str) == "408001000"]
+        df = df.loc[df["scope_tag"].astype(str) == scope].copy()
+        if df.empty:
+            return pd.DataFrame()
+        for key in dates + ["cutoff_day"]:
+            df[key] = df[key].map(_norm_ymd)
+        df = df.loc[df.post_day.notna() & df.cutoff_day.notna()].copy()
+        if "release_day" in df:
+            df["post_day"] = [max(a, b or a) for a, b in zip(df.post_day, df.release_day)]
+        df = df.loc[df.cutoff_day <= df.post_day]
         out = pd.DataFrame({
             "ts_code": df["ticker_id"].astype(str),
             "end_date": df["cutoff_day"].astype(str).str.replace("-", "", regex=False).str[:8],
@@ -519,9 +532,12 @@ def _gfclaw_statement(table: str, ts: str, as_of: str, col_map: dict[str, str]) 
         for src_col, dst_col in col_map.items():
             if src_col in df.columns:
                 out[dst_col] = pd.to_numeric(df[src_col], errors="coerce")
-        return _through(out, "ann_date", as_of)
-    except Exception:  # noqa: BLE001
-        return pd.DataFrame()
+        out = _through(out, "ann_date", as_of).drop_duplicates()
+        if out.duplicated(["end_date", "ann_date"]).any():
+            raise ValueError("ambiguous statement revision")
+        return out
+    except (KeyError, ValueError, OSError, TypeError) as exc:
+        raise ValueError(f"{table} statement unavailable") from exc
 
 
 # ── section builders ───────────────────────────────────────────────────
@@ -620,7 +636,7 @@ def _sec_ipo(ts: str, c6: str, as_of: str) -> dict[str, Any]:
     )
 
 
-def _sec_financials(ts: str, c6: str, as_of: str) -> dict[str, Any]:
+def _sec_financials(ts: str, c6: str, as_of: str, *, periods=12) -> dict[str, Any]:
     used_sources: list[str] = []
     out: dict[str, Any] = {}
     group_freshness: dict[str, dict[str, Any]] = {}
@@ -659,6 +675,8 @@ def _sec_financials(ts: str, c6: str, as_of: str) -> dict[str, Any]:
                 "oper_profit_amt": "operate_profit",
                 "net_profit_total_amt": "n_income",
                 "net_profit_parent_amt": "n_income_attr_p",
+                "eps_basic": "basic_eps", "eps_diluted": "diluted_eps",
+                "net_profit_ded_nr_amt": "net_profit_ded_nr",
             },
         ),
         "balancesheet": (
@@ -669,6 +687,7 @@ def _sec_financials(ts: str, c6: str, as_of: str) -> dict[str, Any]:
                 "cur_asset_total_amt": "total_cur_assets",
                 "total_asset_amt": "total_assets",
                 "cur_liab_total_amt": "total_cur_liab",
+                "total_liab_amt": "total_liab",
                 "inventory_amt": "inventories",
                 "accounts_receivable_amt": "accounts_receiv",
             },
@@ -681,9 +700,18 @@ def _sec_financials(ts: str, c6: str, as_of: str) -> dict[str, Any]:
                 "oper_net_cash_amt": "n_cashflow_act",
                 "invest_net_cash_amt": "n_cashflow_inv_act",
                 "cash_end_amt": "end_bal_cash",
+                "free_cash_flow_amt": "fcff",
             },
         ),
     }
+    from fmdata.actuals import reconcile_income, INDICATORS
+    issues, decisions = {}, {}
+    try:
+        ind = _gfclaw_statement("fdm_indicator_core", ts, as_of, INDICATORS)
+        ind = _latest(ind, "ann_date")
+    except Exception as exc:
+        ind = pd.DataFrame()
+        issues["财务指标"] = type(exc).__name__
     for name, (cols, label, gf_table, gf_map) in specs.items():
         try:
             df = _gfclaw_statement(gf_table, ts, as_of, gf_map)
@@ -691,29 +719,46 @@ def _sec_financials(ts: str, c6: str, as_of: str) -> dict[str, Any]:
                 src_name = f"gfclaw:{gf_table}"
             else:
                 src_name = name
-                df = _scan_big(name, lambda ch: _code_mask(ch["ts_code"], c6, ts), usecols=cols, cache_id=ts)
+                # Legacy fallback is evidence only. Restrict it to consolidated filings.
+                df = _scan_big(name, lambda ch: _code_mask(ch["ts_code"], c6, ts),
+                               usecols=cols + ["report_type", "f_ann_date"], cache_id=ts)
+                if "report_type" in df:
+                    df = df.loc[pd.to_numeric(df.report_type, errors="coerce") == 1].copy()
+                if "f_ann_date" in df:
+                    df["ann_date"] = [max(_norm_ymd(a) or "", _norm_ymd(b) or "") for a,b in
+                                      zip(df.ann_date, df.f_ann_date)]
                 df = _through(df, "ann_date", as_of)
+                issues[label] = "legacy_fallback_unverified" if not df.empty else "no_statement"
             used_sources.append(src_name)
             df = _latest(df, "ann_date")
-            recs = _records(_tail(df, "end_date", 12), 12)
+            if name == "income" and not df.empty and src_name.startswith("gfclaw:"):
+                try:
+                    alt = _read_small("income_full")
+                    if not alt.empty:
+                        alt = alt.loc[alt.ts_code == ts]
+                    df, decisions = reconcile_income(df, ind, alt)
+                except Exception as exc:
+                    issues[label] = "comparison_failed_" + type(exc).__name__
+            recs = _records(_tail(df, "end_date", periods), periods)
             out[label] = recs
             _record_group_freshness(label, df, src_name, len(recs))
         except Exception as exc:  # noqa: BLE001
-            out[label] = {"error": str(exc)[:200]}
+            issues[label] = type(exc).__name__
+            out[label] = {"error": type(exc).__name__}
             group_freshness[label] = {"source": name, "rows": 0, "data_cutoff": None, "latest_end_date": None, "lag_days": None, "stale": True, "stale_reason": f"error: {str(exc)[:120]}"}
     try:
-        used_sources.append("fina_indicator_combined")
-        fina = _scan_big(
-            "fina_indicator_combined",
-            lambda ch: _code_mask(ch["ts_code"], c6, ts),
-            usecols=["ts_code", "ann_date", "end_date", "roe", "roe_yoy", "eps", "dt_eps", "bps", "or_yoy", "dt_netprofit_yoy", "basic_eps_yoy"],
-            cache_id=ts,
-        )
-        fina = _through(fina, "ann_date", as_of)
-        fina = _latest(fina, "ann_date")
-        recs = _records(_tail(fina, "end_date", 12), 12)
+        fina, origin = ind, "gfclaw:fdm_indicator_core"
+        if fina.empty:
+            origin = "fina_indicator_combined"
+            fina = _scan_big(origin, lambda ch: _code_mask(ch["ts_code"], c6, ts),
+                usecols=["ts_code", "ann_date", "end_date", "roe", "roe_yoy", "eps", "dt_eps",
+                         "bps", "or_yoy", "dt_netprofit_yoy", "basic_eps_yoy"], cache_id=ts)
+            fina = _latest(_through(fina, "ann_date", as_of), "ann_date")
+            issues.setdefault("财务指标", "legacy_fallback_unverified" if not fina.empty else "no_indicator")
+        used_sources.append(origin)
+        recs = _records(_tail(fina, "end_date", periods), periods)
         out["财务指标"] = recs
-        _record_group_freshness("财务指标", fina, "fina_indicator_combined", len(recs))
+        _record_group_freshness("财务指标", fina, origin, len(recs))
     except Exception as exc:  # noqa: BLE001
         out["财务指标"] = {"error": str(exc)[:200]}
         group_freshness["财务指标"] = {"source": "fina_indicator_combined", "rows": 0, "data_cutoff": None, "latest_end_date": None, "lag_days": None, "stale": True, "stale_reason": f"error: {str(exc)[:120]}"}
@@ -752,6 +797,11 @@ def _sec_financials(ts: str, c6: str, as_of: str) -> dict[str, Any]:
     max_cutoff = max(cutoffs) if cutoffs else None
 
     out["group_freshness"] = group_freshness
+    out["field_decisions"] = decisions
+    out["source_issues"] = issues
+    out["partial"] = bool(issues or stale_groups or any(not v.get("rows") for v in group_freshness.values())
+                          or any(v.get("conflict") for v in decisions.values()))
+    out["usable_for_backtest"] = False
     out["data_cutoff"] = min_cutoff
     out["latest_data_cutoff"] = max_cutoff
     out["lag_days"] = _days_between(min_cutoff, as_of_ymd)
@@ -787,7 +837,8 @@ def _sec_earnings(ts: str, c6: str, as_of: str) -> dict[str, Any]:
     try:
         inc = _scan_big("income_full", lambda ch: _code_mask(ch["ts_code"], c6, ts), usecols=["ts_code", "ann_date", "end_date", "归母净利润_元", "营收_元"], cache_id=ts)
         inc = _through(inc, "ann_date", as_of)
-        out["正式财报"] = _records(_tail(inc, "ann_date", 6), 6)
+        out["正式财报"] = _records(_tail(_latest(inc, "ann_date"), "end_date", 6), 6)
+        out["usage"] = "income_full 对照资料；实际值请取 /research/actuals/{code}，快报和现时快照不替代定报。"
     except Exception as exc:  # noqa: BLE001
         out["正式财报"] = {"error": str(exc)[:200]}
     try:
@@ -850,23 +901,73 @@ def _sec_price_volume(ts: str, c6: str, as_of: str) -> dict[str, Any]:
                                       "capture_ts": str(r0.get("capture_ts", ""))[:19]}
     except Exception:  # noqa: BLE001
         pass
-    stale_info = _staleness_meta(summary["latest"].get("trade_date"), as_of, max_gap_days=14)
-    return _section("ok", {"price": summary, "recent_daily": _records(tail250, 10), **stale_info}, src,
-                    note="优先读 gfclaw eq_quote_daily 日频行情(回退 daily), spot_latest 为当日盘中快照")
+    primary = summary["latest"]
+    through = _norm_ymd(primary.get("trade_date"))
+    close_check = {"source": src[0], "basis": "unadjusted_close", "as_of": through,
+                   "recommended_value": primary.get("close"), "status": "single"}
+    try:
+        mtx = _read_small("daily_matrix")
+        mtx = _through(mtx[mtx.ts_code == ts], "trade_date", as_of)
+        if len(mtx) == 1 and "close" in mtx:
+            m = _records(mtx,1)[0]
+            stamp = _norm_ymd(m["trade_date"])
+            if stamp and through and m.get("close") is not None:
+                if stamp > through:
+                    close_check.update(source="daily_matrix", as_of=stamp,
+                                       recommended_value=m["close"], status="history_lagging")
+                    src.append("daily_matrix")
+                elif stamp == through:
+                    aligned = primary.get("close") is not None and math.isclose(
+                        float(primary["close"]), float(m["close"]), abs_tol=0.0001)
+                    close_check.update(compared_with="daily_matrix", status="matched" if aligned else "conflict",
+                                       recommended_value=primary.get("close") if aligned else None)
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        close_check["comparison_unavailable"] = True
+    stale_info = _staleness_meta(primary.get("trade_date"), as_of, max_gap_days=14)
+    if _staleness_meta(close_check["as_of"], as_of, max_gap_days=14).get("stale"):
+        close_check.update(status="stale", recommended_value=None)
+    return _section("ok", {"price": summary, "recent_daily": _records(tail250, 10),
+                    "close_check": close_check, "partial": close_check["status"] not in ("matched", "single"),
+                    **stale_info}, src, note="收盘价取 close_check.recommended_value。price.latest 为历史序列末行。spot_latest 为独立盘中数据。")
 
 
 def _sec_valuation(ts: str, c6: str, as_of: str) -> dict[str, Any]:
-    src = ["daily_basic_hist", "daily_basic_dividend_history"]
-    db = _read_small("daily_basic_hist")
-    if db.empty:
-        return _empty(src, "daily_basic_hist empty")
-    if "trade_date" not in db:
-        return _empty(src, "missing trade_date")
-    f = _through(db[_code_mask(db["ts_code"], c6, ts)], "trade_date", as_of)
+    src, pieces = [], []
+    for name in ("daily_basic_hist", "daily_basic"):
+        db = _read_small(name)
+        if db.empty or not {"trade_date", "ts_code"} <= set(db.columns):
+            continue
+        part = _through(db[_code_mask(db["ts_code"], c6, ts)], "trade_date", as_of).copy()
+        if not part.empty:
+            part["trade_date"] = part["trade_date"].map(_norm_ymd)
+            part = part.dropna(subset=["trade_date"])
+            pieces.append(part.assign(observation_source=name))
+            src.append(name)
+    if not pieces:
+        return _empty(["daily_basic_hist", "daily_basic"], f"no valuation rows for {ts}")
+    frame = pd.concat(pieces, ignore_index=True)
+    frame = frame.sort_values("trade_date", ascending=False, kind="stable")
+    latest_day = frame["trade_date"].max()
+    shared = frame[frame.trade_date == latest_day]
+    conflicts = []
+    for col in ("pe_ttm", "pb", "ps_ttm", "dv_ratio", "dv_ttm", "close"):
+        if col in shared:
+            values = shared[col].dropna()
+            if len(values) > 1 and not math.isclose(float(values.min()), float(values.max()), rel_tol=1e-6, abs_tol=1e-6):
+                conflicts.append(col)
+    f = frame.drop_duplicates("trade_date").head(60).copy()
     if f.empty:
-        return _empty(src, f"no valuation rows for {ts}")
-    f = _tail(f, "trade_date", 60)
+        return _empty(src, "invalid trade dates")
     latest = _records(f, 1)[0]
+    field_sources = {}
+    for col in ("pe_ttm", "pb", "ps_ttm", "dv_ratio", "dv_ttm", "close"):
+        if col in shared and latest.get(col) is None:
+            valid = shared[shared[col].notna()]
+            if not valid.empty:
+                latest[col] = float(valid.iloc[0][col])
+                field_sources[col] = valid.iloc[0]["observation_source"]
+                f.loc[f.trade_date==latest_day, col] = latest[col]
+    freshness = _staleness_meta(latest_day, as_of, max_gap_days=14)
     pctile = {}
     for col in ("pe_ttm", "pb", "ps_ttm", "dv_ratio"):
         if col in f.columns and pd.notna(f[col].iloc[0]):
@@ -876,9 +977,12 @@ def _sec_valuation(ts: str, c6: str, as_of: str) -> dict[str, Any]:
             )
     return _section(
         "ok",
-        {"latest": latest, "history": _records(f, 20), "percentiles": pctile},
+        {"latest": latest, "history": _records(f, 20), "percentiles": pctile,
+         "window_rows": len(f), "conflicts": conflicts, "field_sources": field_sources,
+         "recommended": {k: None if k in conflicts or freshness.get("stale") else latest.get(k)
+                         for k in ("pe_ttm","pb","ps_ttm","dv_ratio","dv_ttm","close")}, **freshness},
         src,
-        note="窗口分位仅覆盖 daily_basic_hist 现存行数(近期), 非完整3年",
+        note="窗口分位仅覆盖实际样本 window_rows，冲突或过时字段不推荐。",
     )
 
 
@@ -1053,8 +1157,11 @@ def _sec_comps(ts: str, c6: str, as_of: str) -> dict[str, Any]:
         for tc, grp in _through(fina, "ann_date", as_of).groupby("ts_code"):
             if tc in med:
                 last = grp.sort_values("ann_date").iloc[-1]
-                med[tc]["roe"] = None if pd.isna(last["roe"]) else float(last["roe"])
-                med[tc]["or_yoy"] = None if pd.isna(last["or_yoy"]) else float(last["or_yoy"])
+                med[tc]["financial_period"] = _norm_ymd(last["end_date"])
+                lag = _days_between(med[tc]["financial_period"], _norm_ymd(as_of))
+                med[tc]["financial_stale"] = lag is None or not 0 <= lag <= 200
+                for field in ("roe","or_yoy"):
+                    med[tc][field] = None if med[tc]["financial_stale"] or pd.isna(last[field]) else float(last[field])
     except Exception as exc:  # noqa: BLE001
         med["_fina_error"] = str(exc)[:150]
     med_row = None
@@ -1453,19 +1560,26 @@ def _sec_factors(ts: str, c6: str, as_of: str) -> dict[str, Any]:
         out["一致预期因子"] = _records(f, 7, "trade_date")
     except Exception as exc:  # noqa: BLE001
         out["一致预期因子"] = {"error": str(exc)[:200]}
+    out["usage"] = "衍生因子仅用于因子研究，不用作一致预期或财报实际值。"
     return _section("ok", out, src, note="ts_因子库(202个)需 POST /fetch/factor_query 按需取, 未自动包含")
 
 
 # ── public entry ───────────────────────────────────────────────────────
 
 
+def _consensus_result(ts, as_of, mode):
+    from fmdata.consensus_query import lookup
+    return lookup([ts], as_of=as_of, mode=mode, full=True)[0]
+
+
 def build_stock_report(
     code: str,
     sections: list[str] | None = None,
     as_of: str | None = None,
+    mode: str = "research",
 ) -> dict[str, Any]:
     """Resolve ``code`` and fan out across sections; never raises on data errors."""
-    as_of = as_of or date.today().isoformat()
+    as_of = as_of or date.fromisoformat(_today_shanghai_ymd()).isoformat()
     rec, err = _lookup_stock_master(code)
     if err == "error":
         return {"status": "error", "error": "stock_basic_all/stock_list unavailable"}
@@ -1508,7 +1622,7 @@ def build_stock_report(
         "industry": _sec_industry,
         "comps": _sec_comps,
         "index_membership": _sec_index_membership,
-        "consensus": _sec_consensus,
+        "consensus": lambda ts, c6, as_of: _consensus_result(ts, as_of, mode),
         "research_reports": _sec_research_reports,
         "institutional_holders": _sec_institutional_holders,
         "convertible_bond": _sec_convertible_bond,

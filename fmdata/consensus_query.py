@@ -204,10 +204,42 @@ def parse_day(value):
         bad("日期请用 YYYY-MM-DD，且必须是有效日期")
 
 
+# /ask is deliberately a forecast-only adapter. Never infer a forecast
+# from an actual, a price target, an earnings notice or a mixed request.
+ACTUAL = re.compile(
+    r"实际|实绩|披露|快报|预告|年报|季报|中报|半年报|财报|基本每股|基本\s*EPS|稀释|扣非|"
+    r"单季|[一二三四1-4]季度|Q[1-4]|去年|上年|去年同期|已实现|每股收益实际|"
+    r"ACTUAL|REPORTED|DILUTED|BASIC\s*EPS|(?<!F)TTM|净资产收益率|历史已公布",
+    re.I,
+)
+UNSUPPORTED = re.compile(
+    r"股价|目标价|价格|市盈率|市净率|PE\b|股息率|ROE|ROIC|现金流|涨跌|分红|解禁", re.I
+)
+
+
+def forecast_intent(text):
+    return (
+        INTENT.search(text)
+        and not ACTUAL.search(text)
+        and not UNSUPPORTED.search(text)
+        and re.search(r"预期|预测|修正|FTTM|EPS|CONSENSUS", text, re.I)
+    )
+
+
 def parse(q, mode=None, as_of=None, start=None):
     q = norm(q)
-    if not q or len(q) > 512 or not INTENT.search(q):
+    if ACTUAL.search(q):
+        bad(
+            "实际业绩与预测须分开查询。实际财报请用 /research/actuals/{code} 并指定 fields 和 period。"
+        )
+    if not q or len(q) > 512 or not forecast_intent(q):
         bad("当前问答支持A股一致预期，例如查宁德时代和比亚迪最近一个月的滚动一致预期")
+    if "EPS" in q and not re.search(
+        r"预期|预测|修正|滚动|FTTM|CONSENSUS|回测|冻结|PIT|近.{1,4}(月|日|天|周)", q
+    ):
+        bad(
+            "EPS 口径不明确。预期用 /research/consensus/{code}，实际用 /research/actuals/{code}"
+        )
     strict = bool(re.search(r"回测|冻结|防前视|PIT|严格历史", q))
     if strict and mode and mode != "pit":
         bad("回测请用 mode=pit")
@@ -247,8 +279,8 @@ def parse(q, mode=None, as_of=None, start=None):
 
 
 def bounds(as_of, start, mode):
-    if mode not in ("pit", "research"):
-        bad("mode 仅支持 research 或 pit")
+    if mode not in ("pit", "research", "screening"):
+        bad("mode 仅支持 research、screening 或 pit")
     end = parse_day(as_of) if as_of is not None else today()
     first = parse_day(start) if start is not None else end
     if end > today() or first > end or first.year < 1990 or (end - first).days >= 366:
@@ -279,7 +311,120 @@ def fetch_pool(codes, first, end, frozen):
     return pools, errors
 
 
-def lookup(codes, as_of=None, start=None, mode="research", full=False, include_legacy=True):
+def apply_policy(data, mode):
+    """Same decision at all public entry points. Never treat raw comparisons as recommendations."""
+    blocked = []
+    errors = data.get("source_errors", {})
+    data.update(
+        query_mode=mode,
+        usable_for_backtest=False,
+        pit_status="historical_ingestion_unverified" if mode == "pit" else "not_pit",
+        value_policy="annual[].recommended is the decision; null means do not substitute",
+    )
+    for row in data.get("annual", []):
+        rec = row["recommended"] = {}
+        review = row.get("eps_review") or {}
+        for metric in ("eps", "net_profit_cny", "revenue_cny"):
+            primary = row.get(metric)
+            candidates = [primary, *primary.get("comparisons", [])] if primary else []
+            conflict = any(
+                w["year"] == row["year"] and w["metric"] == metric
+                for w in data.get("divergence", [])
+            )
+            state = "single" if len(candidates) == 1 else "within_tolerance"
+            choice, reason = primary, None
+            if not primary:
+                state, reason = "missing", "no_eligible_observation"
+            elif metric == "eps":
+                state = review.get("status", "unreviewed")
+                choice = next(
+                    (
+                        v
+                        for v in candidates
+                        if v["value"] == review.get("screening_eps")
+                        and v["source"]
+                        == review.get("supported_source", primary["source"])
+                    ),
+                    None,
+                )
+                if not choice or state not in (
+                    "single",
+                    "within_tolerance",
+                    "supported",
+                ):
+                    choice, reason = None, "unresolved_" + state
+            elif conflict:
+                choice, state, reason = None, "divergent", "unresolved_divergent"
+            if mode == "screening" and errors:
+                choice, reason = None, "source_error"
+            if mode == "pit":
+                choice, reason = None, "historical_ingestion_unverified"
+            if (conflict and not choice) or (
+                reason and state != "missing" and mode != "pit"
+            ):
+                blocked.append(dict(year=row["year"], metric=metric, reason=reason))
+            rec[metric] = dict(
+                value=choice["value"] if choice else None,
+                unit=data["units"][metric],
+                status=state,
+                source=choice["source"] if choice else None,
+                as_of=choice["as_of"] if choice else None,
+                cutoff_source=choice.get("cutoff_source", "sample_day")
+                if choice
+                else None,
+                source_count=len(candidates),
+                missing_reason=reason,
+            )
+            if mode == "screening":
+                row[metric] = (
+                    {k: v for k, v in choice.items() if k != "comparisons"}
+                    if choice
+                    else None
+                )
+                if metric == "eps" and review:
+                    review["screening_eps"] = rec[metric]["value"]
+    data["review_required"] = bool(blocked or errors)
+    data["blocked_metrics"] = blocked
+    data["quality_status"] = (
+        "source_error"
+        if errors
+        else "review_required"
+        if blocked
+        else "partial"
+        if data.get("partial")
+        else data["status"]
+    )
+    if blocked:
+        data["partial"] = True
+        if data["status"] == "ok":
+            data["status"] = "review_required"
+    if mode == "screening":
+        data["primary_sources"] = sorted(
+            {
+                v["source"]
+                for r in data.get("annual", [])
+                for v in r["recommended"].values()
+                if v["source"]
+            }
+            | ({c.ROLL} if data.get("fttm") else set())
+        )
+        data["revisions"] = [
+            rev
+            for rev in data.get("revisions", [])
+            if any(
+                r["year"] == rev["year"]
+                and (r.get("eps") or {}).get("source") == c.ROLL
+                for r in data.get("annual", [])
+            )
+        ]
+        data["selection_policy"] = (
+            "筛选只读 annual[].recommended。FTTM 为单独的广发滚动口径。"
+        )
+
+
+def lookup(
+    codes, as_of=None, start=None, mode="research", full=False, include_legacy=True
+):
     first, end = bounds(as_of, start, mode)
     frozen = mode == "pit"
     if not 1 <= len(codes) <= MAX_CODES or len(codes) * ((end - first).days + 1) > 5000:
@@ -345,8 +490,14 @@ def lookup(codes, as_of=None, start=None, mode="research", full=False, include_l
             data["warning"] = (
                 f"回测排除本月未冻结分区，最新已冻结截止日为 {prev_month_end}，请检查实际数据日期。"
             )
-        if full and not include_legacy:
-            for legacy_key in ("机构评级", "EPS预测", "一致预期明细", "EPS预期修正轨迹"):
+        apply_policy(data, mode)
+        if full and (not include_legacy or mode == "screening"):
+            for legacy_key in (
+                "机构评级",
+                "EPS预测",
+                "一致预期明细",
+                "EPS预期修正轨迹",
+            ):
                 data.pop(legacy_key, None)
         if not full:
             data = {
@@ -377,6 +528,13 @@ def lookup(codes, as_of=None, start=None, mode="research", full=False, include_l
                     "fallback_days",
                     "divergence",
                     "primary_sources",
+                    "query_mode",
+                    "quality_status",
+                    "review_required",
+                    "blocked_metrics",
+                    "usable_for_backtest",
+                    "pit_status",
+                    "value_policy",
                     "stale_groups",
                     "newest_selected",
                     "frozen_only",
@@ -503,7 +661,9 @@ def describe(d):
     if any(r.get("share_dilution_flag") for r in d.get("rolling_revisions", [])) or any(
         r.get("share_dilution_flag") for r in d.get("revisions", [])
     ):
-        lines.append("EPS与净利润修正幅度存在明显背离（≥2pct），可能受送转股或增发稀释影响，请结合净利润修正核实。")
+        lines.append(
+            "EPS与净利润修正幅度存在明显背离（≥2pct），可能受送转股或增发稀释影响，请结合净利润修正核实。"
+        )
     if d.get("warning"):
         lines.append(d["warning"])
     if d.get("divergence"):
@@ -526,6 +686,8 @@ def answer(codes, as_of=None, start=None, mode="research"):
         "scope": (
             "排除当月未冻结分区，按日末可见性过滤。没有历史入库版本证明。"
             if mode == "pit"
+            else "筛选按 annual[].recommended 取值，不回填空值。"
+            if mode == "screening"
             else "日常研究可读本月，不能用于严格回测。"
         ),
         "units": {

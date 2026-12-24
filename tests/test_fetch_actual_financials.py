@@ -8,7 +8,7 @@ from datetime import datetime
 import pandas as pd
 import pytest
 
-SCRIPT = os.environ.get("AF_SCRIPT", "/home/ubuntu/fmdata/store/scripts/fetch_actual_financials.py")
+SCRIPT = os.environ.get("AF_SCRIPT") or os.path.join(os.path.dirname(__file__), "../store/scripts/fetch_actual_financials.py")
 if "def main(" not in open(SCRIPT, encoding="utf-8").read():
     # 改走代理池之前的旧脚本没有 main 入口，一 import 就直连东财、重写线上数据文件（2026-11-28 踩过一次）
     raise SystemExit("拒绝执行：%s 不是改走代理池后的版本（没有 main 入口），import 它会直连东财并写线上文件。"
@@ -512,3 +512,27 @@ def test_incremental_output_matches_full_fetch_byte_for_byte(monkeypatch, tmp_pa
     assert session.requests == [("20251231", 1), ("20260331", 1), ("20260630", 1), ("20260930", 1)]
     assert out.read_bytes() == full_bytes              # CSV 逐字节一致
     assert "  Reused 20260930: 600 rows (unchanged)" in capsys.readouterr().out.splitlines()
+
+
+def test_reused_bj_codes_and_equal_count_key_loss(tmp_path, monkeypatch):
+    out=tmp_path/"data.csv"
+    now=datetime(2026,11,28)
+    class Stub:
+        code="920001"
+        def whole_period(self,p):
+            return [dict(ROW,SECURITY_CODE=self.code)] if p=="20260930" else []
+    monkeypatch.setattr(af,"Fetcher",Stub)
+    af.main(out,now)
+    assert "920001.BJ" in out.read_text()
+    old=out.read_bytes()
+    Stub.code="920002"
+    with pytest.raises(af.FetchFailed,match="missing=1"):
+        af.main(out,now,True)
+    assert out.read_bytes()==old
+    import json
+    review=out.with_suffix(".review.json")
+    assert json.loads(review.read_text())["removed"]==["920001"]
+    assert review.stat().st_mode & 0o077 == 0
+    Stub.code="920001"
+    af.main(out,now)
+    assert json.loads(review.read_text())["pending"] is False

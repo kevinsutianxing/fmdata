@@ -7,7 +7,7 @@ A股/港股/美股/基金/转债/宏观，月度分区 1990→）。
 特殊分区: pre2020-*（2020 前历史整段打包）、undated——始终扫描，行级过滤兜底。
 
 PIT 铁律:
-- period < 当月 = 冻结分区（history/ 归档，不可变）→ 回测可用
+- 冻结分区只限制存储层。未验证当时可得性和修订版本，不等于可直接回测。
 - period >= 当月 = current 层（当月整月每日重刷，未定型）→ 禁入回测终值
 - frozen_only=true 强制只读冻结分区（机械 PIT 围栏）
 """
@@ -114,6 +114,23 @@ def query(
     start/end: YYYY-MM-DD（也接受 YYYY-MM）。ticker_id 为内部主键
     （映射见 eq_security_profile / eq_hk_security_profile 等表）。
     """
+    if not re.fullmatch(r"[a-zA-Z0-9_]+", table) or not 1 <= limit <= MAX_ROWS:
+        raise ValueError("invalid table or row limit")
+    if columns is not None and (not columns or len(set(columns)) != len(columns)):
+        raise ValueError("columns must be distinct and nonempty")
+
+    def bound(raw, upper):
+        if raw is None:
+            return None
+        if _MONTH_RE.fullmatch(raw):
+            import calendar
+            y, m = map(int, raw.split("-"))
+            raw += "-%02d" % (calendar.monthrange(y, m)[1] if upper else 1)
+        return dt.date.fromisoformat(raw).isoformat()
+
+    start, end = bound(start, False), bound(end, True)
+    if start and end and start > end:
+        raise ValueError("inverted date range")
     tdir = GFCLAW_ROOT / table
     if not tdir.is_dir():
         raise FileNotFoundError(f"gfclaw 无此表: {table}（清单见 /gfclaw/tables）")
@@ -123,22 +140,38 @@ def query(
     start_m = (start or "")[:7]
     end_m = (end or "")[:7]
     selected: list[str] = []
+    excluded = []
+    # Partition pruning is safe only on the partition key.
+    if date_col and (start or end) and parts:
+        dictionary = _dict_df()
+        inc = set(dictionary.loc[dictionary.table_name == table, "incremental_col"].dropna())
+        if inc != {date_col}:
+            start_m = end_m = ""
     for p in parts:
         if not _MONTH_RE.match(p):      # pre2020-* / undated 永远纳入，行级过滤兜底
-            selected.append(p)
+            if frozen_only and not p.startswith("pre2020-"):
+                excluded.append(p)
+            else:
+                selected.append(p)
             continue
         if start_m and p < start_m:
             continue
         if end_m and p > end_m:
             continue
         if frozen_only and p >= cur:
+            excluded.append(p)
             continue
         selected.append(p)
 
     srcs = [tdir / f"period={p}" for p in selected]
     snap = tdir / "snapshot"
     if snap.is_dir():
-        srcs.append(snap)
+        if frozen_only:
+            excluded.append("snapshot")
+        else:
+            srcs.append(snap)
+    guard = dict(frozen_only=frozen_only, excluded_partitions=excluded,
+                 usable_for_backtest=False, pit_status="availability_and_revisions_unverified")
     srcs = [s for s in srcs if s.is_dir()]
     # pyarrow 24: 目录列表+hive 分区不支持 → 显式文件清单（分区裁剪已由目录选择完成）
     files = sorted(str(f) for s in srcs for f in s.rglob("*.parquet") if f.name != "_manifest.parquet")
@@ -148,7 +181,10 @@ def query(
             note += f"（frozen_only 围栏挡掉了当月分区 {_current_month()}：current 层每日重刷未定型，禁入回测；去掉 frozen_only 可查当月活数据）"
         if not srcs:
             note += "（检查 start/end 范围）"
-        return {"rows": 0, "data": [], "note": note}
+        if excluded:
+            note += "（已排除未冻结或无法验证的分区，不能推断原始数据缺失）"
+        return dict(guard, rows=0, data=[], note=note, partitions_scanned=selected,
+                    columns=[], columns_truncated=False, rows_truncated=False, truncated=False)
 
     dataset = pads.dataset(files, format="parquet")
     schema_names = dataset.schema.names
@@ -163,11 +199,19 @@ def query(
     if (start or end) and not dcol:
         raise ValueError("table does not support date range")
     hard_limit = min(int(limit), MAX_ROWS)
+    implicit_cut = not columns and len(schema_names) > 40
+    projection = list(columns or schema_names[:40])
+    if dcol and dcol not in projection:
+        if implicit_cut:
+            projection[-1] = dcol
+        else:
+            projection.append(dcol)
+    hard_limit = min(hard_limit, max(1, MAX_CELLS // len(projection)))
 
     if not (start or end) and ticker_id is None:
         # 无过滤快路径：head 直取，避免大表(机构持仓114分区)全量物化 120s+ 超时
-        table_arrow = dataset.head(hard_limit)
-        total_rows = None
+        table_arrow = dataset.head(hard_limit + 1, columns=projection)
+        total_rows = None if len(table_arrow) > hard_limit else len(table_arrow)
     else:
         # 行/列过滤下推到 parquet scanner(2026-11-18 事故修复):
         # 旧实现 dataset.to_table() 先全量物化再内存 mask——大表(ana_rolling 9.1G /
@@ -186,22 +230,9 @@ def query(
         if ticker_id is not None and "ticker_id" in schema_names:
             m3 = pads.field("ticker_id").cast("string") == pads.scalar(str(ticker_id))
             expr = m3 if expr is None else expr & m3
-        proj = None
-        if columns:
-            _cols = [c for c in columns if c in schema_names]
-            if _cols:
-                proj = _cols + ([dcol] if dcol and dcol not in _cols else [])
-        scanner = dataset.scanner(columns=proj, filter=expr)
+        scanner = dataset.scanner(columns=projection, filter=expr)
         table_arrow = scanner.head(hard_limit)
         total_rows = scanner.count_rows() if len(table_arrow) == hard_limit else len(table_arrow)
-
-    if columns:
-        cols = [c for c in columns if c in schema_names]
-        if cols:
-            table_arrow = table_arrow.select(cols + ([dcol] if dcol and dcol not in cols else []))
-    elif dcol and dcol in table_arrow.column_names and len(table_arrow.column_names) > 40:
-        # 宽表默认裁剪：日期列 + 前 39 列，防止 10M cell 上限秒爆
-        table_arrow = table_arrow.select(table_arrow.column_names[:40])
 
     df = table_arrow.slice(0, hard_limit).to_pandas()
     if df.size > MAX_CELLS:
@@ -211,10 +242,13 @@ def query(
     return {
         "rows": int(len(df)),
         "total_matched": int(total_rows) if total_rows is not None else -1,
-        "truncated": bool(total_rows is None or total_rows > len(df)),
+        **guard,
+        "rows_truncated": total_rows is None or total_rows > len(df),
+        "columns_truncated": bool(implicit_cut),
+        "available_column_count": len(schema_names),
+        "truncated": bool(implicit_cut or total_rows is None or total_rows > len(df)),
         "date_col": dcol,
         "partitions_scanned": selected,
-        "frozen_only": frozen_only,
         "columns": list(df.columns),
         "data": df.to_dict(orient="records"),
     }

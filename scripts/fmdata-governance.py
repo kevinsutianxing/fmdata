@@ -537,18 +537,13 @@ def archive_stray_data(scan_results, dry_run=False):
         # 检查 fmdata 中是否已有该数据
         status = get_fmdata_status()
         if status and dataset in status:
-            fmdata_rows = status[dataset].get("rows", 0)
-            fmdata_updated = status[dataset].get("last_updated", "")
-
-            if fmdata_rows > 0:
-                action = "DELETE" if not dry_run else "WOULD DELETE"
-                log(f"  🗑️  {action}: {item['file']} (fmdata已有 {dataset}={fmdata_rows}行, 更新于{fmdata_updated})")
-                if not dry_run:
-                    os.remove(filepath)
-                    archived += 1
-                    freed_kb += item["size_kb"]
+            # Registry rows prove availability, never that an independent candidate is redundant.
+            fmdata_rows = status[dataset].get("rows")
+            if fmdata_rows is not None and fmdata_rows > 0:
+                log(f"  同名数据集 {dataset} 有 {fmdata_rows} 行，未核对文件内容，保留散落文件供复核")
             else:
-                log(f"  ⚠️  fmdata 数据集 {dataset} 为空，保留散落文件: {item['file']}")
+                log(f"  数据集 {dataset} 行数未确认或为空，保留散落文件")
+
         else:
             log(f"  📋 fmdata 中无 {dataset}，考虑注册 recipe: {item['file']}")
 
@@ -718,6 +713,27 @@ def _recipe_external_or_manual(name):
         return False
 
 
+ESSENTIAL = frozenset({"actual_financials", "daily_basic", "daily_matrix", "daily_basic_hist",
+                       "income_full", "stock_list", "fred_risk_series", "analyst_consensus"})
+
+
+def morning_owned(home, now):
+    """Only defer redundant early pulls after a recent successful independent batch."""
+    if not 3 <= now.hour < 6:
+        return set()
+    names = set()
+    root = Path(home) / ".local/state/fmdata-overseas"
+    for batch in ("early", "risk", "all"):
+        try:
+            info = json.loads((root/(batch+".json")).read_text())
+            if info["day"] == str((now - timedelta(days=1)).date()) and isinstance(info["names"],list):
+                names.update(n for n in info["names"] if isinstance(n, str))
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return names & {"fred_risk_series","dji_index_fred","crude_oil_wti","sp500",
+                    "usd_index","us_10y_treasury","vix"}
+
+
 def refresh_recipes(force=False):
     """刷新需要更新的 recipe（按 update_freq 分频，避免 weekly/monthly 每夜重复重抓）
 
@@ -751,7 +767,11 @@ def refresh_recipes(force=False):
     skipped_static = 0     # static 表与带 retired 的配方：直刷必 502（SZ3-006 追记）
     no_new_session = _a_share_no_new_session() if not force else False
 
+    owned = set() if force else morning_owned(HOME, datetime.now())
     for name, info in recipes.items():
+        if name in owned and info.get("category") == "overseas":
+            skipped_external += 1
+            continue
         # update_freq is a TOP-LEVEL field (server.py /recipes serves it at top level,
         # registry.py reads recipe.get("update_freq")). The old code read
         # fetch.update_freq, which /recipes never serves -> every recipe was skipped.
@@ -793,19 +813,28 @@ def refresh_recipes(force=False):
                 skipped_freq += 1
                 continue
 
-        result = curl_json(f"{FMDATA_URL}/fetch/{name}", method="POST", timeout=FETCH_HTTP_TIMEOUT)
-        if "error" in result:
-            # 2026-11-13: 夜间 QG 代理偶发 502 会造成秒退假失败（sw_main_flow_pct 03:42
-            # 实测失败、白天同参数成功）→ 单次重试再定生死
-            time.sleep(5)
+        for attempt in range(2):
             result = curl_json(f"{FMDATA_URL}/fetch/{name}", method="POST", timeout=FETCH_HTTP_TIMEOUT)
+            if not isinstance(result,dict) or (
+                "error" not in result and (
+                    result.get("status") not in (None, "ok", "unchanged")
+                    or (name in ESSENTIAL and (not isinstance(result.get("rows"),int) or result["rows"] <= 0))
+                    or ("status" not in result and "rows" not in result)
+                )
+            ):
+                result = {"error":"invalid refresh result"}
+            if "error" not in result:
+                break
+            if not attempt:
+                time.sleep(5)
         if "error" in result:
             log(f"  ❌ {name}: {result['error']}", "WARN")
             failed += 1
             failed_names.append(name)
         else:
             rows = result.get("rows", "?")
-            log(f"  ✅ {name} ({freq}): {rows} rows")
+            mark = "未变化" if result.get("status") == "unchanged" else "✅"
+            log(f"  {mark} {name} ({freq}): {rows} rows")
             refreshed += 1
 
     log(f"  刷新完成: {refreshed} OK, {failed} failed, {skipped_freq} 跳过(频率未到), "
@@ -818,14 +847,14 @@ def refresh_verdict(failed):
     """收尾判定 → (退出码, 日志最后一行)。failed 是刷新失败的配方名；None 表示没拿到 recipe 列表、刷新没跑。
 
     20:52 那班读日志末尾的 EXIT=N：非 0 就发监控群，所以名单写在这最后一行里。
-    不满 ALERT_FAILED_THRESHOLD 个不告警：零星的 502 下一班会再刷；持续失败的由 Phase 4b 的新鲜度告警跟。
+    核心项目单项失败即报，其他项目不满 ALERT_FAILED_THRESHOLD 个不告警：零星的 502 下一班会再刷；持续失败的由 Phase 4b 的新鲜度告警跟。
     """
     if failed is None:
         return 2, "没拿到 recipe 列表，这一轮刷新没跑"
     if not failed:
         return 0, ""
     names = ", ".join(failed)
-    if len(failed) >= ALERT_FAILED_THRESHOLD:
+    if ESSENTIAL.intersection(failed) or len(failed) >= ALERT_FAILED_THRESHOLD:
         return 2, f"刷新失败 {len(failed)} 个: {names}"
     return 0, f"刷新失败 {len(failed)} 个（不满 {ALERT_FAILED_THRESHOLD} 个不告警，下一班会再刷）: {names}"
 
@@ -1221,6 +1250,15 @@ def audit_daily_freshness(send_alert=True):
                 continue
             if verdict == "stale":
                 stale.append((f"{name}(weekly, {note})", (now - os.path.getmtime(path)) / 3600))
+                continue
+        observed = status.get(name, {}).get("latest_observation")
+        if name in {"daily_matrix", "daily_basic", "daily_basic_hist"} and observed:
+            try:
+                if datetime.fromisoformat(str(observed)).date() < datetime.fromtimestamp(_floor).date():
+                    stale.append((name+"(observation)", (now - datetime.fromisoformat(str(observed)).timestamp()) / 3600))
+                    continue
+            except ValueError:
+                stale.append((name+"(bad_date)", None))
                 continue
         if os.path.getmtime(path) < _floor:
             stale.append((f"{name}({freq})", (now - os.path.getmtime(path)) / 3600))

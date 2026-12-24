@@ -101,7 +101,8 @@ def test_lifecycle_resolution_and_health_filtering(client, isolated):
         "deprecated_reason: 金十源停更\n"
     )
     (isolated / "daily_20260824.csv").write_text("ts_code,close\n000001.SZ,10\n")
-    (isolated / "moomoo_iv_history.csv").write_text("date,iv\n2026-12-15,20\n")
+    from datetime import date
+    (isolated / "moomoo_iv_history.csv").write_text(f"date,iv\n{date.today()},20\n")
     (isolated / "moomoo_iv_history.yaml").write_text(
         "name: moomoo_iv_history\nsource: agent\nfile: moomoo_iv_history.csv\n"
         "update_freq: daily\nlifecycle: external\nmanual_only: hk43 cron\n"

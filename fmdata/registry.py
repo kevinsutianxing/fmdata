@@ -123,7 +123,11 @@ def scan_csv(path: Path, date_col: str = None) -> dict:
         # 空文件(如只含换行的 failures 清单)不该炸整个 registry 扫描/注册
         return {"rows": 0, "exists": True, "columns": [], "empty": True}
     cols = list(df.columns)
-    full_rows = sum(1 for _ in open(path)) - 1
+    import csv
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.reader(stream)
+        next(reader, None)
+        full_rows = sum(1 for row in reader if row)
 
     result = {"rows": full_rows, "exists": True, "columns": cols}
 

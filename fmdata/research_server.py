@@ -13,7 +13,7 @@ from datetime import date
 from typing import Any
 
 import pandas as pd
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
@@ -275,11 +275,29 @@ def resolve_financial_entity(
 # 无 research key (与 /data 一致的开 localhost 姿态; 不新增暴露面).
 
 
-@app.get("/research/stock/{code}")
+def checked_query(request: Request):
+    # FastAPI normally ignores unknown parameters, even misspelled PIT controls.
+    from inspect import signature
+    valid = set(signature(request.scope["endpoint"]).parameters)
+    args = request.query_params
+    if set(args) - valid or len(args.multi_items()) != len(set(args)):
+        raise HTTPException(422, "unknown or duplicate query parameter")
+
+
+@app.get("/research/actuals/{code}", dependencies=[Depends(checked_query)])
+def financial_actuals(code: str, fields: str | None = None, period: str | None = None,
+                      as_of: str | None = None, mode: str = "research"):
+    """Reported consolidated metrics. Exact fiscal period, no estimate substitution."""
+    from fmdata import actuals
+    return actuals.query(code, actuals.DEFAULT if fields is None else fields, period, as_of, mode)
+
+
+@app.get("/research/stock/{code}", dependencies=[Depends(checked_query)])
 def stock_deep_research(
     code: str,
     sections: str | None = None,
     as_of: str | None = None,
+    mode: str = "research",
 ) -> dict[str, Any]:
     import json
 
@@ -289,12 +307,15 @@ def stock_deep_research(
 
     wanted = [s.strip() for s in sections.split(",") if s.strip()] if sections else None
     unknown = [s for s in (wanted or []) if s not in SECTION_ORDER]
-    if not code.strip().split(".")[0].isdigit():
-        from fmdata.consensus_query import identify, master
-        code = identify(code, master())
-    report = build_stock_report(code, wanted, as_of)
-    if unknown:
-        report["unknown_sections_ignored"] = unknown
+    from fmdata import consensus_query as cq
+    if unknown or (sections is not None and not wanted):
+        cq.bad("无效 sections，请核对支持的模块")
+    if mode != "research" and wanted != ["consensus"]:
+        cq.bad("此模式仅支持 sections=consensus，其他模块没有统一的回测或筛选依据")
+    cutoff = cq.bounds(as_of, None, mode)[1]
+    code = cq.identify(code, cq.master())
+    report = build_stock_report(code, wanted, str(cutoff), mode=mode)
+    report.update(query_mode=mode, usable_for_backtest=False)
     if report.get("status") in {"not_found", "error"}:
         raise HTTPException(status_code=404, detail=report)
 
@@ -308,8 +329,8 @@ def stock_deep_research(
     return json.loads(json.dumps(report, ensure_ascii=False, default=_np_safe))
 
 
-@app.get("/ask")
-@app.get("/research/consensus/ask")
+@app.get("/ask", dependencies=[Depends(checked_query)])
+@app.get("/research/consensus/ask", dependencies=[Depends(checked_query)])
 def ask_fmdata(q: str | None = None, mode: str | None = None, as_of: str | None = None,
                start: str | None = None) -> dict[str, Any]:
     """中文问句，例如「查宁德时代和比亚迪近30天滚动一致预期」。"""
@@ -321,7 +342,7 @@ def ask_fmdata(q: str | None = None, mode: str | None = None, as_of: str | None 
     return ask(q, mode, as_of, start)
 
 
-@app.get("/research/consensus/batch")
+@app.get("/research/consensus/batch", dependencies=[Depends(checked_query)])
 def consensus_batch(codes: str, as_of: str | None = None, start: str | None = None,
                     mode: str = "research") -> dict[str, Any]:
     """股票池一致预期。用逗号分隔名称或股票代码。"""
@@ -329,7 +350,7 @@ def consensus_batch(codes: str, as_of: str | None = None, start: str | None = No
     return basket(codes, as_of, start, mode)
 
 
-@app.get("/research/consensus/{code}/series")
+@app.get("/research/consensus/{code}/series", dependencies=[Depends(checked_query)])
 def consensus_series(code: str, start: str | None = None, end: str | None = None,
                      mode: str = "research") -> dict[str, Any]:
     """指定起止日的逐日 FTTM。默认最近30个自然日。"""
@@ -340,7 +361,7 @@ def consensus_series(code: str, start: str | None = None, end: str | None = None
     return cq.lookup([cq.identify(code, cq.master())], str(cutoff), first, mode)[0]
 
 
-@app.get("/research/consensus/{code}")
+@app.get("/research/consensus/{code}", dependencies=[Depends(checked_query)])
 def stock_consensus(code: str, as_of: str | None = None, mode: str = "research",
                     include_legacy: bool = True) -> dict[str, Any]:
     """A股年度、FTTM 及预期修正，日常查询允许未冻结月份。回测显式用 mode=pit。"""
@@ -351,7 +372,7 @@ def stock_consensus(code: str, as_of: str | None = None, mode: str = "research",
 
 # ── gfclaw COS 数仓查询 (2026-11-15) ──────────────────────────────────
 # 91 表 Parquet 数仓(本地 /data/gfclaw), 与 /data 同姿态: localhost 免 key。
-# PIT: frozen_only=true 只读冻结分区(history/, 回测安全); 当月 current 层
+# PIT: frozen_only=true 只读历史分区，仍需独立验证可得时间与版本。当前月
 # 每日重刷禁入回测终值。清单 /gfclaw/tables, 字段中文含义随字典同步。
 
 
@@ -372,7 +393,7 @@ def gfclaw_tables(table: str | None = None) -> dict[str, Any]:
     }
 
 
-@app.get("/gfclaw/query")
+@app.get("/gfclaw/query", dependencies=[Depends(checked_query)])
 def gfclaw_query(
     table: str,
     start: str | None = None,
@@ -390,7 +411,9 @@ def gfclaw_query(
     if table == "ana_consensus_rolling_daily" and ticker_id:
         from fmdata.consensus_query import identify, master
         ticker_id = identify(ticker_id, master())
-    cols = [c.strip() for c in columns.split(",") if c.strip()] if columns else None
+    if columns is not None and any(not c.strip() for c in columns.split(",")):
+        raise HTTPException(422, "empty column")
+    cols = [c.strip() for c in columns.split(",")] if columns else None
     try:
         result = gfclaw_store.query(
             table, columns=cols, start=start, end=end, ticker_id=ticker_id,

@@ -199,12 +199,33 @@ def run_query(factor_id, trade_date="", ts_code="", store_dir=None, out_csv=None
             xs = xs[xs["ts_code"] == ts_code]
         if xs is None or xs.empty:
             die(f"sw2.{name} 无数据: trade_date={trade_date} ts_code={ts_code or '-'}")
-        out = pd.DataFrame({
-            "factor_name": name,
-            "ts_code": xs["ts_code"],
-            "trade_date": td,
-            "factor_value": xs["value"],
-        })
+        if name in ("CN_ASHARE_ML_VIT", "VIT量价"):
+            # 2026-12-18 fmguard: 'YYYY-MM-M15/ME' 是期型标签不是日期——输出改用数据里
+            # 的实际交易日(与截面同一过滤口径取回), 缺 trade_date 列/映射缺口一律报错,
+            # 绝不把标签或臆测日期写进 trade_date。
+            try:
+                dates = fs.pit_period_dates(
+                    "sw_ml_vit.CN_ASHARE_ML_VIT", query_date,
+                    base_dir=os.path.join(fs.root, "sw_ml_vit"), label="sw_ml_vit")
+            except KeyError as e:
+                die(f"sw2.{name} 无法确定实际交易日: {e}")
+            mapped = xs["ts_code"].map(dates)
+            if mapped.isna().any():
+                die(f"sw2.{name} 部分行缺实际交易日映射, 拒绝以日期标签输出 "
+                    f"trade_date={trade_date}")
+            out = pd.DataFrame({
+                "factor_name": name,
+                "ts_code": xs["ts_code"],
+                "trade_date": mapped.astype(str),
+                "factor_value": xs["value"],
+            })
+        else:
+            out = pd.DataFrame({
+                "factor_name": name,
+                "ts_code": xs["ts_code"],
+                "trade_date": td,
+                "factor_value": xs["value"],
+            })
 
     elif src == "cons":
         # 2026-12-14 B3: 优先 cons7 月度面板 parquet(107 月全窗); cons7 没有该月(如当月周快照
@@ -390,6 +411,12 @@ def run_query(factor_id, trade_date="", ts_code="", store_dir=None, out_csv=None
     if out is None or len(out) == 0:
         die(f"{factor_id} 无数据: trade_date={trade_date} ts_code={ts_code or '-'}")
 
+    if "factor_value" in out:
+        out = out.copy()
+        out["factor_value"] = out["factor_value"].replace(
+            [float("inf"), -float("inf"), "inf", "-inf", "+inf"], float("nan"))
+        if out["factor_value"].isna().all():
+            die("no usable finite factor values")
     lp = Path(lock_path) if lock_path is not None else LOCK_PATH
     lp.parent.mkdir(parents=True, exist_ok=True)
     out_path.parent.mkdir(parents=True, exist_ok=True)
