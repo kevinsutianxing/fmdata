@@ -11,6 +11,7 @@
 | 指定成分日期的权重快照 | `/market/index-weights?index=000300&as_of=20260630` | 返回不晚于截止日的最新整期。成分日期不能证明当日已发布，不可直接用作 PIT 证据 |
 | 宁德时代半年报 | `/research/actuals/300750?period=20260630&fields=revenue,total_revenue,n_income_attr_p,basic_eps` | 区分营业收入 revenue 和营业总收入 total_revenue。核对 period、basis、missing_fields，采用 recommended_value |
 | 滚动一致预期 | `/research/consensus/300750` | 检查 fttm.as_of、fallback_days、来源和缺项。最新可用日可能早于请求日 |
+| 最近 N 根日线及成交量 | `/market/stock-daily?code=300750&days=200` | days 为正整数，先筛日期再取最近 N 根，最后按 order 排序。上市不足 N 根返回实际条数，省略 days 保持原查询范围。vol 单位手，amount 单位千元 |
 | 不复权日线 | `/market/stock-daily?code=300750&start_date=20260105&end_date=20260630&source=tushare&adjust=none` | 切换 source=akshare 仍为不复权。显式指定 akshare 可选 qfq、hfq。成交量 vol 单位为手，成交额 amount 单位为千元 |
 | 市场情绪和择时 | `/data/sw_market_sentiment`、`/data/sw_sentiment_timing_daily`、`/data/sw_sentiment_timing_weekly` | 市场时间序列按 trade_date 和列名读取，避免当成个股截面 |
 
