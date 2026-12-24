@@ -7,7 +7,7 @@ import os
 import re
 import subprocess
 import sys
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -192,6 +192,32 @@ def fetch(state, result, day, now):
     return result, ""
 
 
+def closing(state, day):
+    """One last look at the day before this slot's, if it was still being waited for.
+
+    Returns that day when it never arrived, so it is said once instead of being
+    dropped silently as soon as the next day's data turns up."""
+    prior = state.get("waiting")
+    previous = (state.get("stats") or {}).get("day")
+    if not prior or previous in (None, str(day)):
+        return None
+    last = collect(date.fromisoformat(previous), [])
+    if "checker" in last["issues"]:
+        return None                     # could not tell: claim nothing about that day
+    state.pop("waiting", None)
+    if not missing(last):
+        return None
+    if send(
+        "【通知】"
+        + previous
+        + " 一致预期这一期到最后也没出（上游缺了这一期）。巡检从现在起看 "
+        + str(day)
+        + "，不再跟它。"
+    ):
+        state.setdefault("unresolved", []).append(previous)
+    return previous
+
+
 def transition(state, result, now, notify):
     issues = result["issues"]
     stats = result["stats"]
@@ -308,12 +334,13 @@ def run(now, live=False, force=False):
             result["issues"]["report_reference"] = (
                 "研报交叉复核更新失败，请检查研报文件与缓存"
             )
+    unresolved = closing(state, day)
     state["partition_identity"] = stamp_key
     # Upstream publishes this table any time from 18:00 to the next morning.
     result, waiting = fetch(state, result, day, now)
     if waiting and name == "consensus-morning" and now.hour >= 12:
         result["issues"] = {"release_deadline": f"{day} 滚动一致预期截至次日中午仍未到达，查询请检查回退日期"}
-        state.pop("waiting", None)
+        # Keep the pending day for the final cross-day check.
         waiting = None
     if waiting:
         state.update(checked_at=now.isoformat(), stats=result["stats"], issues=result["issues"])
@@ -342,6 +369,7 @@ def run(now, live=False, force=False):
         f"原表核对 {stats.get('checked', 0)} 项，线上核对 {stats.get('api_fields', 0)} 项，"
         f"异常 {len(state['issues'])} 项"
         + (f"，{waiting}" if waiting else "")
+        + (f"，{unresolved} 那一期到最后也没出" if unresolved else "")
         + ("，通知失败" if state.get("delivery_failed") and not waiting else "")
     )
     write(LOG / f"{name}-{stamp:%Y%m%d-%H%M%S}.log", line + "\n")

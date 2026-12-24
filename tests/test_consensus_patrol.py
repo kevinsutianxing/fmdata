@@ -409,3 +409,54 @@ def test_overdue_release_needs_attention(monkeypatch, tmp_path):
     sent, _ = wire(monkeypatch, tmp_path, [gap()], [{"status":"synced"}])
     assert runner.run(NOW+timedelta(hours=13), True) == 1
     assert len(sent)==1 and "需处理" in sent[0]
+
+
+def test_a_day_that_never_arrives_is_said_once(monkeypatch, tmp_path):
+    # 12-22 is still awaited at 07:40 on 12-23; by 23:25 the slot has moved on to 12-23.
+    am, night = NOW + timedelta(hours=8, minutes=15), NOW + timedelta(days=1)
+    later = {"stats": stats(day="2026-12-23"), "issues": {}}
+    sent, syncs = wire(monkeypatch, tmp_path, [gap(), later, gap(), later], [{"status": "synced"}])
+    (tmp_path / "status.json").write_text(json.dumps({"delivered": gap()["issues"]}))
+    assert runner.run(am, True) == 0 and len(sent) == 1
+    assert runner.run(night, True) == 0
+    assert len(sent) == 3
+    assert sent[1].startswith("【通知】2026-12-22") and "到最后也没出" in sent[1]
+    assert sent[2].startswith("【已恢复】2026-12-23")
+    state = json.loads((tmp_path / "status.json").read_text())
+    assert "waiting" not in state and state["unresolved"] == ["2026-12-22"]
+    log = (tmp_path / "consensus-patrol-20261223-232500.log").read_text()
+    assert log.startswith("通过 2026-12-23") and "2026-12-22 那一期到最后也没出" in log
+    assert runner.run(night + timedelta(minutes=15), True) == 0 and len(sent) == 3
+
+
+def test_no_last_look_when_the_previous_day_arrived(monkeypatch, tmp_path):
+    am, night = NOW + timedelta(hours=8, minutes=15), NOW + timedelta(days=1)
+    later = {"stats": stats(day="2026-12-23"), "issues": {}}
+    # Three answers only: a fourth audit would be the look back at 12-22.
+    sent, syncs = wire(monkeypatch, tmp_path, [gap(), OK, later], [{"status": "synced"}])
+    assert runner.run(am, True) == 0
+    assert runner.run(am + timedelta(minutes=15), True) == 0
+    assert "waiting" not in json.loads((tmp_path / "status.json").read_text())
+    assert runner.run(night, True) == 0
+    assert "到最后也没出" not in "".join(sent)
+    assert "unresolved" not in json.loads((tmp_path / "status.json").read_text())
+
+
+def test_two_missing_days_are_reported_when_the_slot_moves_on(monkeypatch, tmp_path):
+    am, night = NOW + timedelta(hours=8, minutes=15), NOW + timedelta(days=1)
+    both = gap(day="2026-12-23", prev_coverage=0)
+    sent, syncs = wire(monkeypatch, tmp_path, [gap(), both, gap(), both], [{"status": "synced"}])
+    assert runner.run(am, True) == 0 and len(sent) == 1
+    assert runner.run(night, True) == 1
+    assert len(sent) == 3 and sent[1].startswith("【通知】2026-12-22")
+    assert sent[2].startswith("【需处理】2026-12-23") and "连续两天没有滚动数据" in sent[2]
+
+
+def test_noon_alert_does_not_cancel_final_cross_day_check(monkeypatch, tmp_path):
+    noon, night = NOW + timedelta(hours=13), NOW + timedelta(days=1)
+    later = {"stats": stats(day=str(night.date())), "issues": {}}
+    sent, _ = wire(monkeypatch, tmp_path, [gap(), later, gap()], [{"status": "synced"}])
+    assert runner.run(noon, True) == 1
+    assert runner.run(night, True) == 0
+    assert json.loads((tmp_path / "status.json").read_text())["unresolved"] == [str(DAY)]
+    assert sum("到最后也没出" in msg for msg in sent) == 1
