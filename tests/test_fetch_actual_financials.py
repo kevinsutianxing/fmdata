@@ -536,3 +536,93 @@ def test_reused_bj_codes_and_equal_count_key_loss(tmp_path, monkeypatch):
     Stub.code="920001"
     af.main(out,now)
     assert json.loads(review.read_text())["pending"] is False
+
+
+def test_reviewed_history_is_scoped_and_reversible(monkeypatch, tmp_path):
+    import json
+    import hashlib
+    import gzip
+    from scripts.spot_policy import review_items
+    from types import SimpleNamespace
+    import csv
+
+    file = tmp_path / "fundamentals/data.csv"
+    universe = tmp_path / "reference/stock_list.csv"
+    universe.parent.mkdir()
+    universe.write_text("symbol,ts_code\n" + "".join(
+        f"{i:06},{i:06}.SZ\n" for i in range(1, 5001)))
+    now = datetime(2026, 12, 25, 3, 15)
+    periods = ("20251231", "20260630")
+    other = dict(ROW, SECURITY_CODE="830001", SECURITY_NAME_ABBR="fixture")
+    class Stub:
+        remove = False
+        lose_listed = False
+        duplicate = False
+        def whole_period(self, period):
+            rows = [] if self.lose_listed else [dict(ROW, BPS=15 if self.remove else 12)]
+            if period in periods and not self.remove:
+                rows.append(other)
+            if self.duplicate:
+                rows += rows
+            return rows
+
+    monkeypatch.setattr(af, "Fetcher", Stub)
+    af.main(file, now)
+    old = file.read_bytes()
+    digest = hashlib.sha256(old).hexdigest()
+    Stub.remove = True
+    report = file.with_suffix(".review.json")
+    with pytest.raises(af.FetchFailed, match="missing=2"):
+        af.main(file, now)
+    assert file.read_bytes() == old
+    failure = json.loads(report.read_text())
+    assert [p["period"] for p in failure["problems"]] == list(periods)
+    checker = SimpleNamespace(Item=lambda *args: args)
+    assert all(p in review_items(checker, "demo", [], failure)[0][-1] for p in periods)
+    root = af.review_root(file)
+    root.mkdir()
+    approval = dict(periods={p: {"830001": "fixture"} for p in periods},
+                    reviewed_at="2026-12-25", reason="test", snapshot_sha256=digest)
+    def approve(data):
+        af.record_review(root / "approved.json", data)
+    for bad in [dict(approval, snapshot_sha256="unknown"),
+                dict(approval, periods={periods[0]: {"830001":"fixture"}}),
+                dict(approval, periods={p: {"830001":"wrong"} for p in periods})]:
+        approve(bad)
+        with pytest.raises(af.FetchFailed):
+            af.main(file, now)
+        assert file.read_bytes() == old
+    approve(approval)
+    af.main(file, now)
+    assert gzip.decompress((root / "history" / (digest + ".csv.gz")).read_bytes()) == old
+    rows = list(csv.DictReader(file.open()))
+    assert len(rows) == 6
+    assert all(float(r["BPS"]) == (12 if r["SECURITY_CODE"] == "830001" else 15) for r in rows)
+    status = json.loads(report.read_text())
+    assert status["pending"] is False
+    assert review_items(checker, "demo", rows, status) == []
+    assert review_items(checker, "demo", rows, {"pending":False})
+    af.main(file, now)
+    active = file.read_bytes()
+    original = universe.read_text()
+    for bad in ["symbol,ts_code\n", original + "830001,830001.BJ\n"]:
+        universe.write_text(bad)
+        with pytest.raises(af.FetchFailed):
+            af.main(file, now)
+        assert file.read_bytes() == active
+    universe.write_text(original)
+    Stub.lose_listed = True
+    with pytest.raises(af.FetchFailed):
+        af.main(file, now)
+    Stub.lose_listed = False
+    Stub.duplicate = True
+    with pytest.raises(af.FetchFailed):
+        af.main(file, now)
+    assert file.read_bytes() == active
+    Stub.duplicate = False
+    Stub.remove = False
+    af.main(file, now)
+    assert all(r["UPSTREAM_STATUS"] == "reported" for r in csv.DictReader(file.open()))
+    Stub.remove = True
+    with pytest.raises(af.FetchFailed):
+        af.main(file, now)  # the old approval does not grant a second withdrawal
