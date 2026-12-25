@@ -17,6 +17,9 @@
   全部复用也重写一遍，保修改时间给治理 Phase 4b 审计。
 """
 import argparse
+import csv
+import gzip
+import hashlib
 import fcntl
 import json
 import tempfile
@@ -288,6 +291,70 @@ def record_review(path, data):
     os.replace(stream.name, path)
 
 
+RETAINED = "retained_history"
+
+
+def review_root(out):
+    # Never let a trial export read or write the production approval ledger.
+    if Path(out).resolve() == Path(OUT).resolve():
+        return Path.home() / ".local/state/fmdata-financials"
+    return Path(out).parent / ".financial-review"
+
+
+def reviewed_history(out, period, prior, lost, baseline):
+    """Approval preserves the row. It never permits dropping or fabricating it."""
+    path = review_root(out) / "approved.json"
+    if not path.is_file() or path.is_symlink():
+        return set()
+    st = path.stat()
+    if st.st_uid != os.getuid() or st.st_mode & 0o077:
+        return set()
+    approval = json.loads(path.read_text())
+    if not approval.get("reviewed_at") or not approval.get("reason"):
+        return set()
+    names = approval["periods"].get(period, {})
+    eligible = set(lost).intersection(names)
+    if not eligible:
+        return set()
+    universe = Path(out).resolve().parents[1] / "reference/stock_list.csv"
+    if (not universe.is_file() or universe.is_symlink()
+            or not 0 <= time.time() - universe.stat().st_mtime <= 7 * 86400):
+        return set()
+    with universe.open(encoding="utf-8-sig", newline="") as f:
+        listed = set()
+        for row in csv.DictReader(f, strict=True):
+            code = row["symbol"]
+            if not (len(code) == 6 and code.isdigit() and row["ts_code"].split(".")[0] == code):
+                return set()
+            listed.add(code)
+    if len(listed) < 5000:
+        return set()
+    result = set()
+    for row in prior[prior.SECURITY_CODE.isin(eligible)].to_dict("records"):
+        code = row["SECURITY_CODE"]
+        if (code not in listed and code.startswith(("83", "87"))
+                and names[code] == row["SECURITY_NAME_ABBR"]
+                and (approval["snapshot_sha256"] == baseline
+                     or row.get("UPSTREAM_STATUS") == RETAINED)):
+            result.add(code)
+    return result
+
+
+def preserve_snapshot(out, digest):
+    root = review_root(out) / "history"
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    target = root / (digest + ".csv.gz")
+    if not target.exists():
+        raw = Path(out).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != digest:
+            raise FetchFailed("snapshot changed before archive")
+        with tempfile.NamedTemporaryFile(dir=root, delete=False) as f:
+            f.write(gzip.compress(raw, compresslevel=3))
+        os.replace(f.name, target)
+    if hashlib.sha256(gzip.decompress(target.read_bytes())).hexdigest() != digest:
+        raise FetchFailed("invalid history archive")
+
+
 def main(out=OUT, now=None, force_full=False):
     # Serialize writers across governance, scheduled repair and manual re-fetch.
     # No lock file in the data catalog. Readers see only atomic replacements.
@@ -323,6 +390,14 @@ def refresh(out, now, force_full):
     previous = read_existing(out)
     if original is not None and previous is None:
         raise FetchFailed("current snapshot unreadable, refusing to overwrite")
+    baseline = hashlib.sha256(Path(out).read_bytes()).hexdigest() if original else None
+    if previous and any(
+        part.SECURITY_CODE.duplicated().any() or part.SECURITY_CODE.isna().any()
+        for part in previous.values()
+    ):
+        raise FetchFailed("invalid local financial keys, refusing to overwrite")
+    flagged = previous and any("UPSTREAM_STATUS" in part for part in previous.values())
+    problems, retained = [], {}
     existing = None if (force_full or sunday or local_time.hour == 3) else previous
     fetcher = Fetcher()
     # 老式假取页器（只有 whole_period，比如测试里的 FakeFetcher）零影响：没有 fetch_or_reuse 就一律整期翻
@@ -330,6 +405,9 @@ def refresh(out, now, force_full):
     frames, reused = {}, {}
     for period in periods:
         local_df = existing.get(period) if can_reuse else None
+        if local_df is not None and "UPSTREAM_STATUS" in local_df:
+            if local_df["UPSTREAM_STATUS"].eq(RETAINED).any():
+                local_df = None  # Local count includes history. Never reuse a stale approval.
         if local_df is not None:
             try:
                 df, rows, mode = fetcher.fetch_or_reuse(period, local_df)
@@ -349,14 +427,19 @@ def refresh(out, now, force_full):
                 codes = [str(r.get("SECURITY_CODE", "")).zfill(6) for r in rows]
                 invalid = any(not str(r.get("SECURITY_CODE", "")).isdigit() or len(c) != 6
                               for r, c in zip(rows, codes))
-                missing = len(expected - set(codes))
+                lost = expected - set(codes)
                 duplicates = len(codes) - len(set(codes))
-                if not (missing or duplicates or invalid):
+                approved = set()
+                if lost and not invalid and not duplicates and rows:
+                    approved = reviewed_history(out, period, previous[period], lost, baseline)
+                if not (lost - approved or duplicates or invalid):
+                    if approved:
+                        retained[period] = sorted(approved)
                     break
                 if attempt:
-                    record_review(pending, dict(period=period, removed=sorted(expected-set(codes)),
-                                  duplicates=duplicates, invalid=bool(invalid), pending=True))
-                    raise FetchFailed(f"{period} missing={missing} duplicate={duplicates} invalid={int(invalid)}; previous snapshot retained")
+                    problems.append(dict(period=period, removed=sorted(lost - approved),
+                                         duplicates=duplicates, invalid=bool(invalid)))
+                    break
                 rows = fetcher.whole_period(period)
         if mode == "reused":
             reused[period] = df.copy()
@@ -365,6 +448,11 @@ def refresh(out, now, force_full):
             if rows:
                 frames[period] = rows
             print(f"  Fetched {period}: {len(rows)} rows")
+    if problems:
+        record_review(pending, dict(**problems[0], problems=problems, pending=True,
+                                    snapshot_sha256=baseline))
+        missing = sum(len(x["removed"]) for x in problems)
+        raise FetchFailed(f"{len(problems)} periods failed, missing={missing}; previous snapshot retained")
     if not frames and not reused:
         print("ERROR: No data fetched")
         return 1
@@ -374,15 +462,32 @@ def refresh(out, now, force_full):
         for period, part in mapped.groupby("REPORTDATE", sort=True):
             by_period[str(period)] = part.reset_index(drop=True)
     by_period.update(reused)
+    history = []
+    for period, codes in retained.items():
+        old = previous[period]
+        rows = old.loc[old.SECURITY_CODE.isin(codes), OUT_COLUMNS].copy()
+        if len(rows) != len(codes):
+            raise FetchFailed("ambiguous history key")
+        history.append(rows)
     combined = pd.concat([by_period[p] for p in sorted(by_period)], ignore_index=True)
     final = combined.reindex(columns=OUT_COLUMNS).drop_duplicates(
         subset=['SECURITY_CODE', 'REPORTDATE'], keep='last')
     final["SECUCODE"] = final["SECURITY_CODE"].map(make_secucode)
+    if retained or flagged:
+        final = final.copy()
+        final["UPSTREAM_STATUS"] = "reported"
+        for part in history:
+            part["UPSTREAM_STATUS"] = RETAINED
+        final = pd.concat([final, *history], ignore_index=True)
+        if final.duplicated(["REPORTDATE", "SECURITY_CODE"]).any():
+            raise FetchFailed("duplicate retained key")
+    if original and (retained or flagged or pending.exists()):
+        preserve_snapshot(out, baseline)
     if identity() != original:
         raise FetchFailed("concurrent update, retry with fresh baseline")
     write_atomic(final, out)             # 全部复用也重写一遍：治理 Phase 4b 按修改时间审计
-    if pending.exists() and force_full:
-        record_review(pending, dict(pending=False))
+    if pending.exists() or retained or flagged:
+        record_review(pending, dict(pending=False, retained=retained, previous_sha256=baseline))
     print(f"Saved {len(final)} rows to {out}")
     return 0
 

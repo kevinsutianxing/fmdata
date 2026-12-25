@@ -25,6 +25,30 @@ def financial_keys(rows):
     return {p: sorted(codes) for p, codes in keys.items()}
 
 
+def review_items(c, name, rows, review):
+    """No waiver for lost local keys. A reviewed key must still exist and be labelled."""
+    findings = []
+    if review is not None and review.get("pending", True):
+        problems = review.get("problems") or [review]
+        detail = "，".join(
+            f"{p.get('period', '?')} 缺 {len(p.get('removed', []))}、重复 {p.get('duplicates', 0)}"
+            + ("、主键无效" if p.get("invalid") else "")
+            for p in problems
+        )
+        findings.append(c.Item(name, "待核验", "FAIL", f"上游复查异常，{detail}。保留上次快照"))
+        return findings
+    expected = {(period, code) for period, codes in (review or {}).get("retained", {}).items()
+                for code in codes}
+    actual = {(r["REPORTDATE"], r["SECURITY_CODE"]) for r in rows
+              if r.get("UPSTREAM_STATUS") == "retained_history"}
+    if expected != actual or any(
+        "UPSTREAM_STATUS" in r and r["UPSTREAM_STATUS"] not in {"reported", "retained_history"}
+        for r in rows
+    ):
+        findings.append(c.Item(name, "历史留存", "FAIL", "历史标记与审核记录不一致，保留上次基准"))
+    return findings
+
+
 def key_delta(before, after):
     removed = {}
     for period, old in before.items():
@@ -81,19 +105,10 @@ def run(checker, now=None, retry=None):
         if name == c.FIN:
             try:
                 pending = (Path(c.STORE) / c.REL[name]).with_suffix(".review.json")
-                if pending.exists():
-                    review = json.loads(pending.read_text())
-                    if review.get("pending", True):
-                        items.append(
-                            c.Item(
-                                name,
-                                "待核验",
-                                "FAIL",
-                                f"上游 {review.get('period', '')} 复查仍异常，减少 {len(review.get('removed', []))} 个代码，"
-                                f"重复 {review.get('duplicates', 0)} 行。当前保留上次快照",
-                            )
-                        )
-                keys = financial_keys(c.read_rows(name) or [])
+                review = json.loads(pending.read_text()) if pending.exists() else None
+                rows = list(c.read_rows(name) or [])
+                keys = financial_keys(rows)
+                items.extend(review_items(c, name, rows, review))
                 losses = key_delta(state.get("fin_keys", {}), keys)
                 for period, lost in losses.items():
                     items.append(

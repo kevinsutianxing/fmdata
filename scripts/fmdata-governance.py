@@ -734,6 +734,52 @@ def morning_owned(home, now):
                     "usd_index","us_10y_treasury","vix"}
 
 
+PREOPEN_LATEST = frozenset({
+    "daily_basic", "daily_basic_hist", "daily_matrix",
+    "lhb_daily", "limit_list_d", "stock_moneyflow_daily",
+})
+
+
+def preopen_current(name, result, force=False, now=None):
+    """Only the scheduled early batch may accept a verified no-op."""
+    if (force or name not in PREOPEN_LATEST or not isinstance(result, dict)
+            or result.get("status") != "empty" or "error" in result
+            or result.get("rows", 0) != 0):
+        return None
+    try:
+        import yaml
+        now = now or datetime.now(ZoneInfo("Asia/Shanghai"))
+        if not 3 <= now.hour < 6 or not trade_calendar.available():
+            return None
+        last = trade_calendar.last_closed_session("A_SHARE", now)
+        if not last or last >= now.date().isoformat():
+            return None
+        expected = datetime.strptime(last, "%Y-%m-%d").strftime("%Y%m%d")
+        store = Path(HOME) / "fmdata" / "store"
+        recipe = yaml.safe_load((store / "recipes" / (name + ".yaml")).read_text())
+        if recipe["source"] != "tushare" or recipe["fetch"]["params"]["trade_date"] != "latest":
+            return None
+        path = store / "market" / (name + ".csv")
+        if path.is_symlink() or not path.is_file():
+            return None
+        with path.open(encoding="utf-8-sig", newline="") as f:
+            reader = csv.DictReader(f, strict=True)
+            dates = set()
+            for row in reader:
+                day = row["trade_date"]
+                if not day or len(day) != 8 or not day.isdigit() or None in row.values():
+                    return None
+                dates.add(day)
+            if name != "daily_basic_hist" and len(dates) != 1:
+                return None
+            if dates and max(dates) == expected:
+                return last
+    except Exception:
+        # A failed verification must take the usual retry and alarm path.
+        return None
+    return None
+
+
 def refresh_recipes(force=False):
     """刷新需要更新的 recipe（按 update_freq 分频，避免 weekly/monthly 每夜重复重抓）
 
@@ -759,6 +805,7 @@ def refresh_recipes(force=False):
     log(f"  今日: {today} (weekday={weekday}, dom={dom})")
 
     refreshed = 0
+    no_new = 0
     failed = 0
     failed_names = []   # 带出失败的配方名：退出码和 20:52 的告警都靠它
     skipped_freq = 0   # 因频率未到而跳过（非 daily，且不在其时间窗口内）
@@ -815,6 +862,9 @@ def refresh_recipes(force=False):
 
         for attempt in range(2):
             result = curl_json(f"{FMDATA_URL}/fetch/{name}", method="POST", timeout=FETCH_HTTP_TIMEOUT)
+            observed = preopen_current(name, result, force)
+            if observed:
+                break
             if not isinstance(result,dict) or (
                 "error" not in result and (
                     result.get("status") not in (None, "ok", "unchanged")
@@ -827,6 +877,10 @@ def refresh_recipes(force=False):
                 break
             if not attempt:
                 time.sleep(5)
+        if observed:
+            no_new += 1
+            log(f"  尚无新数据 {name}，已核对最近收盘日 {observed}")
+            continue
         if "error" in result:
             log(f"  ❌ {name}: {result['error']}", "WARN")
             failed += 1
@@ -839,7 +893,7 @@ def refresh_recipes(force=False):
 
     log(f"  刷新完成: {refreshed} OK, {failed} failed, {skipped_freq} 跳过(频率未到), "
         f"{skipped_external} 跳过(专属cron维护), {skipped_closed} 跳过(A股休市), "
-        f"{skipped_static} 跳过(static/退役)")
+        f"{skipped_static} 跳过(static/退役), {no_new} 盘前已核对")
     return failed_names
 
 

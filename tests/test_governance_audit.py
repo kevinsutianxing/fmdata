@@ -384,3 +384,45 @@ def test_critical_and_receipts(gov,tmp_path):
     assert gov.morning_owned(tmp_path,early)=={"sp500","fred_risk_series"}
     assert not gov.morning_owned(tmp_path,early.replace(hour=19))
     assert not gov.morning_owned(tmp_path,early.replace(day=23))
+
+
+def test_preopen_actual_close_only(gov, monkeypatch, tmp_path):
+    monkeypatch.setattr(gov, "HOME", str(tmp_path))
+    monkeypatch.setattr(gov, "trade_calendar", SimpleNamespace(
+        available=lambda: True, last_closed_session=lambda m, t: "2026-12-24"))
+    root = tmp_path / "fmdata/store"
+    (root / "market").mkdir(parents=True)
+    (root / "recipes").mkdir()
+    now = datetime(2026, 12, 25, 3, 15)
+    empty = {"status": "empty"}
+    assert len(gov.PREOPEN_LATEST) == 6
+    for ds in gov.PREOPEN_LATEST:
+        yaml = root / "recipes" / (ds + ".yaml")
+        yaml.write_text("source: tushare\nfetch:\n  params:\n    trade_date: latest\n")
+        path = root / "market" / (ds + ".csv")
+        for bad in ("", "20261223", "20261225", "oops"):
+            path.write_text("trade_date\n" + bad + "\n")
+            assert not gov.preopen_current(ds, empty, now=now)
+        path.write_text("trade_date\n20261224\n" + ("20261223\n" if ds == "daily_basic_hist" else ""))
+        assert gov.preopen_current(ds, empty, now=now) == "2026-12-24"
+        assert not gov.preopen_current(ds, empty, True, now)
+        assert not gov.preopen_current(ds, empty, now=now.replace(hour=19))
+        assert not gov.preopen_current(ds, dict(empty, error="timeout"), now=now)
+        yaml.write_text("source: tushare\nfetch: {}\n")
+        assert not gov.preopen_current(ds, empty, now=now)
+    assert not gov.preopen_current("actual_financials", empty, now=now)
+
+
+def test_empty_governance_verdict(gov, monkeypatch):
+    monkeypatch.setattr(gov, "get_fmdata_recipes", lambda: {
+        name: {"source": "tushare", "update_freq": "daily"} for name in gov.PREOPEN_LATEST})
+    monkeypatch.setattr(gov, "audit_agent_recipe_registration", lambda *_: None)
+    monkeypatch.setattr(gov, "_a_share_no_new_session", lambda: False)
+    monkeypatch.setattr(gov, "_recipe_retired", lambda name: False)
+    monkeypatch.setattr(gov, "_recipe_external_or_manual", lambda name: False)
+    monkeypatch.setattr(gov.time, "sleep", lambda _: None)
+    monkeypatch.setattr(gov, "curl_json", lambda *a, **kw: {"status": "empty"})
+    monkeypatch.setattr(gov, "preopen_current", lambda *a: "2026-12-24")
+    assert gov.refresh_recipes() == []
+    monkeypatch.setattr(gov, "preopen_current", lambda *a: None)
+    assert set(gov.refresh_recipes()) == gov.PREOPEN_LATEST
