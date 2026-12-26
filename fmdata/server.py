@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, Query, Request, HTTPException
+from fastapi import FastAPI, Query, Request, Response, HTTPException
 from fastapi.responses import JSONResponse
 
 from fmdata import config
@@ -861,7 +861,7 @@ def health_data(
 
 @app.get("/data/{name}")
 def get_dataset_data(
-    name: str, request: Request,
+    name: str, request: Request, response: Response,
     code: Optional[str] = None, symbol: Optional[str] = None, ts_code: Optional[str] = None,
     source: Optional[str] = None, date_from: Optional[str] = None, date_to: Optional[str] = None,
     columns: Optional[str] = None, start: Optional[str] = None, end: Optional[str] = None,
@@ -945,19 +945,35 @@ def get_dataset_data(
             df = scan(file_path, *args)
         if name == "actual_financials" and "SECUCODE" in df:
             df["SECUCODE"] = df["SECUCODE"].str.replace(r"^(92[0-9]{4})[.]SZ$", r"\1.BJ", regex=True)
-        if format == "csv":
-            from fastapi.responses import Response
-            return Response(df.to_csv(index=False), media_type="text/csv")
         from fmdata.lifecycle import resolve_lifecycle
         recipe_obj = load_recipe(name)
         lc = resolve_lifecycle(name, ds, recipe_obj)
-        extra_meta = None
+        lc_headers: dict[str, str] = {}
+        if lc["lifecycle"] == "deprecated":
+            lc_headers["Deprecation"] = "true"
+            lc_headers["X-Dataset-Lifecycle"] = "deprecated"
+            if lc.get("replaced_by"):
+                lc_headers["X-Dataset-Replaced-By"] = str(lc["replaced_by"])
+        elif lc["lifecycle"] in ("archived", "frozen"):
+            lc_headers["X-Dataset-Lifecycle"] = lc["lifecycle"]
+            if lc.get("replaced_by"):
+                lc_headers["X-Dataset-Replaced-By"] = str(lc["replaced_by"])
+        if format == "csv":
+            return Response(df.to_csv(index=False), media_type="text/csv", headers=lc_headers)
+        extra_meta: dict = {}
         if name in ("index_weight_000300_full","index_weight_000905_full","index_weight_000852_full"):
-            extra_meta = dict(selection="file_head" if limit else "file_tail" if tail else "raw",
+            extra_meta.update(selection="file_head" if limit else "file_tail" if tail else "raw",
                               latest_endpoint="/market/index-weights?index="+name.split("_")[2])
         if lc["lifecycle"] in ("deprecated", "archived", "frozen") or lc.get("replaced_by"):
-            extra_meta = {"dataset_meta": lc}
-        return _df_to_json(df, extra_meta=extra_meta, allow_oversize=full)
+            extra_meta["dataset_meta"] = lc
+        out = _df_to_json(df, extra_meta=extra_meta or None, allow_oversize=full)
+        if isinstance(out, JSONResponse):
+            for hk, hv in lc_headers.items():
+                out.headers[hk] = hv
+            return out
+        for hk, hv in lc_headers.items():
+            response.headers[hk] = hv
+        return out
     except HTTPException:
         raise
     except Exception:
@@ -1109,8 +1125,20 @@ def validate_codes(
     has_error = False
 
     for code in code_list:
-        ts_code = code if "." in code else (f"{code}.SZ" if code.startswith(("0", "3")) else f"{code}.BJ" if code.startswith(("4", "8", "92")) else f"{code}.SH")
-        pure = code.split(".")[0]
+        raw = code.strip().upper()
+        if "." in raw:
+            ts_code = raw
+        elif raw.isdigit() and len(raw) == 6:
+            ts_code = (
+                f"{raw}.SZ" if raw.startswith(("0", "3"))
+                else f"{raw}.BJ" if raw.startswith(("4", "8", "92"))
+                else f"{raw}.SH"
+            )
+        else:
+            results.append({"code": raw, "name": None, "status": "fail", "error": f"无效A股代码格式: {raw}"})
+            has_error = True
+            continue
+        pure = ts_code.split(".")[0]
         stock_name = stock_map.get(ts_code, "")
 
         if stock_name:
@@ -1256,9 +1284,29 @@ def get_tech_indicators():
 
 
 @app.get("/market/fundamentals")
-def get_fundamentals(period: Optional[str] = Query(None)):
+def get_fundamentals(
+    request: Request,
+    period: Optional[str] = Query(None),
+    code: Optional[str] = Query(None),
+    ts_code: Optional[str] = Query(None),
+):
     from fmdata.market import stock_fina
-    return _df_to_json(stock_fina(period))
+    check_market_params(request, {"period", "code", "ts_code"})
+    if code is not None and ts_code is not None:
+        raise HTTPException(422, "choose code or ts_code")
+    target = ts_code if ts_code is not None else code
+    df = stock_fina(period)
+    if target is not None:
+        wanted = target.strip().upper()
+        if not wanted:
+            raise HTTPException(422, "empty code")
+        if df is not None and not df.empty and "ts_code" in df.columns:
+            vals = df["ts_code"].astype(str).str.strip().str.upper()
+            if len(wanted) == 6 and wanted.isdigit():
+                df = df[vals.str.replace(r"\..*$", "", regex=True).str.zfill(6) == wanted]
+            else:
+                df = df[vals == wanted]
+    return _df_to_json(df)
 
 
 @app.get("/market/fundamentals-extended")

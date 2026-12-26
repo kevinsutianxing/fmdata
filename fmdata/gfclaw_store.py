@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -41,12 +42,26 @@ def _current_month() -> str:
     return dt.date.today().strftime("%Y-%m")
 
 
+_DICT_CACHE_LOCK = threading.Lock()
+_DICT_CACHE: tuple[Path, tuple[int, int, int, int], pd.DataFrame] | None = None
+
+
 def _dict_df() -> pd.DataFrame:
-    if not DICT_SNAPSHOT.exists():
+    global _DICT_CACHE
+    path = DICT_SNAPSHOT
+    if not path.exists():
         raise FileNotFoundError(
-            f"gfclaw 字典快照缺失: {DICT_SNAPSHOT}（先跑 /data/gfclaw/scripts/sync_from_cos.py）"
+            f"gfclaw 字典快照缺失: {path}（先跑 /data/gfclaw/scripts/sync_from_cos.py）"
         )
-    return pd.read_parquet(DICT_SNAPSHOT)
+    st = path.stat()
+    sig = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+    with _DICT_CACHE_LOCK:
+        if _DICT_CACHE is not None and _DICT_CACHE[0] == path and _DICT_CACHE[1] == sig:
+            return _DICT_CACHE[2]
+    df = pd.read_parquet(path)
+    with _DICT_CACHE_LOCK:
+        _DICT_CACHE = (path, sig, df)
+    return df
 
 
 def table_names() -> list[str]:

@@ -309,7 +309,14 @@ def stock_deep_research(
     unknown = [s for s in (wanted or []) if s not in SECTION_ORDER]
     from fmdata import consensus_query as cq
     if unknown or (sections is not None and not wanted):
-        cq.bad("无效 sections，请核对支持的模块")
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "invalid_sections",
+                "unknown": unknown,
+                "allowed": list(SECTION_ORDER),
+            },
+        )
     if mode != "research" and wanted != ["consensus"]:
         cq.bad("此模式仅支持 sections=consensus，其他模块没有统一的回测或筛选依据")
     cutoff = cq.bounds(as_of, None, mode)[1]
@@ -429,3 +436,41 @@ def gfclaw_query(
 # Preserve all existing fmdata routes. Research routes are registered first so
 # the root mount cannot shadow them.
 app.mount("/", legacy_app)
+
+
+def custom_openapi() -> dict[str, Any]:
+    if app.openapi_schema:
+        return app.openapi_schema
+    from fastapi.openapi.utils import get_openapi
+
+    schema = get_openapi(
+        title=app.title,
+        version=app.version,
+        description=app.description,
+        routes=app.routes,
+    )
+    legacy_schema = legacy_app.openapi()
+    merged_paths = {
+        p: dict(methods) if isinstance(methods, dict) else methods
+        for p, methods in legacy_schema.get("paths", {}).items()
+    }
+    for p, methods in schema.get("paths", {}).items():
+        if p in merged_paths and isinstance(merged_paths[p], dict) and isinstance(methods, dict):
+            merged_paths[p].update(methods)
+        else:
+            merged_paths[p] = methods
+    schema["paths"] = merged_paths
+
+    legacy_components = legacy_schema.get("components", {})
+    if legacy_components:
+        components = schema.setdefault("components", {})
+        for comp_key, comp_vals in legacy_components.items():
+            if isinstance(comp_vals, dict):
+                merged_comp = dict(comp_vals)
+                merged_comp.update(components.get(comp_key, {}))
+                components[comp_key] = merged_comp
+    app.openapi_schema = schema
+    return app.openapi_schema
+
+
+app.openapi = custom_openapi

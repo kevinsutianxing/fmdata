@@ -22,7 +22,7 @@ _CACHE: dict[tuple, tuple[float, pd.DataFrame]] = {}
 _CACHE_LOCK = threading.Lock()
 _MAX_CACHE = 48
 _CHUNK_THRESHOLD = 100_000
-_CHUNK_SIZE = 400_000
+_CHUNK_SIZE = 50_000
 
 SECTION_ORDER = [
     "identity",
@@ -104,22 +104,178 @@ def _read_small(name: str, usecols: list[str] | None = None) -> pd.DataFrame:
     return _cache_put(key, frame)
 
 
+def _parquet_col_mask(
+    col_arr: Any,
+    field_type: Any,
+    eq_filter: tuple[str, Any] | None = None,
+    code_filter: tuple[str, str, str] | None = None,
+) -> Any:
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    if eq_filter is not None:
+        _, val = eq_filter
+        if pa.types.is_string(field_type) or pa.types.is_large_string(field_type):
+            return pc.equal(col_arr, str(val))
+        if pa.types.is_integer(field_type) and isinstance(val, int):
+            return pc.equal(col_arr, val)
+        if pa.types.is_floating(field_type) and isinstance(val, (int, float)):
+            return pc.equal(col_arr, float(val))
+    if code_filter is not None:
+        _, c6, ts = code_filter
+        if pa.types.is_string(field_type) or pa.types.is_large_string(field_type):
+            ts_up = ts.upper()
+            cands = list(dict.fromkeys([
+                c6, f"{c6}.0", ts_up, ts.lower(),
+                f"{c6}.SZ", f"{c6}.SH", f"{c6}.BJ",
+                f"{c6}.sz", f"{c6}.sh", f"{c6}.bj",
+            ]))
+            m_in = pc.is_in(col_arr, value_set=pa.array(cands, type=field_type))
+            m_sw = pc.starts_with(col_arr, pattern=f"{c6}.")
+            return pc.or_kleene(m_in, m_sw)
+        if pa.types.is_integer(field_type) and c6.isdigit():
+            return pc.equal(col_arr, int(c6))
+        if pa.types.is_floating(field_type) and c6.isdigit():
+            return pc.equal(col_arr, float(int(c6)))
+    return None
+
+
+def _scan_big_parquet(
+    pq_path: Path,
+    mask_fn: Callable[[pd.DataFrame], pd.Series],
+    usecols: list[str] | None = None,
+    eq_filter: tuple[str, Any] | None = None,
+    code_filter: tuple[str, str, str] | None = None,
+) -> pd.DataFrame:
+    """Scan a parquet sidecar with 2-step row-group column pushdown (or iter_batches fallback).
+
+    Reading only the filter column per row group first avoids decompressing wide text
+    payload columns (e.g. irm_qa QUESTION/ANSWER_CONTENT) for non-matching row groups,
+    cutting both latency and peak RSS dramatically on the 3.6 GiB host.
+    """
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+
+    kept: list[pd.DataFrame] = []
+    cols: list[str] | None = None
+    try:
+        pf = pq.ParquetFile(pq_path)
+        schema = pf.schema_arrow
+        if usecols is not None:
+            cols = [c for c in usecols if c in schema.names]
+            if not cols:
+                return pd.DataFrame()
+        filter_col: str | None = None
+        if eq_filter is not None and eq_filter[0] in schema.names:
+            filter_col = eq_filter[0]
+        elif code_filter is not None and code_filter[0] in schema.names:
+            filter_col = code_filter[0]
+
+        if filter_col is not None:
+            ft = schema.field(filter_col).type
+            for rg in range(pf.num_row_groups):
+                rg_rows = pf.metadata.row_group(rg).num_rows
+                if rg_rows == 0:
+                    continue
+                col_tbl = pf.read_row_group(rg, columns=[filter_col])
+                mask = _parquet_col_mask(
+                    col_tbl.column(0), ft, eq_filter=eq_filter, code_filter=code_filter
+                )
+                if mask is None:
+                    # Unsupported filter dtype: fall back to streaming all batches
+                    del col_tbl
+                    for batch in pf.iter_batches(batch_size=32768, columns=cols, row_groups=list(range(rg, pf.num_row_groups))):
+                        if batch.num_rows == 0:
+                            continue
+                        chunk = batch.to_pandas()
+                        sel = chunk[mask_fn(chunk)]
+                        if not sel.empty:
+                            kept.append(sel)
+                    break
+                has_hit = bool(pc.any(mask).as_py())
+                del col_tbl
+                if not has_hit:
+                    del mask
+                    continue
+                if rg_rows <= 100_000:
+                    full_tbl = pf.read_row_group(rg, columns=cols)
+                    hit_tbl = full_tbl.filter(mask)
+                    del full_tbl, mask
+                    if hit_tbl.num_rows > 0:
+                        chunk = hit_tbl.to_pandas()
+                        del hit_tbl
+                        sel = chunk[mask_fn(chunk)]
+                        if not sel.empty:
+                            kept.append(sel)
+                else:
+                    del mask
+                    for batch in pf.iter_batches(batch_size=32768, columns=cols, row_groups=[rg]):
+                        if batch.num_rows == 0:
+                            continue
+                        chunk = batch.to_pandas()
+                        sel = chunk[mask_fn(chunk)]
+                        if not sel.empty:
+                            kept.append(sel)
+        else:
+            for batch in pf.iter_batches(batch_size=32768, columns=cols):
+                if batch.num_rows == 0:
+                    continue
+                chunk = batch.to_pandas()
+                sel = chunk[mask_fn(chunk)]
+                if not sel.empty:
+                    kept.append(sel)
+    finally:
+        pa.default_memory_pool().release_unused()
+    return pd.concat(kept, ignore_index=True) if kept else pd.DataFrame(columns=cols or [])
+
+
 def _scan_big(
     name: str,
     mask_fn: Callable[[pd.DataFrame], pd.Series],
     usecols: list[str] | None = None,
     cache_id: str = "",
+    *,
+    eq_filter: tuple[str, Any] | None = None,
+    code_filter: tuple[str, str, str] | None = None,
 ) -> pd.DataFrame:
-    """Chunk-scan a large table, keeping only rows where mask_fn is True."""
+    """Chunk-scan a large table (preferring fresh .parquet sidecar), keeping rows where mask_fn is True."""
     path = _store_path(name)
     if path is None or not path.exists():
         return pd.DataFrame()
-    st = path.stat()
+    pq_path = path if path.suffix.lower() == ".parquet" else path.with_suffix(".parquet")
+    use_pq = path.suffix.lower() == ".parquet"
+    if not use_pq and pq_path.is_file():
+        try:
+            use_pq = pq_path.stat().st_mtime >= path.stat().st_mtime
+        except OSError:
+            use_pq = False
+    active_path = pq_path if use_pq else path
+    st = active_path.stat()
     mtime = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
     key = (name, cache_id, str(sorted(usecols)) if usecols else "*", mtime)
     cached = _cache_get(key)
     if cached is not None:
         return cached
+    if use_pq:
+        try:
+            frame = _scan_big_parquet(
+                pq_path,
+                mask_fn,
+                usecols=usecols,
+                eq_filter=eq_filter,
+                code_filter=code_filter,
+            )
+            return _cache_put(key, frame)
+        except Exception:  # noqa: BLE001
+            if path.suffix.lower() == ".parquet":
+                raise
+            st = path.stat()
+            mtime = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+            key = (name, cache_id, str(sorted(usecols)) if usecols else "*", mtime)
+            cached = _cache_get(key)
+            if cached is not None:
+                return cached
     cols = None
     if usecols:
         header = pd.read_csv(path, nrows=0)
@@ -721,7 +877,8 @@ def _sec_financials(ts: str, c6: str, as_of: str, *, periods=12) -> dict[str, An
                 src_name = name
                 # Legacy fallback is evidence only. Restrict it to consolidated filings.
                 df = _scan_big(name, lambda ch: _code_mask(ch["ts_code"], c6, ts),
-                               usecols=cols + ["report_type", "f_ann_date"], cache_id=ts)
+                               usecols=cols + ["report_type", "f_ann_date"], cache_id=ts,
+                               code_filter=("ts_code", c6, ts))
                 if "report_type" in df:
                     df = df.loc[pd.to_numeric(df.report_type, errors="coerce") == 1].copy()
                 if "f_ann_date" in df:
@@ -752,7 +909,8 @@ def _sec_financials(ts: str, c6: str, as_of: str, *, periods=12) -> dict[str, An
             origin = "fina_indicator_combined"
             fina = _scan_big(origin, lambda ch: _code_mask(ch["ts_code"], c6, ts),
                 usecols=["ts_code", "ann_date", "end_date", "roe", "roe_yoy", "eps", "dt_eps",
-                         "bps", "or_yoy", "dt_netprofit_yoy", "basic_eps_yoy"], cache_id=ts)
+                         "bps", "or_yoy", "dt_netprofit_yoy", "basic_eps_yoy"], cache_id=ts,
+                code_filter=("ts_code", c6, ts))
             fina = _latest(_through(fina, "ann_date", as_of), "ann_date")
             issues.setdefault("财务指标", "legacy_fallback_unverified" if not fina.empty else "no_indicator")
         used_sources.append(origin)
@@ -835,7 +993,7 @@ def _sec_earnings(ts: str, c6: str, as_of: str) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001
         out["业绩快报"] = {"error": str(exc)[:200]}
     try:
-        inc = _scan_big("income_full", lambda ch: _code_mask(ch["ts_code"], c6, ts), usecols=["ts_code", "ann_date", "end_date", "归母净利润_元", "营收_元"], cache_id=ts)
+        inc = _scan_big("income_full", lambda ch: _code_mask(ch["ts_code"], c6, ts), usecols=["ts_code", "ann_date", "end_date", "归母净利润_元", "营收_元"], cache_id=ts, code_filter=("ts_code", c6, ts))
         inc = _through(inc, "ann_date", as_of)
         out["正式财报"] = _records(_tail(_latest(inc, "ann_date"), "end_date", 6), 6)
         out["usage"] = "income_full 对照资料；实际值请取 /research/actuals/{code}，快报和现时快照不替代定报。"
@@ -864,6 +1022,7 @@ def _sec_price_volume(ts: str, c6: str, as_of: str) -> dict[str, Any]:
                 lambda ch: _code_mask(ch["ts_code"], c6, ts),
                 usecols=["ts_code", "trade_date", "open", "high", "low", "close", "pct_chg", "vol", "amount"],
                 cache_id=ts,
+                code_filter=("ts_code", c6, ts),
             )
         except Exception as exc:  # noqa: BLE001
             return _fail(f"daily scan: {exc}", src)
@@ -1311,6 +1470,7 @@ def _sec_research_reports(ts: str, c6: str, as_of: str) -> dict[str, Any]:
             lambda ch: _code_mask(ch["ts_code"], c6, ts),
             usecols=["ts_code", "report_date", "report_title", "report_type", "org_name", "author_name"],
             cache_id=ts,
+            code_filter=("ts_code", c6, ts),
         )
     except Exception as exc:  # noqa: BLE001
         return _fail(f"report_rc scan: {exc}", src)
@@ -1386,6 +1546,7 @@ def _sec_convertible_bond(ts: str, c6: str, as_of: str) -> dict[str, Any]:
             lambda ch: _code_mask(ch["stock_code"].astype(str), c6, ts),
             usecols=["date", "code", "name", "stock_code", "cb_close", "amount_million", "remaining_size_million", "stock_close", "conversion_price"],
             cache_id=ts,
+            code_filter=("stock_code", c6, ts),
         )
     except Exception as exc:  # noqa: BLE001
         return _fail(f"cb_daily scan: {exc}", src)
@@ -1419,6 +1580,23 @@ def _sec_convertible_bond(ts: str, c6: str, as_of: str) -> dict[str, Any]:
                     note="转债余额/转股价关系强赎与稀释; 条款为 PIT 口径")
 
 
+_IRM_QA_COLS = ["SECURITY_NAME", "QUESTION", "QUESTION_DATE", "ANSWER_CONTENT", "ANSWERER"]
+
+
+def _scan_irm_qa(name: str) -> pd.DataFrame:
+    """Shared irm_qa scan between _sec_announcements and _sec_hot_topics."""
+    if not name:
+        return pd.DataFrame(columns=_IRM_QA_COLS)
+    # irm_qa 的 SECURITY_CODE_SRC 列摄入缺陷(全为'1'), 只能按 SECURITY_NAME 精确匹配
+    return _scan_big(
+        "irm_qa",
+        lambda ch: ch["SECURITY_NAME"].astype(str) == name,
+        usecols=_IRM_QA_COLS,
+        cache_id="irm_qa:" + name,
+        eq_filter=("SECURITY_NAME", name),
+    )
+
+
 def _sec_announcements(ts: str, c6: str, as_of: str, name: str = "") -> dict[str, Any]:
     src = ["disclosure_report", "irm_qa"]
     out: dict[str, Any] = {}
@@ -1429,13 +1607,7 @@ def _sec_announcements(ts: str, c6: str, as_of: str, name: str = "") -> dict[str
     except Exception as exc:  # noqa: BLE001
         out["公告"] = {"error": str(exc)[:200]}
     try:
-        # irm_qa 的 SECURITY_CODE_SRC 列摄入缺陷(全为'1'), 只能按 SECURITY_NAME 精确匹配
-        qa = _scan_big(
-            "irm_qa",
-            lambda ch: ch["SECURITY_NAME"].astype(str) == name if name else ch["SECURITY_NAME"].astype(str) == "__none__",
-            usecols=["SECURITY_NAME", "QUESTION", "QUESTION_DATE", "ANSWER_CONTENT", "ANSWERER"],
-            cache_id="name:" + name,
-        )
+        qa = _scan_irm_qa(name)
         qa = _through(qa, "QUESTION_DATE", as_of)
         out["互动易"] = _records(_tail(qa, "QUESTION_DATE", 8), 8)
     except Exception as exc:  # noqa: BLE001
@@ -1454,12 +1626,7 @@ def _sec_hot_topics(ts: str, c6: str, as_of: str, name: str = "") -> dict[str, A
     src = ["irm_qa", "news_market", "rss_finance"]
     out: dict[str, Any] = {}
     try:
-        qa = _scan_big(
-            "irm_qa",
-            lambda ch: ch["SECURITY_NAME"].astype(str) == name if name else ch["SECURITY_NAME"].astype(str) == "__none__",
-            usecols=["SECURITY_NAME", "QUESTION", "QUESTION_DATE"],
-            cache_id="hot:" + name,
-        )
+        qa = _scan_irm_qa(name)
         qa = _through(qa, "QUESTION_DATE", as_of)
         if qa.empty:
             out["互动易热度"] = {"note": "该股无互动易记录(或为沪市股, 互动易以深市为主)"}
@@ -1544,7 +1711,7 @@ def _sec_factors(ts: str, c6: str, as_of: str) -> dict[str, Any]:
     src = ["sw_factor_value", "consensus_factors"]
     out: dict[str, Any] = {}
     try:
-        sw = _scan_big("sw_factor_value", lambda ch: _code_mask(ch["ts_code"], c6, ts), cache_id=ts)
+        sw = _scan_big("sw_factor_value", lambda ch: _code_mask(ch["ts_code"], c6, ts), cache_id=ts, code_filter=("ts_code", c6, ts))
         sw = _through(sw, "date", as_of)
         out["sw_因子(月度)"] = (_records(sw, 12, "date") if not sw.empty else {
             "note": "申万 v1 因子已于 2026-11-17 退役（文件已改名），本段无数据；"

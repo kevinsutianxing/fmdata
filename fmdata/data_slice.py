@@ -76,7 +76,7 @@ def scan(path, limit, full, tail, columns, code, symbol, start, end, date_col, s
     date = None
     if start or end or date_col is not None:
         date = pick([date_col] if date_col is not None else
-                    ["trade_date", "date", "report_date", "reportdate", "ann_date", "end_date", "cal_date"])
+                    ["trade_date", "date", "data_date", "report_date", "reportdate", "ann_date", "end_date", "cal_date"])
     src = pick(["source"]) if source is not None else None
     use = list(dict.fromkeys(selected + [k for k in (key, date, src) if k]))
     batch = max(1, min(32768, 500000 // len(use)))
