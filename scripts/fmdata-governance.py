@@ -827,7 +827,7 @@ def refresh_recipes(force=False):
             continue
 
         # 专属 cron 维护的放最前判断（不受分频门影响，避免每周/每月窗口期漏跳再报错）
-        # 2026-11-21: +htsc_mcp——4 个华泰宏观/情绪/港股 recipe 由周二 08:27 fetch_htsc_mcp.py
+        # 2026-11-21: +htsc_mcp——4 个华泰宏观/情绪/港股 recipe 由每日 08:27 fetch_htsc_mcp.py
         # cron 唯一写入(append-only 冻结)；source 不在 /fetch 分发表，治理直刷必 502(unknown source)
         if (
             info.get("source") in ("soochow_mcp", "htsc_mcp")
@@ -1167,6 +1167,20 @@ HTSC_SERIES_LINE = {
 }
 
 
+def _htsc_delivery(name, path, now):
+    if not (Path(path).parent / ".daily-check.json").exists():
+        return None
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "htsc_delivery", Path(__file__).resolve().with_name("htsc_delivery.py"))
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+        return helper.evidence(path, name, now)
+    except Exception:
+        return "stale", "无法校验华泰取数记录"
+
+
 def _htsc_log_verdict(name, path, now):
     """追加式周度源的判定：看抓取日志，不看 mtime。返回 (verdict, 说明)，verdict ∈ {"ok", "stale", None}。
 
@@ -1174,6 +1188,11 @@ def _htsc_log_verdict(name, path, now):
     stale = 超过 9 天没抓成功，或本地落后服务端
     None  = 抓取日志读不到 / 解析不了 → 调用方退回 mtime 判定
     """
+    receipt = _htsc_delivery(name, path, now)
+    if receipt is not None:
+        return receipt
+    if name not in HTSC_SERIES_LINE:
+        return None, "暂无探测记录"
     line_re = HTSC_SERIES_LINE[name]
     try:
         with open(HTSC_GLOBAL_LOG, encoding="utf-8", errors="replace") as f:
@@ -1296,7 +1315,7 @@ def audit_daily_freshness(send_alert=True):
             _floor -= 36 * 3600
         if freq == "weekly" and name in WEEKLY_RELAXED_SOURCES:
             _floor = now - 16 * 24 * 3600
-        if freq == "weekly" and name in HTSC_SERIES_LINE:
+        if freq == "weekly" and name in WEEKLY_RELAXED_SOURCES - {"hk_short_selling"}:
             # SZ3-066 / SZ3-110：见 _htsc_log_verdict。日志判定不了（None）就落回下面的 mtime 判定。
             verdict, note = _htsc_log_verdict(name, path, now)
             if verdict == "ok":
