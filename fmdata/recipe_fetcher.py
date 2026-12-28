@@ -331,16 +331,31 @@ class _SwMcpClient:
 
     def call(self, tool: str, args: dict, timeout: int = 60) -> dict:
         """tools/call 并解析 content[0].text 为 JSON(服务端 text 里是 JSON,含裸 NaN)。"""
-        self._ensure_session(timeout)
         payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                    "params": {"name": tool, "arguments": args}}
+        from fmdata.vendor_usage import count
+        from fmdata.sw_budget import account, daily_limit, SWLimit
+        market = tool in {"get_index_daily", "get_futures_daily"}
+        history = getattr(self, "market_history", False)
+        account(tool, history)
+        self._ensure_session(timeout)
         try:
+            count("sw",tool)
             rj = self._post(payload, timeout)
-        except Exception:
-            # session 过期是唯一可自愈失败模式:重置握手重试一次
+        except Exception as exc:
+            if market and getattr(getattr(exc, "response", None), "status_code", None) != 400:
+                raise
             self._session = None
             self._ensure_session(timeout)
+            account(tool, history)
+            count("sw",tool)
             rj = self._post(payload, timeout)
+        if daily_limit(str(rj)[:1500]):
+            if market:
+                account(tool, exhausted=True)
+            else:
+                count("sw",tool,limited=True)
+            raise SWLimit("daily_quota")
         if rj.get("error"):
             raise RuntimeError(f"SW MCP error: {rj['error']}")
         result = rj.get("result", {})
@@ -713,6 +728,10 @@ class RecipeFetcher:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         cli = _SwMcpClient(SW_MCP_URL, SW_MCP_CODE)
         rows: list = []
+
+        if name in {"sw_index_daily", "sw_futures_daily"}:
+            from fmdata.sw_delivery import refresh
+            return refresh(cli, recipe, output_path)
 
         if func == "factor_value":
             factors = params.get("factors") or SW_FACTOR_KEYS

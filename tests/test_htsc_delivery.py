@@ -74,12 +74,13 @@ def test_block_corrupt_repairs(target, monkeypatch, mode):
     assert p.read_bytes()==before
 
 
-def test_weekly_forces_full(target,monkeypatch):
+def test_tuesday_incremental_explicit_full_still_supported(target,monkeypatch):
     p,m=target
     calls=[]
     monkeypatch.setattr(h,"probe",lambda *_: {"":{"2026-12-03"}})
     m.fetch_emotion=lambda _:calls.append(True) or 0
-    assert h.daily(m,None,DAY+dt.timedelta(days=1))==0 and calls==[True]
+    assert h.daily(m,None,DAY+dt.timedelta(days=1))==0 and calls==[]
+    assert h.daily(m,None,DAY,full=True)==0 and calls==[True]
 
 
 def test_failed_probe_no_false_recovery(target):

@@ -62,7 +62,7 @@ def done_keys():
 
 
 
-def resolve_month_ends(pro, today_str=None):
+def resolve_month_ends(pro, today_str=None, local_days=None):
     """Return all completed A-share month-end trading dates through last completed CST month."""
     from zoneinfo import ZoneInfo
     today_cst = today_str or datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d")
@@ -70,7 +70,7 @@ def resolve_month_ends(pro, today_str=None):
     if today_cst <= "20261130":
         return ends
     try:
-        cal = pro.trade_cal(exchange="SSE", start_date="20261101", end_date=today_cst, is_open="1")
+        cal = pd.DataFrame({"cal_date": local_days}) if local_days else pro.trade_cal(exchange="SSE", start_date="20261101", end_date=today_cst, is_open="1")
         if cal is not None and not cal.empty:
             open_tds = sorted(cal["cal_date"].astype(str).tolist())
             by_ym = {}
@@ -95,7 +95,12 @@ def resolve_month_ends(pro, today_str=None):
 def main():
     pro = ts.pro_api(os.environ["TUSHARE_TOKEN"])
     factors = factor_list()
-    month_ends = resolve_month_ends(pro)
+    from pathlib import Path
+    from zoneinfo import ZoneInfo
+    sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+    from fmdata.vendor_usage import check_days, count
+    today=datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d")
+    month_ends = resolve_month_ends(pro,today,check_days("20261101",today))
     have = done_keys()
     todo = [(f, d) for f in factors for d in month_ends if (f, d) not in have]
     log(f"factors={len(factors)} 月={len(month_ends)} 已有={len(have)} 待拉={len(todo)} (预计 {len(todo)/1000:.0f} 天免费配额)")
@@ -109,6 +114,7 @@ def main():
             log(f"当日 {calls} 次熔断, 剩 {len(todo)-calls} 明日续")
             break
         try:
+            count("ts","factor_value")
             df = pro.factor_value(trade_date=d, factor_name=f)
         except Exception as e:
             msg = str(e)

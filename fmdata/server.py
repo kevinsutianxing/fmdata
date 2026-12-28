@@ -945,13 +945,27 @@ def get_dataset_data(
             df = scan(file_path, *args)
         if name == "actual_financials" and "SECUCODE" in df:
             df["SECUCODE"] = df["SECUCODE"].str.replace(r"^(92[0-9]{4})[.]SZ$", r"\1.BJ", regex=True)
-        if format == "csv":
-            from fastapi.responses import Response
-            return Response(df.to_csv(index=False), media_type="text/csv")
+        from fastapi.responses import Response
         from fmdata.lifecycle import resolve_lifecycle
         recipe_obj = load_recipe(name)
         lc = resolve_lifecycle(name, ds, recipe_obj)
-        extra_meta = None
+        lc_headers = {}
+        history_status = None
+        if name == "sw_index_daily" and recipe_obj:
+            from fmdata.sw_delivery import coverage
+            history_status = coverage(file_path, recipe_obj)
+            if history_status["incomplete_history"]:
+                lc_headers["X-History-Coverage"] = "partial"
+        if format == "csv":
+            return Response(df.to_csv(index=False), media_type="text/csv", headers=lc_headers)
+        extra_meta: dict = {}
+        if history_status:
+            extra_meta["history_coverage"] = history_status
+            extra_meta["source"]="sw"
+            extra_meta["freshness_note"]="Raw SW archive. Use /market/index-daily for the latest verified close."
+        if name == "sw_futures_daily":
+            extra_meta["source"]="sw"
+            extra_meta["freshness_note"]="Raw SW archive. For current quotes use /market/futures-daily."
         if name in ("index_weight_000300_full","index_weight_000905_full","index_weight_000852_full"):
             extra_meta = dict(selection="file_head" if limit else "file_tail" if tail else "raw",
                               latest_endpoint="/market/index-weights?index="+name.split("_")[2])
@@ -1265,6 +1279,74 @@ def get_fundamentals(period: Optional[str] = Query(None)):
 def get_fundamentals_extended():
     from fmdata.market import stock_fina_extended
     return _df_to_json(stock_fina_extended())
+
+
+@app.get("/market/futures-daily")
+def futures_daily(request: Request, code: str, source: str="auto", start_date: Optional[str]=None,
+                  end_date: Optional[str]=None, limit: int=Query(1,ge=1,le=20000)):
+    """Continuous contracts only. Report provenance on every row."""
+    from fmdata.pro_futures import MAP,REVERSE,view
+    from fmdata.config import STORE_DIR
+    from fmdata.market_contracts import day
+    from fmdata.sw_delivery import target
+    from fmdata.sw_budget import CN
+    from datetime import datetime
+    from store.scripts import trade_calendar as dates
+    check_market_params(request,{"code","source","start_date","end_date","limit"})
+    symbol=REVERSE.get(code.strip().upper(),code.strip().upper())
+    if symbol not in MAP or source not in {"auto","sw","tushare"}:
+        raise HTTPException(422,"unsupported continuous contract or source")
+    start=day(start_date) or "19000101"
+    end=min(day(end_date) or "29991231",target("000905.SH",datetime.now(CN)))
+    if start>end:
+        raise HTTPException(422,"invalid session range")
+    frame=view(STORE_DIR,source)
+    frame=frame[(frame.ts_code==symbol)&frame.trade_date.between(start,end)]
+    if frame.empty:
+        raise HTTPException(404,"no observations")
+    data=frame.tail(limit)
+    latest=data.trade_date.iloc[-1]
+    due=dates.last_trading_day("A_SHARE",end)
+    due=due.replace("-","") if due else None
+    return _df_to_json(data,extra_meta=dict(source=data.source.iloc[-1],sources=sorted(set(data.source)),
+        latest=latest,expected=due,stale=latest<due if due else None,contract=MAP[symbol],
+        truncated=len(frame)>limit,order="asc",basis="continuous; pct_chg vs previous settlement"))
+
+
+@app.get("/market/macro-snapshot")
+def local_macro_snapshot(request: Request, as_of: Optional[str]=None):
+    """Locally derived five-series snapshot. Use the source and date of each row."""
+    import pandas as pd
+    from fmdata.config import STORE_DIR
+    from fmdata.market_contracts import day
+    check_market_params(request,{"as_of"})
+    end=day(as_of)
+    path=STORE_DIR/"data/sw/local_macro_snapshot.csv"
+    if not path.is_file():
+        raise HTTPException(503,"macro snapshot unavailable")
+    data=pd.read_csv(path)
+    if end:
+        data=data[data.data_date.str.replace("-","")<=end]
+    if data.empty:
+        raise HTTPException(404,"no local snapshot on or before date")
+    stamp=data.data_date.max()
+    data=data[data.data_date==stamp]
+    if (len(data)!=5 or set(data.series)!={"shibor","AU.SHF","SC.INE","RB.SHF","CU.SHF"}
+            or not data.latest_date.eq(stamp).all() or data.latest.isna().any()):
+        raise HTTPException(503,"incomplete local snapshot")
+    return _df_to_json(data,extra_meta={"data_date":stamp,"derived":True,"change_units":"SHIBOR bp, commodities fractional returns"})
+
+
+@app.get("/market/index-daily")
+def index_daily(request: Request, index: str, source: str = "auto",
+                start_date: Optional[str] = None, end_date: Optional[str] = None,
+                limit: int = Query(1, ge=1, le=20000)):
+    """Latest validated index bars through end_date. One dataset per response."""
+    from fmdata.index_daily import query
+    from fmdata.config import STORE_DIR
+    check_market_params(request, {"index", "source", "start_date", "end_date", "limit"})
+    frame, meta = query(STORE_DIR, index, source, start_date, end_date, limit)
+    return _df_to_json(frame, extra_meta=meta)
 
 
 @app.get("/market/index-weights")

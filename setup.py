@@ -7,6 +7,8 @@ setup(
     package_dir={"": "."},
     install_requires=[
         "pandas",
+        "exchange-calendars>=4",
+        "pyarrow",
         "numpy",
         "tushare",
         "akshare",

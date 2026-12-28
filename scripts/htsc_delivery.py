@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+import re
 from pathlib import Path
 import shutil
 import tempfile
@@ -47,9 +48,15 @@ def evidence(path, name, now):
         return "stale", "核验记录不完整"
 
 
+class Window(dict):
+    def __init__(self):
+        super().__init__()
+        self.frames={}
+
+
 def probe(h, api, kind, today):
-    """Probe recent date keys only. Full fetches keep the original historical scope."""
-    windows = {}
+    """Keep verified responses for incremental writes; never fetch a second time just to append."""
+    windows = Window()
     if kind in ("global", "quadrant"):
         tables = h.QUADRANT_TABLES if kind == "quadrant" else ["全球宏观因子_全球宏观因子序列"]
         for table in tables:
@@ -58,6 +65,7 @@ def probe(h, api, kind, today):
             if frame.empty or not frame.iloc[:, 0].is_monotonic_decreasing or frame.shape[1] < 2:
                 raise ValueError("empty or unsorted table")
             key = table if kind == "quadrant" else ""
+            windows.frames[key]=(table,frame)
             windows[key] = {r[0] for r in frame.values.tolist() if any(r[1:])}
     else:
         args = dict(start_date=str(today-dt.timedelta(days=120)), end_date=str(today))
@@ -67,6 +75,7 @@ def probe(h, api, kind, today):
         frame = h.md_to_df(api.call(tool, args))
         if frame.empty or frame.shape[1] != 2:
             raise ValueError("empty series")
+        windows.frames[""]=(None,frame)
         windows[""] = {date for date, value in frame.values.tolist() if math.isfinite(float(value))}
     for dates in windows.values():
         if not dates or any(dt.date.fromisoformat(day) > today for day in dates):
@@ -103,6 +112,46 @@ def aligned(local, remote):
                                 and max(local[k]) == max(days) for k, days in remote.items())
 
 
+def append_window(h,api,kind,path,remote,current):
+    import pandas as pd
+    added=0
+    columns=list(pd.read_csv(path,nrows=0).columns)
+    for key,(table,frame) in remote.frames.items():
+        old=current.get(key,set())
+        if remote[key]<=old and kind!="quadrant":
+            continue
+        if not (remote[key] & old):
+            raise ValueError("window disconnected; review before manual backfill")
+        if frame.iloc[:,0].duplicated().any():
+            raise ValueError("duplicate date")
+        df=frame.copy()
+        if kind in ("emotion","hkshort"):
+            df.columns=["date","value"]
+            df["value"]=pd.to_numeric(df.value,errors="raise")
+            if not df.value.map(math.isfinite).all():
+                raise ValueError("nonfinite window")
+            df["unit"]="%"
+        else:
+            info=api.call("get_table_info", {"table_name":table})
+            names=[c for c in re.findall(r"\| \d+ \| (\S+) \| \w+ \|",info) if c!="✓"]
+            if len(names)!=df.shape[1] or not names or names[0]!="date" or len(set(names))!=len(names):
+                raise ValueError("unverified table metadata")
+            df.columns=names
+            if kind=="quadrant":
+                df=df.melt(id_vars="date",var_name="indicator",value_name="value")
+                df=df[df.value!=""].copy()
+                df.insert(0,"table_name",key)
+            else:
+                df=df[df.date.isin(remote[key])]
+        if list(df.columns)!=columns or not set(df.date)<=remote[key]:
+            raise ValueError("column drift")
+        keys=["table_name","date","indicator"] if kind=="quadrant" else ["date"]
+        if df.duplicated(keys).any():
+            raise ValueError("invalid keys")
+        added+=h.append_csv(df.sort_values(keys),path.name,keys)
+    return added
+
+
 def refresh(h, api, name, today, full):
     kind = SOURCES[name]
     root = h.STORE
@@ -119,7 +168,10 @@ def refresh(h, api, name, today, full):
             shutil.copy2(path, candidate)
             try:
                 h.STORE = Path(tmp)
-                added = getattr(h, "fetch_" + kind)(api)
+                if full or not isinstance(remote,Window):
+                    added = getattr(h, "fetch_" + kind)(api)
+                else:
+                    added = append_window(h,api,kind,candidate,remote,current)
             finally:
                 h.STORE = root
             updated, refreshed = snapshot(candidate, kind)
@@ -147,9 +199,9 @@ def daily(h, api, today=None, full=False):
         for name in SOURCES:
             for attempt in range(2):
                 try:
-                    row = refresh(h, api, name, today, full or today.weekday() == 1 or attempt > 0)
+                    row = refresh(h, api, name, today, full)
                 except Exception as exc:
-                    if not attempt:
+                    if not attempt and getattr(exc,"code",None) not in (401,403,429) and not isinstance(exc, ValueError):
                         time.sleep(2)
                         continue
                     row = dict(status="failed", at=int(time.time()), error=type(exc).__name__)

@@ -13,7 +13,7 @@
 🔴全部 research_only, 禁回测 (研报衍生序列, PIT 未验证, 服务端滚动窗可能重写)。
 
 用法: python3 fetch_htsc_mcp.py {global|quadrant|emotion|hkshort|all|daily}
-cron : 每日 08:27 CST 探测，周二全量核查 (flock 防重入), 失败走 send_feishu_alert.sh
+cron : 每日 08:27 CST 探测，按缺口增量，手动 all 才全量 (flock 防重入), 失败走 send_feishu_alert.sh
 密钥 : /data/fmdata/.env 的 HTSC_MCP_URL / HTSC_APP_KEY
 """
 import argparse
@@ -26,6 +26,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
+import sys
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+from fmdata.vendor_usage import count
 
 ENV_PATH = Path("/data/fmdata/.env")
 STORE = Path("/data/fmdata/store/data/htsc")
@@ -87,6 +90,7 @@ class HTSC:
         for attempt in range(retries):
             self._pace()
             try:
+                count("htsc",name)
                 raw = urllib.request.urlopen(req, timeout=120).read().decode()
                 data = [l[5:] for l in raw.splitlines() if l.startswith("data:")]
                 obj = json.loads("".join(data) if data else raw)
@@ -101,14 +105,14 @@ class HTSC:
                         md = texts[0]
                 return md
             except urllib.error.HTTPError as e:
-                if e.code == 429 and attempt < retries - 1:
+                if e.code == 429 and attempt < min(1,retries-1):
                     log(f"  {name} HTTP 429, 60s 退避重试({attempt + 1}/{retries})")
                     time.sleep(60)
                     continue
                 raise
             except (urllib.error.URLError, TimeoutError, ValueError) as e:
                 if attempt < retries - 1:
-                    log(f"  {name} 第{attempt + 1}次失败: {e}, 60s 后重试")
+                    log(f"  {name} 第{attempt + 1}次失败: {type(e).__name__}, 60s 后重试")
                     time.sleep(60)
                     continue
                 raise

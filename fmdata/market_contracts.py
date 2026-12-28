@@ -172,6 +172,22 @@ def route(text, results):
             ),
         )
 
+    from fmdata.pro_futures import MAP, REVERSE
+    fut=re.fullmatch(r"(申万)?(.+?)(?:期货主力连续|期货主力|主力连续|期货)(?:最新|今日)?(?:日线|行情|收盘价|结算价)?", text)
+    if fut and fut[2].upper() in set(MAP)|set(REVERSE):
+        suggest("/market/futures-daily","futures_daily",dict(code=fut[2].upper(),source="sw" if fut[1] else "auto"),
+                "主力连续合约，核对 contract、source、latest、stale。")
+        return
+    if text in ("宏观快照","利率商品快照","商品和利率快照","利率与商品快照"):
+        suggest("/market/macro-snapshot","local_macro_snapshot",{},
+                "本地计算的隔夜SHIBOR和四个商品主力合约快照，逐行注明来源。")
+        return
+    from fmdata.index_daily import intent
+    params = intent(text)
+    if params:
+        suggest("/market/index-daily", "index_daily_" + params["index"], params,
+                "指数收盘日线，默认最新一条。用 limit、start_date、end_date 指定范围。核对 dataset、source 和 stale。")
+        return
     ix = re.fullmatch(
         r"(沪深300|中证500|中证1000)(最新|当前)?(成分股|成份股|成分权重|权重|成分股权重)",
         text,

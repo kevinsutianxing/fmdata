@@ -24,6 +24,7 @@ KEYS.update(spot_snapshot=('ts_code',),stock_list=('ts_code',),
     stock_fundamentals_pit=('stock_code','report_period','available_date'),
     soochow_qdii_status=('基金代码','data_date'),macro_lpr=('日期',),shibor_lpr=('date',),
     crude_oil_wti=('date',),citic_ai_bonds=('isin','asof'),etf_daily=('code','trade_date'))
+KEYS.update(sw_index_daily=("ts_code","trade_date"), sw_futures_daily=("ts_code","trade_date"))
 FIELDS = dict(daily_matrix=('open','high','low','close'), daily_basic=('close',),
     stock_fundamentals_pit=('effective_date','revision_safe'),spot_snapshot=('quote_time','close'),
     soochow_qdii_status=('申购状态',),shibor_lpr=('1y','5y'),macro_lpr=('1年期LPR','5年期以上LPR'),
@@ -159,6 +160,8 @@ def inspect(factors=FACTORS):
             local[name]=last.replace('-','')
         except Exception as exc: problems[name]=type(exc).__name__
     problems.update(verify_routes(reg, local))
+    from fmdata.source_audit import audit_market
+    problems.update(audit_market(STORE_DIR, reg, dt.datetime.now(dt.timezone.utc)))
     catalog=get('/catalog?include=all')['datasets']
     status=get('/status')
     used={n:v for n,v in catalog.items() if v['lifecycle'] in ('active','external')}

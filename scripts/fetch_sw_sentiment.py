@@ -8,8 +8,8 @@
 
 特性:
   - 全量拉取强制按自然年分块(YYYY0101..YYYY1231)，每块 <=500 行，永久规避 factorlib 5,000 行上限。
-  - 默认增量（回看 10 个自然日合并去重 keep='last'）；周日或 --full 全量重拉并核对历史不可变性。
-  - 按统一交易日历 last_closed_session('A_SHARE') 判休市/已齐：已到位且非周日/非 --full 时 0 次上游调用，
+  - 默认增量（回看 10 个自然日合并去重 首次冻结）；仅首次建库或 --full 全量重拉。
+  - 按统一交易日历 last_closed_session('A_SHARE') 判休市/已齐：已到位且非 --full 时 0 次上游调用，
     仍原子重写 CSV 保 mtime（对齐 fmdata 治理 Phase 4b 审计）。
   - 产出落 /data/fmdata/store/factors/sw_sentiment/（CSV + Parquet zstd L3 + manifest.json）。
 """
@@ -27,12 +27,13 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-sys.path.insert(0, "/home/ubuntu/fmdata")
-sys.path.insert(0, "/home/ubuntu/fmdata/store/scripts")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "store/scripts"))
 
 CST = ZoneInfo("Asia/Shanghai")
 DEFAULT_OUT_DIR = Path("/data/fmdata/store/factors/sw_sentiment")
@@ -85,7 +86,7 @@ def call_with_retry(
     tool: str,
     args: dict[str, Any],
     timeout: int = 30,
-    retries: int = 5,
+    retries: int = 2,
     backoff_base: float = 2.0,
 ) -> dict[str, Any]:
     last_err: Exception | None = None
@@ -93,6 +94,8 @@ def call_with_retry(
         try:
             return cli.call(tool, args, timeout)
         except Exception as exc:  # noqa: BLE001
+            if type(exc).__name__ in ("LimitReached","SWLimit"):
+                raise
             last_err = exc
             if hasattr(cli, "_session"):
                 cli._session = None
@@ -176,6 +179,14 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def revised_rows(a,b):
+    """Ignore serialization roundoff, retain sign changes and missingness changes."""
+    x=a.to_numpy(dtype=float,na_value=np.nan)
+    y=b.to_numpy(dtype=float,na_value=np.nan)
+    close=np.isclose(x,y,rtol=1e-12,atol=1e-12,equal_nan=True)
+    return ((~close) | ((x<0)&(y>0)) | ((x>0)&(y<0))).any(axis=1)
 
 
 def write_table_atomic(out_dir: Path, stem: str, df: pd.DataFrame, keep: str = "first") -> dict[str, Any]:
@@ -266,8 +277,7 @@ def run(
             log(f"[FAIL] 未知表名: {k}")
             return 1
 
-    is_sunday = now.weekday() == 6
-    do_full = full or is_sunday
+    do_full = full
     latest_closed = expected_latest if expected_latest is not None else last_closed_a_share_date(now)
     end_ymd = now.strftime("%Y%m%d")
 
@@ -282,8 +292,18 @@ def run(
         existing = pd.read_parquet(pq_path) if pq_path.exists() else pd.DataFrame()
         local_max = str(existing["trade_date"].max()) if (not existing.empty and "trade_date" in existing.columns) else None
 
-        # 已到最近已收盘交易日且非周日/非 --full/非 --force：0 次上游调用，仍重写 CSV 保 mtime
-        if not do_full and not force and local_max and latest_closed and local_max >= latest_closed:
+        # Audit local history offline on Sundays. Only request missing keys.
+        gap = None
+        if now.weekday()==6 and not do_full and not existing.empty:
+            import trade_calendar as calendar
+            sessions=calendar.trading_days("A_SHARE",existing.trade_date.min(),local_max)
+            if sessions:
+                want=set(spec["expected_codes"])
+                keys=existing.groupby("trade_date").code.agg(set).to_dict()
+                gap=next((d for d in sessions if not want<=keys.get(d,set())),None)
+        repair=bool(gap and latest_closed and local_max>=latest_closed and not force)
+        # 已到最近已收盘交易日且非 --full/非 --force：0 次上游调用，仍重写 CSV 保 mtime
+        if not do_full and not force and not repair and local_max and latest_closed and local_max >= latest_closed:
             meta = write_table_atomic(out_dir, stem, existing)
             meta["source_table"] = spec["source_table"]
             meta["category_cn"] = spec["category_cn"]
@@ -297,7 +317,10 @@ def run(
 
             cli = _SwMcpClient(SW_MCP_URL, SW_MCP_CODE)
 
-        if do_full or existing.empty or not local_max:
+        if repair:
+            start_ymd=gap.replace("-","")
+            mode="GAP"
+        elif do_full or existing.empty or not local_max:
             start_ymd = f"{spec['start_year']}0101"
             mode = "FULL"
         else:
@@ -306,12 +329,16 @@ def run(
             mode = "INC"
 
         try:
-            fetched = fetch_range(cli, spec["source_table"], start_ymd, end_ymd, sleep_sec=sleep_sec)
+            fetched = fetch_range(cli, spec["source_table"], start_ymd, start_ymd if repair else end_ymd, sleep_sec=sleep_sec)
         except Exception as exc:  # noqa: BLE001
             log(f"[FAIL] {stem} ({mode} {start_ymd}..{end_ymd}): {exc}")
             failed += 1
             continue
 
+        if repair and (fetched.empty or set(fetched.trade_date)!={gap} or set(fetched.code)!=set(spec["expected_codes"])):
+            failed+=1
+            log(f"[FAIL] {stem} gap {gap} unresolved, kept previous rows")
+            continue
         if fetched.empty:
             if existing.empty:
                 log(f"[FAIL] {stem}: 首次拉取返回空表")
@@ -369,6 +396,20 @@ def run(
         else:
             merged = pd.concat([existing, fetched], ignore_index=True)
 
+        if not existing.empty:
+            keys=["trade_date","code"]
+            common=sorted((set(existing)&set(fetched))-set(keys))
+            old=existing.set_index(keys)[common]
+            new=fetched.set_index(keys)[common]
+            same=old.index.intersection(new.index)
+            if len(same) and common:
+                a,b=old.loc[same],new.loc[same]
+                diff=revised_rows(a,b)
+                if diff.any():
+                    log(f"REVISIONS {stem} {int(diff.sum())} historical keys differ, retained original")
+            if len(new.index.difference(old.index))==0:
+                log(f"UNCHANGED {stem}: no new keys")
+                continue
         meta = write_table_atomic(out_dir, stem, merged, keep="first")
         meta["source_table"] = spec["source_table"]
         meta["category_cn"] = spec["category_cn"]

@@ -22,7 +22,7 @@
   python3 fetch_htsc_factors.py monthly                      # 月度增量(cron, 只补已收月缺月)
   python3 fetch_htsc_factors.py pending                      # llm_fadt 日度快照冻结(cron)
   python3 fetch_htsc_factors.py coverage                     # 重建 coverage.csv+manifest.json
-cron: 每月3日 07:43 monthly + 工作日 08:13 pending (TZ Asia/Shanghai, flock)
+cron: 每天 07:43 monthly 查缺，工作日 08:13 pending，超过30天未更新的待审因子每周三检查 (TZ Asia/Shanghai, flock)
 密钥: /data/fmdata/.env 的 HTSC_MCP_URL / HTSC_APP_KEY
 """
 import argparse
@@ -36,10 +36,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+from fmdata.vendor_usage import count
 import urllib.request
 import urllib.error
 
-sys.path.insert(0, "/data/fmdata/store/scripts")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "store/scripts"))
 import trade_calendar as tc  # noqa: E402  统一交易日历：月末最后交易日从这里取
 
 ENV_PATH = Path("/data/fmdata/.env")
@@ -100,6 +102,7 @@ class HTSC:
         for attempt in range(retries):
             self._pace()
             try:
+                count("htsc",name)
                 raw = urllib.request.urlopen(req, timeout=120).read().decode()
                 data = [l[5:] for l in raw.splitlines() if l.startswith("data:")]
                 obj = json.loads("".join(data) if data else raw)
@@ -114,14 +117,14 @@ class HTSC:
                         md = texts[0]
                 return md
             except urllib.error.HTTPError as e:
-                if e.code == 429 and attempt < retries - 1:
+                if e.code == 429 and attempt < min(1,retries-1):
                     log(f"  {name} HTTP 429, 60s 退避重试({attempt + 1}/{retries})")
                     time.sleep(60)
                     continue
                 raise
             except (urllib.error.URLError, TimeoutError, ValueError) as e:
                 if attempt < retries - 1:
-                    log(f"  {name} 第{attempt + 1}次失败: {e}, 60s 后重试")
+                    log(f"  {name} 第{attempt + 1}次失败: {type(e).__name__}, 60s 后重试")
                     time.sleep(60)
                     continue
                 raise
@@ -293,7 +296,11 @@ def cmd_pending(htsc):
     for slug, (cn, _, _) in PENDING_FACTORS.items():
         d = PENDING / slug
         d.mkdir(parents=True, exist_ok=True)
-        # 最新一期(无日期调用) + 近5日补洞(区间)
+        existing = sorted(f.stem for f in d.glob("????-??-??.parquet"))
+        if existing and (CST_NOW.date()-datetime.fromisoformat(existing[-1]).date()).days>30 and CST_NOW.weekday()!=2:
+            log(f"pending {slug}: 超过30日未推进，周三再核验")
+            continue
+        # Pending only. Do not use the incomplete factor as a production source.
         md = htsc.call("get_quant_factor", {"factor_names": [cn]})
         rows = parse_quant_md(md)
         seen_files = {f.stem for f in d.glob("*.parquet")}

@@ -32,7 +32,7 @@ DEFAULT_CATALOG = STORE_DIR / "factors" / "factor_catalog.csv"
 ALERT_SCRIPT = Path.home() / ".openclaw/scripts/send_feishu_alert.sh"
 CST = timezone(timedelta(hours=8))
 
-sys.path.insert(0, "/data/fmdata")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
 def now_cst_str() -> str:
@@ -76,6 +76,8 @@ def fetch_ts(env: dict[str, str]) -> dict[str, Any]:
     if not token:
         raise RuntimeError("TUSHARE_TOKEN 缺失")
     pro = ts.pro_api(token)
+    from fmdata.vendor_usage import count
+    count("ts","factor_list")
     df = pro.factor_list(asset_type="STK")
     if df is None or df.empty:
         raise RuntimeError("pro.factor_list 返回空表")
@@ -87,6 +89,8 @@ def fetch_ts(env: dict[str, str]) -> dict[str, Any]:
 def fetch_cjpy(_env: dict[str, str]) -> dict[str, Any]:
     import cjpy
 
+    from fmdata.vendor_usage import count
+    count("cjpy","list_factors")
     df = cjpy.list_factors()
     if df is None or len(df) == 0:
         raise RuntimeError("cjpy.list_factors 返回空表")
@@ -127,6 +131,8 @@ def fetch_htsc(env: dict[str, str]) -> dict[str, Any]:
         raise RuntimeError("HTSC_APP_KEY 缺失")
 
     def rpc(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        from fmdata.vendor_usage import count
+        if method=="tools/call": count("htsc","factor_catalog")
         body = json.dumps(
             {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
         ).encode()
@@ -177,6 +183,9 @@ def _call_with_retry(fn, retries: int = RETRY_TIMES, backoff: float = RETRY_BACK
         try:
             return fn()
         except Exception as e:  # noqa: BLE001
+            if type(e).__name__ in ("SWLimit","LimitReached") or re.search(
+                    r"\b(401|403|429)\b|quota|session access count limit|配额|限流|无权限",str(e),re.I):
+                raise
             last = e
             if k < retries - 1 and backoff > 0:
                 if label:

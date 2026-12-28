@@ -30,7 +30,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from dotenv import load_dotenv
 
-sys.path.insert(0, "/home/ubuntu/fmdata")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # sw_pull_common 与本脚本同目录
 from fmdata.recipe_fetcher import _SwMcpClient, SW_MCP_URL, SW_MCP_CODE  # noqa: E402
 from sw_pull_common import fetch_batches_fail_closed  # noqa: E402
@@ -99,7 +99,11 @@ def completed_midmonth_dates() -> list[tuple[str, str]]:
         load_dotenv(ENV_PATH)
     # Fallback / supplement from Tushare trade_cal in case gfclaw lags behind today
     token = os.environ.get("TUSHARE_TOKEN", "")
-    if token:
+    from fmdata.vendor_usage import check_days
+    local = check_days("20201201", today_cst)
+    if local:
+        td_set.update(local)
+    elif token:
         try:
             import tushare as ts
             pro = ts.pro_api(token)
@@ -185,7 +189,7 @@ def try_rebuild_catalog() -> None:
     """重建 factor_catalog.csv；失败只记日志，不影响主流程与退出码。"""
     try:
         if "/home/ubuntu/fmdata/store/scripts" not in sys.path:
-            sys.path.insert(0, "/home/ubuntu/fmdata/store/scripts")
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "store/scripts"))
         import factor_refresh_common  # noqa: WPS433 (按需懒加载, 测试环境可 stub)
         factor_refresh_common.rebuild_catalog()
         log("factor catalog 重建 OK")
@@ -401,6 +405,8 @@ def refresh_ts202(mids: list[tuple[str, str]]) -> None:
         df = None
         for attempt in range(5):
             try:
+                from fmdata.vendor_usage import count as record_call
+                record_call("ts", "factor_value")
                 df = pro.factor_value(trade_date=str(d), factor_name=f)
                 break
             except Exception as e:

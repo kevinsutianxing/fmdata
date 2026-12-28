@@ -91,6 +91,7 @@ ALERT_FAILED_THRESHOLD = 3
 #     CSV 过来)，SZ81 无 moomoo_api 包，/fetch 结构性不可用；HK43 cron 06:50(周二~周六)
 #     唯一写入。
 EXTERNALLY_REFRESHED_BY_CRON = {
+    "sw_index_daily", "sw_futures_daily",
     "sw_tech_screen",
     "ashare_index_brief",
     "us_equity_kline_em",

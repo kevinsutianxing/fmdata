@@ -17,6 +17,9 @@
 """
 import argparse
 import calendar
+import hashlib
+import re
+import fcntl
 import datetime as dt
 import json
 import os
@@ -26,13 +29,20 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-import cjpy
+try:
+    import cjpy
+except ModuleNotFoundError as exc:
+    if exc.name != "cjpy":
+        raise
+    cjpy = None
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+from fmdata.vendor_usage import count
 import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-sys.path.insert(0, str(Path.home() / "fmdata/store/scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "store/scripts"))
 import trade_calendar as tc  # noqa: E402  统一交易日历：月末交易日、前一个交易日从这里取
 
 DEFAULT_DATA_DIR = Path(os.environ.get("FMDATA_CSI1800_DATA", "/data/fmdata/store/csi1800_data"))
@@ -50,25 +60,66 @@ class QuotaLimitError(RuntimeError):
 
 def _is_quota_error(exc: Exception) -> bool:
     msg = str(exc)
-    return "HTTP 401" in msg or "Session access count limit" in msg
+    return (getattr(exc,"code",None) in (401,403,429)
+            or bool(re.search(r"\b(401|403|429)\b|session access count limit|quota|too many requests|rate.limit|配额|限流|次数上限|访问频率|无权限",msg,re.I)))
+
+
+def request_data(**kw):
+    count("cjpy","get_factor_data")
+    try:
+        if cjpy is None:
+            raise RuntimeError("cjpy SDK required")
+        return cjpy.get_factor_data(**kw)
+    except Exception as exc:
+        if _is_quota_error(exc):
+            raise QuotaLimitError("quota or authorization") from None
+        if isinstance(exc,(ConnectionError,TimeoutError,OSError)) or re.search(
+                r"timeout|connection|timed out|server error|\b5\d\d\b|断开|超时|网关|网络|连接|服务不可用",str(exc),re.I):
+            raise RuntimeError("CJPY transport failure") from None
+        raise
+
+
+def batch(codes,td,factors):
+    """Persist complete sub-batches. Incomplete responses must remain retryable."""
+    fingerprint=hashlib.sha256(json.dumps([td,codes,factors],ensure_ascii=False).encode()).hexdigest()
+    folder=CKPT_DIR/"batches"/td
+    folder.mkdir(parents=True,exist_ok=True)
+    p=folder/(fingerprint+".parquet")
+    frame=pd.read_parquet(p) if p.exists() else fetch_resilient(codes,td,factors)
+    if frame is None or frame.empty:
+        raise ValueError("CJPY empty batch")
+    if not set(["代码",*factors])<=set(frame.columns):
+        raise ValueError("CJPY factor schema incomplete")
+    seen=frame["代码"].map(cj_to_ts)
+    if seen.duplicated().any() or not set(seen)<=set(codes):
+        raise ValueError("CJPY unexpected stock universe")
+    if len(seen)==len(codes) and not p.exists():
+        tmp=p.with_suffix(".tmp."+str(os.getpid()))
+        frame.to_parquet(tmp,index=False)
+        os.replace(tmp,p)
+    return frame
 
 
 def fetch_resilient(codes: list[str], td: str, factors: list[str]) -> pd.DataFrame:
     """按批量拉取因子，遇到单只异常股时二分隔离，遇配额超限立即上抛。"""
     try:
-        return cjpy.get_factor_data(code=codes, date=td, factors=factors)
+        return request_data(code=codes, date=td, factors=factors)
     except Exception as exc:
-        if _is_quota_error(exc):
-            raise QuotaLimitError(str(exc)) from exc
+        if isinstance(exc,QuotaLimitError) or _is_quota_error(exc):
+            raise QuotaLimitError("quota or authorization") from None
+        if not re.search(r"invalid (stock|symbol|code)|unknown (stock|symbol|code)|证券代码|股票代码|代码错误|上市板|无效代码",str(exc),re.I):
+            raise RuntimeError("CJPY batch failed; no split") from None
         if len(codes) == 1:
             sub_fac = [f for f in factors if f != "上市板"]
             try:
-                df = cjpy.get_factor_data(code=codes, date=td, factors=sub_fac)
+                df = request_data(code=codes, date=td, factors=sub_fac)
                 df["上市板"] = None
                 return df
             except Exception as exc2:
-                if _is_quota_error(exc2):
-                    raise QuotaLimitError(str(exc2)) from exc2
+                if isinstance(exc2,QuotaLimitError) or _is_quota_error(exc2):
+                    raise QuotaLimitError("quota or authorization") from None
+                if not re.search(r"invalid (stock|symbol|code)|证券代码|股票代码|代码错误|无效代码",str(exc2),re.I):
+                    raise RuntimeError("CJPY single request failed") from None
                 KNOWN_BAD.add(codes[0])
                 print(f"  WARN skip single code {codes[0]} @{td}", flush=True)
                 return pd.DataFrame()
@@ -77,6 +128,18 @@ def fetch_resilient(codes: list[str], td: str, factors: list[str]) -> pd.DataFra
         right = fetch_resilient(codes[mid:], td, factors)
         parts = [d for d in (left, right) if d is not None and not d.empty]
         return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+
+
+def _sanitize_numeric(series: pd.Series, label: str = "") -> tuple[pd.Series, int]:
+    """Convert to float64 and sanitize +/-inf (e.g. Tinysoft zero-denominator) to NaN without dropping rows."""
+    s = pd.to_numeric(series, errors="coerce").astype("float64")
+    inf_mask = np.isinf(s.to_numpy(dtype="float64"))
+    n_inf = int(inf_mask.sum())
+    if n_inf > 0:
+        s = s.where(~inf_mask, np.nan)
+        tag = f" [{label}]" if label else ""
+        print(f"  [sanitize] +/-inf -> NaN{tag}: {n_inf} cells", flush=True)
+    return s, n_inf
 
 
 def cj_to_ts(code: str) -> str:
@@ -128,8 +191,8 @@ def server_ready(codes: set[str], td: str) -> tuple[bool, int]:
     if not prev:
         raise RuntimeError(f"交易日历里找不到 {td} 的前一个交易日")
     sample = sorted(codes)[:: max(1, len(codes) // 30)][:30]
-    a = cjpy.get_factor_data(code=sample, date=td.replace("-", ""), factors=[MV]).set_index("代码")[MV]
-    b = cjpy.get_factor_data(code=sample, date=prev.replace("-", ""), factors=[MV]).set_index("代码")[MV]
+    a = request_data(code=sample, date=td.replace("-", ""), factors=[MV]).set_index("代码")[MV]
+    b = request_data(code=sample, date=prev.replace("-", ""), factors=[MV]).set_index("代码")[MV]
     both = pd.concat([a, b], axis=1, keys=["td", "prev"]).dropna()
     moved = (both["td"] - both["prev"]).abs() > 1e-6 * both["prev"].abs()
     return len(both) >= 10 and float(moved.mean()) >= 0.5, len(both)
@@ -162,7 +225,7 @@ def merge_ckpts(
         if str(old_schema.field("value").type) in ("large_string", "string"):
             sub_new["value"] = sub_new["value"].map(lambda x: None if pd.isna(x) else str(x))
         else:
-            sub_new["value"] = pd.to_numeric(sub_new["value"], errors="coerce").astype("float64")
+            sub_new["value"], _ = _sanitize_numeric(sub_new["value"], label=f"merge:{fn}")
 
         merged = pd.concat([old_df, sub_new], ignore_index=True)
         merged = merged.drop_duplicates(subset=["ym", "ts_code"], keep="first")
@@ -227,6 +290,8 @@ def main() -> None:
     CKPT_DIR = Path(args.data_dir) / ".cjpy_alla_ckpt"
 
     CKPT_DIR.mkdir(parents=True, exist_ok=True)
+    lock=(CKPT_DIR/".monthly.lock").open("a")
+    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     man = json.loads((CJPY_DIR / "manifest.json").read_text(encoding="utf-8"))
     f_entries = [e for e in man["factors"] if e.get("months_done", 0) > 0]
     f61 = [e["factor"] for e in f_entries]
@@ -237,6 +302,12 @@ def main() -> None:
     exist_by_ym = ref_df.groupby("ym")["ts_code"].apply(set).to_dict()
     del ref_df
     done_ym = max(exist_by_ym)
+    committed=str(man.get("window",{}).get("ym_end") or done_ym)
+    if committed<done_ym:
+        # A crash may have advanced PETTM before other factors or the manifest.
+        if not (CKPT_DIR/f"{done_ym}.parquet").exists():
+            raise ValueError("CJPY partial merge without recovery checkpoint")
+        done_ym=committed
     print(f"[{dt.datetime.now(CST):%F %T}] 已有到 {done_ym}（{len(exist_by_ym)} 个月）", flush=True)
 
     all_a_by_ym: dict[str, set[str]] = {}
@@ -246,7 +317,12 @@ def main() -> None:
     for ym, td, uni, days in pending_months(done_ym, args.asof):
         ckpt = CKPT_DIR / f"{ym}.parquet"
         if ckpt.exists():       # 上次取完、还没来得及合并的月份
-            ckpt_dfs.append(pd.read_parquet(ckpt))
+            saved=pd.read_parquet(ckpt)
+            if (saved.empty or not set(["ts_code","ym",*f61])<=set(saved.columns)
+                    or not saved.ym.astype(str).eq(ym).all() or saved.ts_code.duplicated().any()
+                    or not set(saved.ts_code)<=uni or len(set(saved.ts_code)|exist_by_ym.get(ym,set()))<0.9*len(uni)):
+                raise ValueError("invalid CJPY month checkpoint")
+            ckpt_dfs.append(saved)
             all_a_by_ym[ym], td_by_ym[ym] = uni, td
             continue
         if td not in days:
@@ -268,11 +344,11 @@ def main() -> None:
         parts = []
         try:
             for k in range(0, len(clean_codes), args.batch_size):
-                part = fetch_resilient(clean_codes[k : k + args.batch_size], td.replace("-", ""), f61)
+                part = batch(clean_codes[k : k + args.batch_size], td.replace("-", ""), f61)
                 if part is not None and not part.empty:
                     parts.append(part)
             for c in suspect_codes:
-                part = fetch_resilient([c], td.replace("-", ""), f61)
+                part = batch([c], td.replace("-", ""), f61)
                 if part is not None and not part.empty:
                     KNOWN_BAD.discard(c)
                     parts.append(part)
@@ -283,7 +359,7 @@ def main() -> None:
 
         want = len(clean_codes) + len(suspect_codes)
         raw = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
-        if len(raw) < int(0.9 * want):
+        if len(raw) < 0.9 * want or raw.empty or raw["代码"].map(cj_to_ts).duplicated().any():
             print(f"[FAIL] {ym} ({td}): 应取 {want} 只，只取回 {len(raw)} 行，不落盘", flush=True)
             failed = True
             break
@@ -299,7 +375,7 @@ def main() -> None:
             if e.get("dtype") == "category":
                 raw[fn] = raw[fn].where(raw[fn].notna(), None).astype(object)
             else:
-                raw[fn] = pd.to_numeric(raw[fn], errors="coerce").astype("float64")
+                raw[fn], _ = _sanitize_numeric(raw[fn], label=f"{ym}:{fn}")
         tmp_ckpt = CKPT_DIR / f".{ym}.parquet.tmp.{os.getpid()}"
         raw.to_parquet(tmp_ckpt, index=False)
         os.replace(tmp_ckpt, ckpt)
@@ -311,13 +387,17 @@ def main() -> None:
         merge_ckpts(f_entries, ckpt_dfs, all_a_by_ym, exist_by_ym, sorted(all_a_by_ym), td_by_ym)
         print(f"MERGED {len(ckpt_dfs)} 个月进 {CJPY_DIR}（到 {max(all_a_by_ym)}）", flush=True)
         if not quota_hit and not failed and not args.keep_ckpt:
-            for p in CKPT_DIR.glob("*.parquet"):
-                p.unlink()
+            for completed in all_a_by_ym:
+                p=CKPT_DIR/f"{completed}.parquet"
+                if p.exists():
+                    archive=CKPT_DIR/"committed"
+                    archive.mkdir(exist_ok=True)
+                    os.replace(p,archive/p.name)
         if Path(args.data_dir).resolve() == DEFAULT_DATA_DIR.resolve():
             sys.path.insert(0, str(Path.home() / "claude-workspace" / "scripts"))
             from factor_refresh_common import rebuild_catalog  # noqa: E402  目录里的窗口是从各库 manifest 读的
             rebuild_catalog()
-    elif not waited and not quota_hit:
+    elif not waited and not quota_hit and not failed:
         # quota_hit 时绝不报 ALREADY_UP_TO_DATE（2026-12-14：配额/鉴权失败曾被误报成「本来就不用补」、exit 0 静默）
         print(f"ALREADY_UP_TO_DATE（已有到 {done_ym}）", flush=True)
     if quota_hit:

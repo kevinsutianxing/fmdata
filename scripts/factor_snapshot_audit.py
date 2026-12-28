@@ -137,6 +137,8 @@ def monitor(root,state,names):
         try:
             x=ts_snapshot(root,name,td).set_index('ts_code').factor_value.dropna()
             with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+                from fmdata.vendor_usage import count
+                count("ts","factor_value_review")
                 raw=pro.factor_value(factor_name=name,trade_date=td)
             require(len(raw)>0 and raw.ts_code.is_unique and raw.trade_date.astype(str).eq(td).all() and raw.factor_name.eq(name).all(),"bad live observation")
             y=pd.to_numeric(raw.set_index('ts_code').factor_value,errors="raise").dropna()

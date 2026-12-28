@@ -20,11 +20,11 @@ from pathlib import Path
 
 import pandas as pd
 
-sys.path.insert(0, "/data/fmdata")
-sys.path.insert(0, "/data/fmdata/scripts")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from fmdata.recipe_fetcher import _SwMcpClient, SW_MCP_URL, SW_MCP_CODE  # noqa: E402
 
-sys.path.insert(0, "/home/ubuntu/fmdata/store/scripts")  # 统一交易日历模块（只用标准库）
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "store/scripts"))  # 统一交易日历模块（只用标准库）
 try:
     import trade_calendar
 except ImportError:
@@ -140,7 +140,7 @@ def calendar_last_closed_session(now=None):
 
 def main():
     # SZ3-039: 形态图跟着 A 股交易日走；最近一个已收盘的交易日已在本地就不调（--force 跳过此判断）。
-    # 宏观快照（利率、商品、汇率）非交易日也可能更新，照常拉。
+    # 旧版宏观快照仅显式指定 --vendor-macro 时拉取。
     last = None if "--force" in sys.argv else calendar_last_closed_session()
     cli = _SwMcpClient(SW_MCP_URL, SW_MCP_CODE)
     if last and last in existing_dates("sw_pattern_map.csv"):
@@ -148,7 +148,8 @@ def main():
     else:
         fetch_pattern_map(cli)
         time.sleep(1.2)  # 尊重服务端节奏
-    fetch_macro(cli)
+    if "--vendor-macro" in sys.argv:
+        fetch_macro(cli)
 
 
 if __name__ == "__main__":

@@ -206,7 +206,7 @@ def test_run_incremental_uses_lookback_and_merges_without_duplicates(tmp_path):
     assert man["tables"]["market_sentiment"]["end_date"] == "2026-12-11"
 
 
-def test_run_sunday_triggers_full_refresh(tmp_path):
+def test_run_sunday_no_calls_when_current(tmp_path):
     out_dir = tmp_path / "out"
     # 本地只留 1 天(全量重拉能覆盖它):行数骤减/起始日后移护栏只在「全量拉不齐历史」时拦截
     seed_market_sentiment(out_dir, ["2026-12-11"], [2.0])
@@ -214,20 +214,15 @@ def test_run_sunday_triggers_full_refresh(tmp_path):
     rc = sen.run(
         table_key="market_sentiment",
         out_dir=out_dir,
-        full=False,  # 非显式 --full，但周日应自动触发全量
+        full=False,
         sleep_sec=0.0,
         cli=fake,
         now_cst=dt.datetime(2026, 12, 13, 19, 15, tzinfo=sen.CST),  # 周日
         expected_latest="2026-12-11",
     )
     assert rc == 0
-    # 即便本地已到 2026-12-11，周日仍按自然年全量重拉（2011..2026 共 16 块）
-    ms_calls = calls_for(fake, MS_TABLE)
-    assert len(ms_calls) == 16
-    assert (ms_calls[0]["start"], ms_calls[0]["end"]) == ("20110101", "20111231")
-    assert (ms_calls[-1]["start"], ms_calls[-1]["end"]) == ("20260101", "20261213")
-    df = pd.read_csv(out_dir / f"{MS_STEM}.csv")
-    assert df["trade_date"].max() == "2026-12-11"
+    assert not calls_for(fake,MS_TABLE)
+    assert pd.read_parquet(out_dir / f"{MS_STEM}.parquet")["trade_date"].max()=="2026-12-11"
 
 
 def test_run_first_fetch_empty_fails_without_writing_corrupt_file(tmp_path):
