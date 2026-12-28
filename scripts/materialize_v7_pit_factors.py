@@ -331,14 +331,17 @@ def scan_completed_biweekly_dates(end_ym_limit: str | None = None, start_ym_limi
 
 
 def cross_section_universe(td: str) -> list[str]:
-    """截面股票池 = 当月 eq_quote_daily 分区里出现过的全部股票（含北交所，含当月内上市 / 退市的）。
+    """截面股票池取当月首日至锚点日已有行情的证券，不提前引入下半月新股。
     研究线物化的 213 期用的就是这个口径（2026-12-06 逐期对账：可比的 212 期里 211 期完全相等，另一期差 1 只）。
     原先这里放的是沪深 300 + 中证 500 + 中证 1000 的在役成员（恒为 1,800 只），cron 第一次真追加新的一期
     （2026-12-02 追加 11-30）就只写出 1,800 行、缺 3,782 只（SZ3-099）。分区读不到就报错，不退回 1,800。"""
     ym = f"{td[:4]}-{td[4:6]}"
     codes: set[str] = set()
     for p in sorted((GF_ROOT / "eq_quote_daily").glob(f"period={ym}/part-*.parquet")):
-        codes.update(pq.read_table(p, columns=["ticker_id"]).column(0).to_pylist())
+        t = pq.ParquetFile(p).read(columns=["ticker_id", "mark_day"], use_threads=False)
+        dates = pc.strftime(pc.cast(t["mark_day"], pa.date32()), format="%Y%m%d")
+        mask = pc.and_(pc.greater_equal(dates, td[:6]+"01"), pc.less_equal(dates, td))
+        codes.update(pc.unique(t["ticker_id"].filter(mask)).to_pylist())
     codes.discard(None)
     if not codes:
         raise RuntimeError(f"{td}: eq_quote_daily period={ym} 里一个股票都没有，截面股票池无从确定")
@@ -364,7 +367,10 @@ def load_pit_universes(
     all_codes: set[str] = set()
     for td in target_tds:
         d = datetime.strptime(td, "%Y%m%d").date()
-        act = df[(df["af"] <= d) & (df["at"].isna() | (df["at"] > d))]
+        act = df[(df["af"] <= d) & (df["at"].isna() | (df["at"] >= d))]
+        sizes = act.groupby("bench_id").ticker_id.nunique().to_dict()
+        if sizes != {"000300.SH": 300, "000905.SH": 500, "000852.SH": 1000} or act.ticker_id.nunique() != 1800:
+            raise RuntimeError(f"{td}: 成分区间异常 {sizes}, 拒绝冻结")
         c300 = set(act.loc[act["bench_id"] == "000300.SH", "ticker_id"].tolist())
         csi1800_set[td] = set(act["ticker_id"].tolist())
         univ_1800[td] = cross_section_universe(td)
@@ -1188,10 +1194,10 @@ def main() -> None:
 
     todo_tds = [x["td"] for x in todo_items]
     univ_1800, csi300_set, todo_codes, csi1800_set = load_pit_universes(todo_tds)
-    log(f"Loaded cross-section universes (all A, monthly quote partition) for {len(todo_tds)} todo date(s), union={len(todo_codes)} stocks")
+    log(f"Loaded cross-section universes (all A, month through anchor) for {len(todo_tds)} todo date(s), union={len(todo_codes)} stocks")
     # 成分股名单读不到或明显不对时，带截面标准化的两条因子（sue_ded_np、shareholder_yield_gov）的截面就错了；
     # 宁可这一班失败，也不写出另一种口径的值（SZ3-104）
-    bad_members = {td: len(csi1800_set[td]) for td in todo_tds if not 1500 <= len(csi1800_set[td]) <= 1900}
+    bad_members = {td: len(csi1800_set[td]) for td in todo_tds if len(csi1800_set[td]) != 1800}
     if bad_members:
         raise SystemExit(f"CSI1800 成分股数不对（应在 1500～1900 之间）：{bad_members}；不往下跑")
     log(f"CSI1800 members per date: min={min(len(csi1800_set[td]) for td in todo_tds)}, max={max(len(csi1800_set[td]) for td in todo_tds)}")
@@ -1275,6 +1281,11 @@ def main() -> None:
         "convention": "长表 trade_date(int YYYYMMDD)/ym(int YYYYMM)/period_type(ME|M15)/ts_code/value; 已有键永不覆盖(keep=first)",
         "factors": manifest_entries,
     }
+    prev=PIT_DIR/"manifest.json"
+    if prev.exists():
+        old=json.loads(prev.read_text())
+        for k in ["release","sue_review","pit_status","revisions"]:
+            if k in old and old.get("release"): manifest[k]=old[k]
     man_tmp = PIT_DIR / "manifest.json.tmp"
     with open(man_tmp, "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, ensure_ascii=False, indent=2)

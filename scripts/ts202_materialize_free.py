@@ -85,7 +85,10 @@ def resolve_month_ends(pro, today_str=None):
                     ends.append(last_td)
                     existing.add(last_td)
     except Exception as e:
-        log(f"WARN trade_cal dynamic month_ends failed, fallback static: {str(e)[:80]}")
+        raise RuntimeError("trade calendar unavailable; refusing stale month-end list") from e
+    required=set(pd.period_range("2026-11",pd.Period(today_cst[:6],freq="M")-1,freq="M").strftime("%Y%m"))
+    if not required.issubset({d[:6] for d in ends}):
+        raise RuntimeError("incomplete month-end calendar")
     return ends
 
 

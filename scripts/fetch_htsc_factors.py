@@ -177,13 +177,15 @@ def month_cross_section(htsc, cn_name, ym):
     s, e = month_end_window(ym)
     md = htsc.call("get_quant_factor", {"start_date": s, "end_date": e,
                                         "factor_names": [cn_name]})
-    rows = [(d, c, v) for d, c, v in parse_quant_md(md) if d[:7].replace("-", "") == ym]
+    rows = [(d, c, v) for d, c, v in parse_quant_md(md) if d == e]
     if not rows:
         return pd.DataFrame(columns=["ts_code", "value"])
     last_day = max(d for d, _, _ in rows)
     sub = [(to_ts_code(c), v) for d, c, v in rows if d == last_day]
     df = pd.DataFrame(sub, columns=["ts_code", "value"])
-    return df.groupby("ts_code", as_index=False)["value"].last().sort_values("ts_code")
+    if df.ts_code.duplicated().any() or not all(__import__("math").isfinite(v) for v in df.value):
+        raise ValueError("华泰截面代码重复或数值无效")
+    return df.sort_values("ts_code")
 
 
 def ym_range(start_ym, end_ym):
@@ -224,6 +226,10 @@ def sync_factor(htsc, slug, cn_name, start_ym, end_ym):
             log(f"  {ym}: 无数据(可能非交易日/未来月), 跳过")
             time.sleep(0.5)
             continue
+        if frames:
+            old_n = frames[-1].groupby("ym").size().iloc[-1]
+            if old_n >= 1000 and len(df) < 0.90 * old_n:
+                raise ValueError(f"{slug} {ym} coverage dropped {old_n} -> {len(df)}")
         df.insert(0, "ym", ym)
         frames.append(df)
         got += 1

@@ -45,18 +45,22 @@ def _find(*candidates):
 
 FACTOR_STORE_SRC = _find(
     WORK / "fmdata_pkg/factor_store.py",
+    WORK / "fmdata/factor_store.py",
     "/home/ubuntu/fmdata/fmdata/factor_store.py",
 )
 RECIPE_FETCHER_SRC = _find(
     WORK / "fmdata_pkg/recipe_fetcher.py",
+    WORK / "fmdata/recipe_fetcher.py",
     "/home/ubuntu/fmdata/fmdata/recipe_fetcher.py",
 )
 CATALOG_SRC = _find(
     WORK / "store_scripts/build_factor_catalog.py",
+    WORK / "store/scripts/build_factor_catalog.py",
     "/home/ubuntu/fmdata/store/scripts/build_factor_catalog.py",
 )
 FACTOR_QUERY_SRC = _find(
     WORK / "store_scripts/factor_query.py",
+    WORK / "store/scripts/factor_query.py",
     "/home/ubuntu/fmdata/store/scripts/factor_query.py",
 )
 SCREENER_SRC = _find(
@@ -580,8 +584,8 @@ def _stub_screener_imports(monkeypatch, factor_store_stub):
 
 def test_screener_namespaces_and_zero_std(monkeypatch):
     src = SCREENER_SRC.read_text(encoding="utf-8")
-    assert '"cons", "cjpy", "htsc", "sw2", "ts", "rce", "pit", "pit_v8"' in src
-    assert "rce./pit./pit_v8." in src          # 错误提示文案同步
+    assert '"cons", "cjpy", "htsc", "sw2", "ts", "rce", "rce_asof", "pit", "pit_v8"' in src
+    assert "rce./rce_asof./pit./pit_v8." in src          # 错误提示文案同步
     assert "moomoo_iv_history" not in src      # 已上线源移出待接线表
     assert "cboe_iv_surface" not in src
     stub = types.ModuleType("fmdata.factor_store")
@@ -600,9 +604,9 @@ def test_screener_namespaces_and_zero_std(monkeypatch):
     tree = ast.parse(src)
     tuples = [n for n in ast.walk(tree) if isinstance(n, ast.Tuple)
               and all(isinstance(e, ast.Constant) and e.value in
-                      ("cons", "cjpy", "htsc", "sw2", "ts", "rce", "pit", "pit_v8")
-                      for e in n.elts) and len(n.elts) == 8]
-    assert tuples, "应存在 8 元命名空间白名单元组"
+                      ("cons", "cjpy", "htsc", "sw2", "ts", "rce", "rce_asof", "pit", "pit_v8")
+                      for e in n.elts) and len(n.elts) == 9]
+    assert tuples, "应存在 9 元命名空间白名单元组"
 
 
 # ---------- 5. research_data_preflight ----------

@@ -961,7 +961,9 @@ class RecipeFetcher:
                 return {"status": "error", "message": "missing query snapshot"}
             with snapshot.open() as stream:
                 rows = sum(1 for _ in stream) - 1
-            return {"status": "ok", "rows": rows, "file": str(snapshot),
+            meta = next((json.loads(line.split("=", 1)[1]) for line in result.stdout.splitlines()
+                         if line.startswith("FACTOR_META=")), {})
+            return {"status": "ok", "rows": rows, "file": str(snapshot), "observation": meta,
                     "query_id": qid, "result_url": "/factor-results/" + qid}
 
         if output_path and output_path.exists():

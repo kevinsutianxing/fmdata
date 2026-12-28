@@ -650,7 +650,7 @@ def _ts202_fake_pro(monkeypatch, t2, factor_value, month_ends=("20261130",)):
     class FakeDT(datetime):
         @classmethod
         def now(cls, tz=None):
-            return real_dt(2027, 1, 5, 10, 0, tzinfo=tz)
+            return real_dt(2026, 12, 5, 10, 0, tzinfo=tz)  # 夹具仅提供到 11 月末的交易日历
 
     monkeypatch.setattr(t2, "datetime", FakeDT)
 

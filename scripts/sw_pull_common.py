@@ -32,16 +32,22 @@ def sync_sw_universe(universe_path: "str | Path", stock_list_path: "str | Path |
     keep = uni.copy()
     existing = set(keep["ts_code"].astype(str))
     new_codes: list[str] = []
+    live = universe_path.resolve().parent == Path("/data/fmdata/store/factors").resolve()
+    if live and (stock_list_path is None or not Path(stock_list_path).is_file()):
+        raise ValueError("SW stock reference missing")
     if stock_list_path is not None and Path(stock_list_path).exists():
         try:
             sl = pd.read_csv(stock_list_path, dtype=str)
             col = "ts_code" if "ts_code" in sl.columns else ("code" if "code" in sl.columns else None)
+            if live and (col is None or sl[col].nunique()<3000):
+                raise ValueError("incomplete stock reference")
             if col is not None:
                 for c in sl[col].dropna().astype(str):
                     if c and c not in existing:
                         existing.add(c)
                         new_codes.append(c)
         except Exception:
+            if live: raise
             new_codes = []  # stock_list 读不了按「没有新代码」处理，不影响主流程
     if not new_codes:
         return sorted(set(keep["ts_code"].astype(str)))

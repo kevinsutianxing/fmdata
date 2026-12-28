@@ -9,7 +9,7 @@ data/cons7_monthly_*.parquet（append-only，扩展 spine 与 coverage 同步）
 - fy 锚定：快照月(>=202606) = 该月最后一个 snapshot_*.csv，第一 E 年启发式
   (YEAR_MARK{i}=='E' 且 EPS{i} 非空的第 1/2/3 个年份 = fy0/fy1/fy2；整行复制按 SECUCODE 保留首行)
 - eps_fg_1y = fy1/fy0-1 (fy0>0)；eps_fg_cagr2 = (fy2/fy0)**0.5-1 (fy0>0 且 fy2>0)
-- eps_rev_3m = clip(fy0(t)/fy0(t-3)-1, -1, 1)，fy0(t-3)>0.05 噪声门
+- eps_rev_3m = clip(fy0(t)/同一预测财年EPS(t-3)-1, -1, 1)，同一预测财年EPS(t-3)>0.05 噪声门
 - pe_fwd_1y = 月末收盘/fy1 (fy1>0)；月末收盘 ← .openclaw daily_matrix.csv.bak.* 链
   (raw close，月内最后实际交易日；旧 p3_data/daily 冻结止 2026-10，此后以矩阵链为源)
 - rating_buy_ratio = buy/org (org>=1)；rating_cover = log1p(org)；
@@ -91,6 +91,48 @@ def _refresh_snap_index():
             _last_of_month[_d[:6]] = _d  # 后写覆盖 => 每月最后
     return _snap_files, _last_of_month
 
+
+
+def forecast_years(frame):
+    # Match each security by its actual forecast year. Never use a reported actual.
+    s=frame.drop_duplicates("SECUCODE").set_index("SECUCODE")
+    result={}
+    first=pd.Series(np.nan,index=s.index)
+    for i in range(1,5):
+        years=pd.to_numeric(s[f"YEAR{i}"],errors="coerce")
+        values=pd.to_numeric(s[f"EPS{i}"],errors="coerce")
+        ok=s[f"YEAR_MARK{i}"].astype(str).str.strip().str.upper().eq("E") & np.isfinite(values)
+        if (ok & (~years.between(1990,2100) | years.mod(1).ne(0))).any():
+            raise RuntimeError("invalid consensus forecast year")
+        first=first.fillna(years.where(ok))
+        for y in years.loc[ok].unique():
+            col=values.where(ok & years.eq(y))
+            if y in result and (col.notna() & result[y].notna()).any():
+                raise RuntimeError("ambiguous forecast year")
+            result[y]=col if y not in result else result[y].fillna(col)
+    return first,result
+
+
+def revision_same_year(now,prior):
+    years,cur=forecast_years(now)
+    _,base=forecast_years(prior)
+    result=pd.Series(np.nan,index=years.index)
+    for y in cur.keys() & base.keys():
+        den=base[y].reindex(years.index)
+        value=(cur[y]/den.where(den>.05)-1).clip(-1,1)
+        result=result.fillna(value.where(years.eq(y)))
+    return result,years
+
+
+def snapshot_revision(ym):
+    _,dates=_refresh_snap_index()
+    lag=prev_n(ym,3)
+    if ym not in dates or lag not in dates:
+        raise RuntimeError("monthly EPS snapshots missing")
+    result,years=revision_same_year(*[pd.read_csv(f"{SNAP}/snapshot_{dates[k]}.csv") for k in (ym,lag)])
+    if not result.notna().any():
+        raise RuntimeError("no comparable EPS forecast years")
+    return result,years
 
 def fy_source(ym):
     """(fy0, fy1, fy2) 按月取；面板月用面板，否则月末快照。"""
@@ -262,8 +304,11 @@ def main():
         "eps_fg_1y": f1 / f0.where(f0 > 0) - 1,
         "eps_fg_cagr2": (f2 / f0.where((f0 > 0) & (f2 > 0))).pow(0.5) - 1,
     }
-    pf0, _, _, _ = fy_source(prev_n(ym, 3))
-    row["eps_rev_3m"] = (f0 / pf0.where(pf0 > 0.05) - 1).clip(-1, 1)
+    if prev_n(ym,3)>PANEL_END:
+        row["eps_rev_3m"],revision_year=snapshot_revision(ym)
+    else:
+        pf0, _, _, _ = fy_source(prev_n(ym,3))
+        row["eps_rev_3m"]=(f0/pf0.where(pf0>.05)-1).clip(-1,1)
 
     _refresh_snap_index()   # 惰性索引: 面板月分支不经 fy_source 建索引, 这里显式建一次
     d = _last_of_month[ym]
@@ -303,6 +348,12 @@ def main():
     spine_new = pd.concat([spine_base, pd.DataFrame({"ym": [ym] * len(spine_codes), "ts_code": spine_codes})],
                           ignore_index=True)
     cov_path = f"{DATA_DIR}/cons7_monthly_coverage.csv"
+    if prev_n(ym,3)>PANEL_END and status!="repair":
+        tags=revision_year.reindex(codes).rename("forecast_year").rename_axis("ts_code").reset_index()
+        tags["ym"]=ym
+        tags["current_snapshot"]=d
+        tags["prior_snapshot"]=_last_of_month[prev_n(ym,3)]
+        atomic_write_parquet(tags,f"{DATA_DIR}/cons7_revision_year_{ym}.parquet")
     atomic_write_parquet(cons_new, cons_pq)
     atomic_write_parquet(spine_new, spine_pq)
     cov_all = cons_new.groupby("ym")[FACTORS].apply(lambda g: g.notna().mean())

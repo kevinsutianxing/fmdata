@@ -149,7 +149,7 @@ def csi1800_codes_for_dates(tds: list[str], fallback_codes: list[str] | None = N
         df["at"] = pd.to_datetime(df["active_to"], errors="coerce").dt.date
         for td in tds:
             d = datetime.strptime(td, "%Y%m%d").date()
-            act = df[(df["af"] <= d) & (df["at"].isna() | (df["at"] > d))]
+            act = df[(df["af"] <= d) & (df["at"].isna() | (df["at"] >= d))]
             codes.update(act["ticker_id"].unique().tolist())
     return sorted(codes)
 
@@ -322,6 +322,26 @@ def refresh_sw_raw(mids: list[tuple[str, str]]) -> None:
     gc.collect()
 
 
+def reconcile_manifest(root, factors, target):
+    path = root / "manifest.json"
+    indexed = {}
+    for f in sorted(set(factors)):
+        files = sorted(p.name for p in (root / f).glob("*.parquet"))
+        if not files:
+            raise RuntimeError("missing TS M15 files for " + f)
+        indexed[f] = {"files": files}
+    old = json.loads(path.read_text()) if path.exists() else {}
+    if old.get("factors") == indexed and old.get("n_dates_target") == target:
+        return
+    data = dict(old, factors=indexed, n_dates_target=target,
+                updated_at=datetime.now(ZoneInfo("Asia/Shanghai")).isoformat())
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False))
+    if json.loads(tmp.read_text()) != data:
+        raise IOError("TS M15 manifest verification failed")
+    os.replace(tmp, path)
+
+
 def refresh_ts202(mids: list[tuple[str, str]]) -> None:
     if ENV_PATH.exists():
         load_dotenv(ENV_PATH)
@@ -346,7 +366,9 @@ def refresh_ts202(mids: list[tuple[str, str]]) -> None:
 
     todo = [(f, d) for f in factors for d in mid_tds if (f, d) not in have]
     log(f"[ts202] factors={len(factors)}, dates={len(mid_tds)}, already_done={len(have)}, todo={len(todo)}")
+    # Backfills can add complete factors outside this job. Reconcile even on no-op.
     if not todo:
+        reconcile_manifest(ts_root, factors, len(mid_tds))
         return
 
     def flush_factor(fname: str, frames: list[pd.DataFrame]) -> None:

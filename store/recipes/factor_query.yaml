@@ -1,8 +1,10 @@
 category: factors
-description: '统一因子查询门面: POST /fetch/factor_query 直接带 body {"params":{factor_id,trade_date?,ts_code?}}(2026-10-09起,免改YAML); 或改 fetch.params, 结果在 /data/factor_query
-  (共享旧接口，仅供单用户。并发请携相同鉴权 GET 回包 result_url，CSV 有效24小时。月频请传YYYYMM。统一长表 factor_name,ts_code,trade_date,factor_value). params: factor_id 必填(sw.动量/ts.alpha101_1/cons.eps_fg_1y/cjpy.<名>,
-  全目录见 /data/factor_catalog); trade_date 选填 YYYYMMDD; ts_code 选填(cjpy 源必填, ts 源与 trade_date
-  至少其一). sw/cons 本地切片, ts 按需拉 tushare(试用态每日约1000次配额,09-14实测6次/s无阻), cjpy 走天软'
+description: >-
+  POST /fetch/factor_query 传 params.factor_id、trade_date、ts_code。
+  用同一鉴权读取 result_url。ts.* 和 cjpy.* 默认读本地冻结截面，ts_live.*、cjpy_live.* 显式查询上游已过日期，不作为历史冻结值。
+  月末用 YYYYMM 或真实月末交易日，月中使用 YYYY-MM-M15。sw2.* 为现役申万，sw.* 已退役。
+  新研究优先 rce_asof.*，rce.* 限旧版复现。SUE 的历史复核范围见 observation.review。
+  V8 信号月末后统一交付，观测日不等于可用日。版本见 observation。
 fetch:
   command: python3 /home/ubuntu/fmdata/store/scripts/factor_query.py
   func: agent
