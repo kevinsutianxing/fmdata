@@ -12,8 +12,8 @@
 
 🔴全部 research_only, 禁回测 (研报衍生序列, PIT 未验证, 服务端滚动窗可能重写)。
 
-用法: python3 fetch_htsc_mcp.py {global|quadrant|emotion|hkshort|all}
-cron : 每周二 08:27 CST (flock 防重入), 失败走 send_feishu_alert.sh
+用法: python3 fetch_htsc_mcp.py {global|quadrant|emotion|hkshort|all|daily}
+cron : 每日 08:27 CST 探测，周二全量核查 (flock 防重入), 失败走 send_feishu_alert.sh
 密钥 : /data/fmdata/.env 的 HTSC_MCP_URL / HTSC_APP_KEY
 """
 import argparse
@@ -270,20 +270,28 @@ def fetch_hkshort(htsc):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["global", "quadrant", "emotion", "hkshort", "all"])
+    ap.add_argument("cmd", choices=["global", "quadrant", "emotion", "hkshort", "all", "daily"])
     args = ap.parse_args()
     STORE.mkdir(parents=True, exist_ok=True)
     htsc = HTSC(load_env())
+    if args.cmd == "daily":
+        import sys
+        from htsc_delivery import daily
+        raise SystemExit(daily(sys.modules[__name__], htsc))
     jobs = {"global": fetch_global, "quadrant": fetch_quadrant,
             "emotion": fetch_emotion, "hkshort": fetch_hkshort}
     keys = list(jobs) if args.cmd == "all" else [args.cmd]
+    failed = False
     for k in keys:
         try:
             jobs[k](htsc)
         except Exception as e:
-            log(f"{k} 失败: {e}")
+            failed = True
+            log(f"{k} 失败: {type(e).__name__}")
             if args.cmd != "all":
                 raise
+    if failed:
+        raise SystemExit(1)
     log("done.")
 
 
