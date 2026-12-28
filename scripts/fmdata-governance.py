@@ -1007,7 +1007,7 @@ def audit_factor_library(send_alert=True):
             if any(k in str(fid) for k in ("MARKET_SENTIMENT__", "SENTIMENT_TIMING_")):
                 continue
             # 2026-12-14: 补上 rce / pit / pit_v8 三个命名空间(此前只抽五源,新库没人探)
-            if s not in picks and s in ("ts", "sw2", "cons", "cjpy", "htsc", "rce", "pit", "pit_v8") and fid:
+            if s not in picks and s in ("ts", "sw2", "cons", "cjpy", "htsc", "rce", "rce_asof", "pit", "pit_v8") and fid:
                 picks[s] = fid
         for src, fid in sorted(picks.items()):
             try:
