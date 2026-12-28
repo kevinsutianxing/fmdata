@@ -328,7 +328,7 @@ def test_load_cache_accepts_only_usable_cache(tmp_path):
     assert mod.load_cache(path, LISTED + ["999999.SZ"], days) is None           # 名单里多了股票
     holed = table[~table["trade_date"].isin(days[100:200])]
     mod.save_cache(holed, path)
-    assert mod.load_cache(path, LISTED, days) is None                          # 窗口中间少了 100 天
+    assert mod.load_cache(path, LISTED, days) is not None                      # 内部空洞可定位修复
     wrong_types = table.copy()
     wrong_types["close"] = wrong_types["close"].astype(str)
     mod.save_cache(wrong_types, path)
@@ -371,7 +371,7 @@ def test_cache_path_scans_the_table_a_constant_number_of_times(tmp_path, monkeyp
     real = mod._days
     monkeypatch.setattr(mod, "_days", lambda frame: calls.append(1) or real(frame))
     mod.load_cache(str(tmp_path / "bars.parquet"), LISTED, _window())
-    assert len(calls) == 1 and calls.clear() is None
+    assert len(calls) <= 1 and calls.clear() is None
     how = mod.collect_bars(pro, LISTED, _window(), str(tmp_path / "bars.parquet"))[1]
     assert how == "用缓存，没调上游" and len(calls) <= 5     # load_cache、补缺、剔最后一天各一次：是常数，不是天数
 
@@ -404,7 +404,7 @@ def test_collect_bars_refreshes_when_asked_or_when_cache_has_a_thin_day(tmp_path
     mod.save_cache(damaged, path)
     pro.calls.clear()
     fixed, how = _collect(tmp_path, pro)
-    assert how.startswith("整窗重取") and len(pro.calls) == mod.WINDOW_DAYS     # 作废、整窗重取
+    assert pro.fetched_days() == [hole]   # 只修复不完整截面
     pd.testing.assert_frame_equal(fixed, table)
 
 
@@ -452,14 +452,14 @@ def test_window_reproduces_full_history_indicators():
 
 # ── main ────────────────────────────────────────────────────────────────────
 
-def test_main_skips_upstream_and_rewrites_identical_file_when_current(tmp_path, monkeypatch):
+def test_main_skips_upstream_and_preserves_file_when_current(tmp_path, monkeypatch):
     _calendar_on(tmp_path, monkeypatch)
     out = Path(mod.STORE) / "market" / "tech_signals.csv"
     before = _table(out, END)
     old_mtime = out.stat().st_mtime - 3600
     os.utime(out, (old_mtime, old_mtime))
     assert _run_main(monkeypatch, tmp_path, None, "--now", TUE_EVENING.isoformat()) == 0   # 调了上游就会 pytest.fail
-    assert out.read_bytes() == before and out.stat().st_mtime > old_mtime
+    assert out.read_bytes() == before and out.stat().st_mtime == old_mtime
     assert not os.path.exists(str(out) + ".tmp") and not (tmp_path / "bars.parquet").exists()
 
 
@@ -492,14 +492,14 @@ def test_main_next_day_fetches_only_that_day(tmp_path, monkeypatch):
     assert set(mod._days(pd.read_parquet(tmp_path / "bars.parquet"))) == set(_window(NEXT))
 
 
-def test_main_refreshes_the_whole_window_on_sunday(tmp_path, monkeypatch):
+def test_main_initializes_missing_cache_on_sunday(tmp_path, monkeypatch):
     _calendar_on(tmp_path, monkeypatch)
     _store_list()
     out = Path(mod.STORE) / "market" / "tech_signals.csv"
     _table(out, NEXT)                                                     # 表已经最新
     pro = FakePro(_market())
     assert _run_main(monkeypatch, tmp_path, pro, "--now", SUNDAY.isoformat()) == 0
-    assert len(pro.calls) == mod.WINDOW_DAYS and len(pd.read_csv(out)) == len(LISTED)   # 周日照样整窗重取
+    assert len(pro.calls) == mod.WINDOW_DAYS and len(pd.read_csv(out)) == len(LISTED)   # 空缓存初始化
 
 
 def test_main_force_recomputes_with_cache(tmp_path, monkeypatch):
@@ -578,3 +578,27 @@ def test_main_raises_without_token_when_fetching_and_skips_when_current(tmp_path
     monkeypatch.setattr(sys, "argv", ["compute_tech_signals.py", "--cache", str(tmp_path / "bars.parquet"), "--now", TUE_EVENING.isoformat()])
     with pytest.raises(RuntimeError, match="TUSHARE_TOKEN 未设置"):
         mod.main()
+
+
+def test_rotation_covers_history_and_recent_every_week():
+    import datetime
+    dates = _window()
+    coverage = set()
+    for i in range(8):
+        chosen = mod.review_days(dates, datetime.date(2026,12,6) + datetime.timedelta(weeks=i))
+        assert set(dates[-5:]) <= chosen
+        assert len(chosen) < len(dates) // 4
+        coverage.update(chosen)
+    assert coverage == set(dates)
+
+
+def test_partial_cache_only_repairs_missing_dates(tmp_path):
+    days = _window()
+    pro = FakePro(_market())
+    panel, _ = _collect(tmp_path, pro)
+    missing = days[8:10]
+    mod.save_cache(panel[~panel.trade_date.isin(missing)], str(tmp_path / "bars.parquet"))
+    pro.calls.clear()
+    rebuilt, _ = _collect(tmp_path, pro)
+    assert pro.fetched_days() == missing
+    pd.testing.assert_frame_equal(rebuilt, panel)

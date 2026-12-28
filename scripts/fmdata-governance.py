@@ -40,7 +40,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-sys.path.insert(0, "/home/ubuntu/fmdata/store/scripts")  # 统一交易日历模块（只用标准库）
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "store/scripts"))  # 统一交易日历模块（只用标准库）
 try:
     import trade_calendar
 except ImportError:
@@ -815,6 +816,8 @@ def refresh_recipes(force=False):
     skipped_static = 0     # static 表与带 retired 的配方：直刷必 502（SZ3-006 追记）
     no_new_session = _a_share_no_new_session() if not force else False
 
+    from fmdata.refresh_gate import Batch, FUNCTIONS, INDUSTRIES, FUNDS
+    batch = Batch()
     owned = set() if force else morning_owned(HOME, datetime.now())
     for name, info in recipes.items():
         if name in owned and info.get("category") == "overseas":
@@ -862,7 +865,9 @@ def refresh_recipes(force=False):
                 continue
 
         for attempt in range(2):
-            result = curl_json(f"{FMDATA_URL}/fetch/{name}", method="POST", timeout=FETCH_HTTP_TIMEOUT)
+            body = {"params":{"force":True}} if force and name in (*FUNCTIONS, *INDUSTRIES, *FUNDS, "analyst_consensus") else None
+            result = batch.run(name, lambda: curl_json(f"{FMDATA_URL}/fetch/{name}",
+                               method="POST", data=body, timeout=FETCH_HTTP_TIMEOUT))
             observed = preopen_current(name, result, force)
             if observed:
                 break
@@ -876,6 +881,18 @@ def refresh_recipes(force=False):
                 result = {"error":"invalid refresh result"}
             if "error" not in result:
                 break
+            if result.get("blocked"):
+                break
+            if name == "actual_financials" and not force:
+                # The writer already performed its own second full comparison.
+                review = Path(HOME) / "fmdata/store/fundamentals/actual_financials.review.json"
+                if review.is_file() and 0 <= time.time() - review.stat().st_mtime <= 120:
+                    try:
+                        if json.loads(review.read_text()).get("pending") is True:
+                            result = {"error":"withdrawal review pending after internal recheck"}
+                            break
+                    except (ValueError, OSError):
+                        pass
             if not attempt:
                 time.sleep(5)
         if observed:
@@ -886,12 +903,14 @@ def refresh_recipes(force=False):
             log(f"  ❌ {name}: {result['error']}", "WARN")
             failed += 1
             failed_names.append(name)
+            batch.reject(name)
         else:
             rows = result.get("rows", "?")
             mark = "未变化" if result.get("status") == "unchanged" else "✅"
             log(f"  {mark} {name} ({freq}): {rows} rows")
             refreshed += 1
 
+    log(f"  FMData 刷新请求 {batch.stats['requests']} 次，复用同班已核验结果 {batch.stats['shared']} 次")
     log(f"  刷新完成: {refreshed} OK, {failed} failed, {skipped_freq} 跳过(频率未到), "
         f"{skipped_external} 跳过(专属cron维护), {skipped_closed} 跳过(A股休市), "
         f"{skipped_static} 跳过(static/退役), {no_new} 盘前已核对")

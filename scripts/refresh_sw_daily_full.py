@@ -10,14 +10,15 @@
 sw_daily.csv 是单一源; 其余 5 个文件均由 derive_derived_files 从它派生,
 全带横杠 (消费者契约)。消灭旧的 refresh_sw_pe_pb/refresh_sw_data 多写者格式冲突。
 """
-import time
-from datetime import datetime, timedelta
-
-import pandas as pd
+import sys
 from pathlib import Path
-import tushare as ts
+import pandas as pd
 
-STORE = Path("/home/ubuntu/fmdata/store")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from fmdata.config import STORE_DIR
+from fmdata.market_increment import run
+
+STORE = STORE_DIR
 SW_DAILY = STORE / "market/sw_daily.csv"
 
 # 申万一级 ts_code -> 行业名 (静态映射)。不读 sw_daily.csv 的 name 列 (99.5% 为空),
@@ -60,7 +61,7 @@ def derive_derived_files(sw_df):
 
     # sw_daily_v2 (long, 11 列)
     v2 = df[[c for c in V2_COLS if c in df.columns]].sort_values(['trade_date', 'ts_code'])
-    v2.to_csv(market / "sw_daily_v2.csv", index=False)
+    result = {market / "sw_daily_v2.csv": (v2, ["trade_date", "ts_code"])}
 
     # 4 个 wide: date × 行业。pe 的少量 null 保留 NaN (源数据如此, 占比 <0.01%, 不 ffill)
     last = None
@@ -72,66 +73,14 @@ def derive_derived_files(sw_df):
                                values=col, aggfunc='first')
                   .sort_index().reset_index()
                   .rename(columns={'trade_date': 'date'}))
-        last.to_csv(market / out, index=False)
-
-    print(f"derive: sw_daily_v2 {len(v2)} rows; wide {len(last)} dates × {last.shape[1]-1} industries")
+        result[market / out] = (last, ["date"])
+    return result
 
 
 def main():
-    pro = ts.pro_api()
-    industries = pro.index_classify(level='L1', src='SW2021')
-    codes = industries['index_code'].tolist()
-    names = industries['industry_name'].tolist()
-    print(f"共 {len(codes)} 个一级行业")
-
-    # 增量起点: 仅看 sw_daily.csv (单一源), 不再看派生文件
-    start_date = None
-    if SW_DAILY.exists():
-        old = pd.read_csv(SW_DAILY)
-        if not old.empty and 'trade_date' in old.columns:
-            last = pd.to_datetime(str(old['trade_date'].max()))
-            start_date = (last + timedelta(days=1)).strftime("%Y%m%d")
-            print(f"增量更新从 {start_date} 开始")
-
-    all_rows = []
-    for i, (code, name) in enumerate(zip(codes, names)):
-        try:
-            params = {"ts_code": code, "end_date": "20991231"}
-            if start_date:
-                params["start_date"] = start_date
-            df = pro.sw_daily(**params)
-            if df is not None and not df.empty:
-                all_rows.append(df)
-                print(f"  [{i+1}/{len(codes)}] {name}({code}): +{len(df)} 条")
-            else:
-                print(f"  [{i+1}/{len(codes)}] {name}({code}): 无新数据")
-            time.sleep(0.5)
-        except Exception as e:
-            print(f"  [{i+1}/{len(codes)}] {name}({code}): 错误 {e}")
-
-    if not all_rows:
-        print("无新数据")
-        return
-
-    combined = pd.concat(all_rows, ignore_index=True)
-    combined = combined.sort_values(['trade_date', 'ts_code']).reset_index(drop=True)
-    print(f"合计 {len(combined)} 条新数据")
-
-    # 追加到 sw_daily (long, trade_date 保持无横杠 —— 历史格式不动)
-    if SW_DAILY.exists():
-        old = pd.read_csv(SW_DAILY)
-        combined_full = pd.concat([old, combined], ignore_index=True)
-        # trade_date 两边同源同格式 (无横杠), drop_duplicates 安全;
-        # 增量 start_date=last+1 保证无重叠 (结构性保护)
-        combined_full = combined_full.drop_duplicates(subset=['ts_code', 'trade_date'], keep='last')
-        combined_full = combined_full.sort_values(['trade_date', 'ts_code']).reset_index(drop=True)
-    else:
-        combined_full = combined
-    combined_full.to_csv(SW_DAILY, index=False)
-    print(f"sw_daily: {len(combined_full)} total rows")
-
-    derive_derived_files(combined_full)
-    print("Done!")
+    # The legacy mining industry stays in the mapping for historical display only.
+    symbols = {code: code for code in CODE_MAP if code != "801020.SI"}
+    run(SW_DAILY, symbols, derive_derived_files)
 
 
 if __name__ == "__main__":

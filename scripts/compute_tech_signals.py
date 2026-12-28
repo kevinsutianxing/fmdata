@@ -3,8 +3,8 @@
 
 2026-12-08 起不再每班把 1,788 只股票 2025 年以来的日线各拉一遍（1,788 次调用，每次只为了留最后一行）：
   - 日线按交易日取（一次调用是全市场一天），只留名单里的股票，存进 CACHE（parquet）；以后每班只补缓存里没有的交易日
-    （平时 1 次）。缓存读不了、名单里多了股票、窗口中间缺日子、--refresh、周日那班 → 整个窗口重取。
-  - 表里已经到最近一个已收盘的交易日就不调上游，原样重写文件（治理 Phase 4b 按修改时间判这班跑没跑）。
+    （平时 1 次）。周日检查最近 5 日及轮换的 1/8 历史，缺日只补缺日。
+  - 表里已经到最近一个已收盘的交易日就不调上游，不改数据文件时间。
   - 算法（compute_signals）一行没改。窗口取 WINDOW_DAYS 根：递推类指标要暖机，RSI_24 最慢。2026-12-08 拿生产表
     1,788 只逐列对过：只有 RSI_24 有差（最大 5.5e-6，RSI 是 0～100 的刻度），其余列 1e-10 以内。这点差来自两边暖机的
     起点不同（老算法从 2025-01-01 起算，自己也带着同量级的截断误差）；窗口只取 250 根时 RSI_24 会差到 0.02。
@@ -12,7 +12,6 @@
 import argparse
 import datetime as dt
 import os
-import shutil
 import sys
 import time
 import pandas as pd
@@ -24,7 +23,8 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 log = logging.getLogger(__name__)
 
 STORE = os.environ.get("FMDATA_STORE", "/home/ubuntu/fmdata/store")
-sys.path.insert(0, "/home/ubuntu/fmdata/store/scripts")   # 统一交易日历 trade_calendar（纯标准库）
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+sys.path.insert(0, os.path.join(sys.path[0], "store/scripts"))   # 统一交易日历 trade_calendar（纯标准库）
 import trade_calendar  # noqa: E402
 
 ENV_FILE = os.environ.get("FMDATA_ENV_FILE", "/home/ubuntu/fmdata/.env")
@@ -148,12 +148,24 @@ def fetch_days(pro, codes: list[str], days: list[str]) -> pd.DataFrame:
     wanted = set(codes)
     sizes, parts = {}, []
     for day in days:
-        df = pro.daily(trade_date=day, fields=FIELDS)
+        df = None
+        if __name__ == "__main__" and day == days[-1] and "--refresh" not in sys.argv and "--out" not in sys.argv:
+            from fmdata.session_reader import cached
+            local = cached("daily_matrix", day)
+            if local is not None:
+                df = local[FIELDS.split(",")].copy()
+        if df is None:
+            if __name__ == "__main__":
+                from fmdata.vendor_usage import count
+                count("ts", "daily")
+            df = pro.daily(trade_date=day, fields=FIELDS)
         sizes[day] = 0 if df is None else len(df)
         if df is None or df.empty:
             continue
         if len(df) >= TUSHARE_ROW_CAP:
             raise RuntimeError(f"{day} 全市场 {len(df)} 行，触到 tushare 单次上限 {TUSHARE_ROW_CAP}，结果会缺股票")
+        if not df.trade_date.astype(str).eq(day).all() or df.ts_code.duplicated().any():
+            raise RuntimeError("Duplicate or misdated Tushare session")
         parts.append(df[df["ts_code"].isin(wanted)])
     for day, n in sizes.items():
         if n < MIN_MARKET_ROWS and day != days[-1]:
@@ -188,7 +200,7 @@ def thin_days(table: pd.DataFrame, except_day: str = "") -> list[str]:
 
 
 def load_cache(path: str, codes: list[str], days: list[str]) -> pd.DataFrame | None:
-    """缓存能用要同时满足：读得出来、列对、名单里的股票都在、缺的日子只在窗口最末尾（最新几天还没出）。
+    """缓存能用要同时满足：读得出来、列对、名单里的股票都在、无重复行，可按日期补缺。
     别的情况一律返回 None（= 整个窗口重取）。"""
     try:
         table = pd.read_parquet(path)
@@ -200,37 +212,42 @@ def load_cache(path: str, codes: list[str], days: list[str]) -> pd.DataFrame | N
         return None
     if not set(codes) <= set(table["ts_code"].astype(str)):
         return None
-    have = _days(table)                    # 只算一次：这张表有九十万行，放进下面的循环里就是几百遍
-    missing = [day for day in days if day not in have]
-    return None if missing != days[len(days) - len(missing):] else table
+    return None if table.duplicated(["ts_code", "trade_date"]).any() else table
 
 
-def collect_bars(pro, codes: list[str], days: list[str], cache_path: str, refresh: bool = False) -> tuple[pd.DataFrame, str]:
-    """窗口内全部日线（长表），和「这一次怎么拿的」。
+def review_days(days, today):
+    # Stable assignment across rolling windows. Each date is revisited every eight weeks.
+    bucket = (today.toordinal() // 7) % 8
+    return set(days[-5:]) | {d for d in days if dt.datetime.strptime(d, "%Y%m%d").toordinal() % 8 == bucket}
 
-    平时缓存里只缺最新一两天（甚至不缺）→ 只补缺的那几个交易日；缓存不能用、名单里多了股票、refresh=True
-    → 整个窗口重取。缓存里有哪天的股票没到齐 → 作废重取；重取回来还是没到齐 → 抛错。"""
+
+def collect_bars(pro, codes, days, cache_path, refresh=False, review=()):
     table = None if refresh else load_cache(cache_path, codes, days)
+    keys = ["trade_date", "ts_code"]
     if table is None:
+        if not refresh and os.path.exists(cache_path):
+            raise RuntimeError("Unusable cache or changed universe; review before --refresh")
         table = fetch_days(pro, codes, days)
         how = f"整窗重取 {len(days)} 个交易日"
     else:
-        have = _days(table)                # 只算一次，理由同 load_cache
-        missing = [day for day in days if day not in have]
+        table = table[table.trade_date.astype(str).isin(days) & table.ts_code.isin(codes)].copy()
+        have = _days(table)
+        need = set(days) - have | set(review) | set(thin_days(table))
+        missing = [d for d in days if d in need]
         if missing:
             fresh = fetch_days(pro, codes, missing)
-            if not fresh.empty:                    # 空表（各列都是 object）不并进去，免得把列的类型带偏
-                table = pd.concat([table, fresh], ignore_index=True)
+            mask = table.trade_date.astype(str).isin(missing)
+            if not pd.MultiIndex.from_frame(table.loc[mask, keys]).isin(pd.MultiIndex.from_frame(fresh[keys])).all():
+                raise RuntimeError("Revision would remove historical quotes")
+            if not fresh.empty:
+                table = pd.concat([table.loc[~mask], fresh], ignore_index=True)
             how = f"用缓存，只补 {len(missing)} 个交易日"
         else:
             how = "用缓存，没调上游"
-    table = table[table["trade_date"].astype(str).isin(days)].reset_index(drop=True)   # 窗口外的旧日子不留
-    bad = thin_days(table, days[-1])
+    table = table.sort_values(keys).reset_index(drop=True)
+    bad = set(thin_days(table, days[-1])) | (set(days[:-1]) - _days(table))
     if bad:
-        if how.startswith("整窗"):
-            raise RuntimeError(f"这些交易日名单里的股票没到齐：{', '.join(bad)}")
-        log.warning("缓存里有交易日股票没到齐，整个窗口重取")
-        return collect_bars(pro, codes, days, cache_path, refresh=True)
+        raise RuntimeError(f"这些交易日名单里的股票没到齐：{', '.join(sorted(bad))}")
     return drop_unfinished_last_day(table, days, len(codes)), how
 
 
@@ -258,13 +275,6 @@ def write_atomic(frame: pd.DataFrame, path: str) -> None:
     os.replace(temp, path)
 
 
-def rewrite(path: str) -> None:
-    """内容不变，只刷新修改时间。"""
-    temp = path + ".tmp"
-    shutil.copyfile(path, temp)
-    os.replace(temp, path)
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description="Compute technical signals for tech-indicators stocks.")
     parser.add_argument("--force", action="store_true", help="表已经最新也重算")
@@ -281,11 +291,19 @@ def main() -> int:
         end = now.astimezone(CN_TZ).date()
     out_path = args.out or os.path.join(STORE, "market", "tech_signals.csv")
     cache_path = args.cache or (args.out + ".bars.parquet" if args.out else CACHE)
-    sunday = now.astimezone(CN_TZ).weekday() == 6      # 周日那班不看表新不新：整窗重取一遍，带进上游对历史的修正
+    today = now.astimezone(CN_TZ).date()
+    marker = cache_path + ".reviewed"
+    try:
+        with open(marker) as f:
+            reviewed = f.read().strip() == today.isoformat()
+    except FileNotFoundError:
+        reviewed = False
+    sunday = today.weekday() == 6 and not reviewed and not args.end
 
-    if not args.force and not sunday and up_to_date(out_path, now):
+    if not (args.force or args.refresh or args.end or sunday) and up_to_date(out_path, now):
         log.info(f"表里已到最近一个已收盘的交易日 {existing_latest(out_path)}，这一班不调上游")
-        rewrite(out_path)
+        from fmdata.vendor_usage import record
+        record("tech_signals", "current")
         return 0
 
     pro = ts.pro_api(resolve_token())
@@ -299,7 +317,8 @@ def main() -> int:
     codes = ti["ts_code"].tolist()
     days = window_days(end)
     started = time.time()
-    table, how = collect_bars(pro, codes, days, cache_path, refresh=args.refresh or sunday)
+    table, how = collect_bars(pro, codes, days, cache_path, refresh=args.refresh,
+                              review=review_days(days, today) if sunday else ())
     log.info(f"{len(codes)} 只股票，{how}；窗口 {len(days)} 个交易日 {days[0]}..{days[-1]}，共 {len(table)} 行，"
              f"这一步 {time.time() - started:.0f} 秒")
     if how != "用缓存，没调上游":
@@ -326,7 +345,14 @@ def main() -> int:
             continue
 
     result = pd.DataFrame(all_results)
+    if result.empty or (os.path.isfile(out_path) and existing_latest(out_path)
+                        and str(result.trade_date.max()) < existing_latest(out_path)):
+        raise RuntimeError("Refusing to regress technical indicators")
     write_atomic(result, out_path)
+    if sunday:
+        with open(marker + ".tmp", "w") as stream:
+            stream.write(today.isoformat())
+        os.replace(marker + ".tmp", marker)
     log.info(f"Saved {len(result)} rows to {out_path}")
     return 0
 

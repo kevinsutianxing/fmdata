@@ -107,6 +107,21 @@ def main(argv=None):
     today = now_cn.strftime("%Y-%m-%d")
     today_compact = now_cn.strftime("%Y%m%d")
 
+    # The weekly detail job can precede the early governance batch by an hour.
+    # Only reuse its identical, recent snapshot. Do not suppress the evening check.
+    if args.only_consensus and not json.loads(os.environ.get("FMDATA_PARAMS") or "{}").get("force"):
+        current = STORE / "fundamentals" / "analyst_consensus.csv"
+        snapshot = SNAP_DIR / f"snapshot_{today_compact}.csv"
+        if (current.is_file() and snapshot.is_file() and not current.is_symlink()
+                and not snapshot.is_symlink() and 0 <= now_cn.timestamp() - snapshot.stat().st_mtime < 7200
+                and current.stat().st_size and current.read_bytes() == snapshot.read_bytes()):
+            checked = pd.read_csv(current, dtype=str)
+            if (not checked.empty and {"SECUCODE", "RATING_ORG_NUM"} <= set(checked)
+                    and checked.SECUCODE.notna().all() and not checked.SECUCODE.duplicated().any()
+                    and json.loads(REG_PATH.read_text())["datasets"]["analyst_consensus"]["rows"] == len(checked)):
+                print("Verified recent consensus delivery. No new request.")
+                return 0
+
     # ── 0. QG 代理池 (CLAUDE.md 铁律: akshare 禁止裸连东财/同花顺) ──
     _qg_proxy_url = _get_qg_proxy()
     if not _qg_proxy_url:
@@ -119,6 +134,8 @@ def main(argv=None):
     print("Fetching analyst_consensus (EM)...")
     df = ak.stock_profit_forecast_em(symbol="")
     mapped = map_profit_forecast(df, now_cn.year)
+    if mapped.empty or mapped.SECUCODE.isna().any() or mapped.SECUCODE.duplicated().any():
+        raise ValueError("Unverified consensus coverage")
     _atomic_write_csv(mapped, STORE / "fundamentals" / "analyst_consensus.csv")
     # Save weekly snapshot for historical accumulation
     _atomic_write_csv(mapped, SNAP_DIR / f"snapshot_{today_compact}.csv")

@@ -627,6 +627,18 @@ class RecipeFetcher:
             return {"status": "error", "message": "no func specified in recipe"}
 
         from fmdata.fetcher import TushareFetcher
+        from fmdata.refresh_gate import BASIC, contract, refresh_snapshot
+        params_override = getattr(self, "params_override", None) or {}
+        if contract(name, recipe) and set(params_override) <= {"force"}:
+            if name in BASIC:
+                from fmdata.registry import load_recipe
+                if not all(contract(n, load_recipe(n) or {}) for n in BASIC):
+                    raise ValueError("Paired daily_basic recipe changed")
+            return refresh_snapshot(
+                STORE_DIR, name,
+                lambda func, day: TushareFetcher()._call(func, None, trade_date=day),
+                force=params_override.get("force") is True,
+            )
         tushare = TushareFetcher()
         params = dict(fetch_cfg.get("params", {}))
         # Resolve "latest" sentinel → most recent trade day, so tushare recipes can
@@ -985,6 +997,25 @@ class RecipeFetcher:
             return {"status": "ok", "rows": rows, "file": str(snapshot), "observation": meta,
                     "query_id": qid, "result_url": "/factor-results/" + qid}
 
+        from fmdata.refresh_gate import FUNDS, INDUSTRIES
+        if name in FUNDS + INDUSTRIES and Path(argv[1]).name in ("refresh_sw_daily_full.py", "refresh_etf_daily.py"):
+            from fmdata.registry import load_recipe
+            group = FUNDS if name in FUNDS else INDUSTRIES
+            delivery = next((json.loads(line.split("=", 1)[1]) for line in result.stdout.splitlines()
+                             if line.startswith("DELIVERY=")), {})
+            if set(delivery) != set(group):
+                raise ValueError("Unconfirmed market delivery")
+            for member in group:
+                meta = load_recipe(member) or {}
+                if (meta.get("file") != f"market/{member}.csv"
+                        or meta.get("fetch", {}).get("command") != command
+                        or not (STORE_DIR / meta["file"]).is_file() or delivery[member] <= 0):
+                    raise ValueError("Unverified companion dataset")
+            after = output_path.stat()
+            same = before and (before.st_ino, before.st_mtime_ns) == (after.st_ino, after.st_mtime_ns)
+            return dict(status="unchanged" if same else "ok", rows=delivery[name],
+                        delivered=delivery, file=str(output_path))
+
         if output_path and output_path.exists():
             rows = sum(1 for _ in open(output_path)) - 1
             after = output_path.stat()
@@ -1128,6 +1159,9 @@ def fetch_dataset(name: str, params_override: dict | None = None) -> dict:
                     "recipe": recipe,
                 })
             update_dataset_stats(name, rows=rows)
+            for peer, peer_rows in result.get("delivered", {}).items():
+                if peer != name and get_dataset(peer):
+                    update_dataset_stats(peer, rows=peer_rows)
 
     return result
 

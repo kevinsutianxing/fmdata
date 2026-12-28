@@ -144,11 +144,11 @@ def test_run_full_fetches_by_year_and_writes_csv_parquet_manifest(tmp_path):
     assert list(tw.columns) == ["trade_date", "code", "SIGNAL", "SCORE"]
 
 
-def test_run_skips_upstream_when_up_to_date_on_weekday_and_refreshes_mtime(tmp_path):
+def test_run_skips_upstream_when_up_to_date_on_weekday_and_preserves_mtime(tmp_path):
     out_dir = tmp_path / "out"
     csv_name = seed_market_sentiment(out_dir, ["2026-12-10", "2026-12-11"], [1.0, 2.0])
     csv_path = out_dir / csv_name
-    # 把 CSV mtime 拨旧，验证重写保 mtime（治理 Phase 4b 按 mtime 审计）
+    # 检查时间和数据发布时间分开。
     old_ts = dt.datetime.now().timestamp() - 3600
     os.utime(csv_path, (old_ts, old_ts))
 
@@ -164,7 +164,7 @@ def test_run_skips_upstream_when_up_to_date_on_weekday_and_refreshes_mtime(tmp_p
     )
     assert rc == 0
     assert fake.calls == []  # 已到最近已收盘交易日 → 0 次上游调用
-    assert csv_path.stat().st_mtime > old_ts  # CSV 被重写、mtime 刷新
+    assert csv_path.stat().st_mtime == old_ts
     df = pd.read_csv(csv_path)
     assert len(df) == 2
     assert list(df["SENTIMENT"]) == [1.0, 2.0]  # 内容保持不变

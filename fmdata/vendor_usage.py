@@ -48,3 +48,19 @@ def check_days(start, end):
             return []
         m=(m+timedelta(days=32)).replace(day=1)
     return days
+
+
+def record(dataset, action, added=0, revised=0):
+    """Local aggregate only. A reporting fault must never undo a good publication."""
+    import logging
+    try:
+        with closing(ledger()) as db, db:
+            db.execute("""CREATE TABLE IF NOT EXISTS refresh_stats
+                (day TEXT, dataset TEXT, action TEXT, events INTEGER, added INTEGER, revised INTEGER,
+                 PRIMARY KEY (day,dataset,action))""")
+            db.execute("""INSERT INTO refresh_stats VALUES(?,?,?,1,?,?)
+                ON CONFLICT(day,dataset,action) DO UPDATE SET events=events+1,
+                added=added+excluded.added, revised=revised+excluded.revised""",
+                (datetime.now(CN).date().isoformat(), dataset, action, int(added), int(revised)))
+    except (OSError, sqlite3.Error):
+        logging.getLogger(__name__).warning("Unable to persist refresh statistics")

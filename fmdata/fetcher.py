@@ -10,6 +10,7 @@ import tushare as ts
 import akshare as ak
 import pandas as pd
 
+from fmdata.vendor_usage import count, record, LimitReached
 from fmdata.config import (
     TUSHARE_TOKEN,
     TUSHARE_RATE_LIMIT,
@@ -80,6 +81,7 @@ class TushareFetcher:
             cache_key = ("TUSHARE", hashlib.sha256(self._token.encode()).digest(), api_name, cache_key, repr(sorted(kwargs.items())))
             cached = self._cache.get(cache_key)
             if cached is not None:
+                record(api_name, "cache_hit")
                 logger.debug("cache hit")
                 return cached
 
@@ -87,12 +89,20 @@ class TushareFetcher:
             try:
                 self._limiter.wait()
                 func = getattr(self._pro, api_name)
+                count("ts", api_name)
                 df = func(**kwargs)
                 if cache_key and df is not None:
                     self._cache.set(cache_key, df)
                 logger.info(f"tushare.{api_name}({kwargs}) -> {len(df) if df is not None else 0} rows")
                 return df
+            except LimitReached:
+                raise
             except Exception as e:
+                if any(s in str(e).lower() for s in ("每天最多", "每日上限", "daily quota", "daily limit")):
+                    count("ts", api_name, limited=True)
+                    raise LimitReached("Daily Tushare quota reached") from None
+                if any(s in str(e).lower() for s in ("没有访问", "无权限", "每分钟最多", "429 too many")):
+                    raise
                 wait = 2 ** attempt
                 logger.warning(f"tushare.{api_name} attempt {attempt+1}/{MAX_RETRIES} failed: {e}, retry in {wait}s")
                 if attempt < MAX_RETRIES - 1:
@@ -159,6 +169,7 @@ class AkshareFetcher:
             try:
                 self._limiter.wait()
                 func = getattr(ak, func_name)
+                count("ak", func_name)
                 df = func(**kwargs)
                 if cache_key and df is not None:
                     self._cache.set(cache_key, df)

@@ -152,6 +152,33 @@ def append_window(h,api,kind,path,remote,current):
     return added
 
 
+def revisions(kind, local, remote):
+    """Count identifiable revisions without unfreezing the original observations."""
+    if not isinstance(remote, Window) or kind not in ("emotion", "hkshort"):
+        return 0
+    frame = remote.frames[""][1]
+    if frame.iloc[:, 0].duplicated().any():
+        raise ValueError("duplicate date in provider probe")
+    changed = 0
+    for day, raw in frame.values.tolist():
+        row = local.get(("", day, ""))
+        if row is not None and not math.isclose(float(row["value"]), float(raw), rel_tol=1e-8, abs_tol=1e-9):
+            changed += 1
+    return changed
+
+
+def recent(root, name, today, now):
+    try:
+        row = json.loads((root / ".daily-check.json").read_text())["sources"][name]
+        if (row["status"] == "ok" and row["checked_day"] == today.isoformat()
+                and 0 <= now - row["at"] < 1800
+                and evidence(root / (name + ".csv"), name, now)[0] == "ok"):
+            return row
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    return None
+
+
 def refresh(h, api, name, today, full):
     kind = SOURCES[name]
     root = h.STORE
@@ -161,6 +188,7 @@ def refresh(h, api, name, today, full):
     before = digest(path)
     rows, current = snapshot(path, kind)
     remote = probe(h, api, kind, today)
+    revised = revisions(kind, rows, remote)
     added = 0
     if full or not aligned(current, remote):
         with tempfile.TemporaryDirectory(dir=root, prefix=".probe-") as tmp:
@@ -185,7 +213,8 @@ def refresh(h, api, name, today, full):
             rows = updated
     if digest(path) != before:
         raise ValueError("concurrent update")
-    return dict(status="ok", at=int(time.time()), sha256=before, added=added, rows=len(rows),
+    return dict(status="ok", at=int(time.time()), checked_day=today.isoformat(), revised=revised,
+                sha256=before, added=added, rows=len(rows),
                 latest=max(max(v) for v in remote.values()))
 
 
@@ -196,7 +225,13 @@ def daily(h, api, today=None, full=False):
     with (root / ".daily.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         sources = {}
+        from fmdata.vendor_usage import record
         for name in SOURCES:
+            cached = None if full else recent(root, name, today, time.time())
+            if cached:
+                sources[name] = cached
+                record(name, "probe_reused")
+                continue
             for attempt in range(2):
                 try:
                     row = refresh(h, api, name, today, full)
@@ -205,6 +240,8 @@ def daily(h, api, today=None, full=False):
                         time.sleep(2)
                         continue
                     row = dict(status="failed", at=int(time.time()), error=type(exc).__name__)
+                record(name, "failed" if row["status"] != "ok" else "published" if row["added"] else "probe_current",
+                       added=row.get("added", 0), revised=row.get("revised", 0))
                 sources[name] = row
                 h.log(f"{name} check={row['status']} latest={row.get('latest')} added={row.get('added', 0)}")
                 break

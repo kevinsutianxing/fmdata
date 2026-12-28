@@ -10,7 +10,7 @@
   - 全量拉取强制按自然年分块(YYYY0101..YYYY1231)，每块 <=500 行，永久规避 factorlib 5,000 行上限。
   - 默认增量（回看 10 个自然日合并去重 首次冻结）；仅首次建库或 --full 全量重拉。
   - 按统一交易日历 last_closed_session('A_SHARE') 判休市/已齐：已到位且非 --full 时 0 次上游调用，
-    仍原子重写 CSV 保 mtime（对齐 fmdata 治理 Phase 4b 审计）。
+    已齐时保留文件时间，只更新检查记录。
   - 产出落 /data/fmdata/store/factors/sw_sentiment/（CSV + Parquet zstd L3 + manifest.json）。
 """
 from __future__ import annotations
@@ -189,6 +189,21 @@ def revised_rows(a,b):
     return ((~close) | ((x<0)&(y>0)) | ((x>0)&(y<0))).any(axis=1)
 
 
+def current_metadata(out_dir, stem, frame):
+    from fmdata.refresh_gate import equivalent
+    csv_path, parquet = out_dir / (stem + ".csv"), out_dir / (stem + ".parquet")
+    if not csv_path.exists():
+        return write_table_atomic(out_dir, stem, frame)
+    old = pd.read_csv(csv_path, dtype={"code":str,"trade_date":str})
+    if not equivalent(old, frame, ["trade_date","code"]):
+        raise ValueError("Local sentiment CSV and Parquet differ")
+    return dict(stem=stem, csv_file=csv_path.name, parquet_file=parquet.name, rows=len(frame),
+                columns=[c for c in frame if c not in ("trade_date","code")],
+                codes=sorted(frame.code.astype(str).unique().tolist()),
+                start_date=str(frame.trade_date.min()), end_date=str(frame.trade_date.max()),
+                csv_sha256=sha256_file(csv_path), parquet_sha256=sha256_file(parquet))
+
+
 def write_table_atomic(out_dir: Path, stem: str, df: pd.DataFrame, keep: str = "first") -> dict[str, Any]:
     """原子写 CSV + Parquet(zstd L3)，并返回单表元信息。
 
@@ -302,14 +317,21 @@ def run(
                 keys=existing.groupby("trade_date").code.agg(set).to_dict()
                 gap=next((d for d in sessions if not want<=keys.get(d,set())),None)
         repair=bool(gap and latest_closed and local_max>=latest_closed and not force)
-        # 已到最近已收盘交易日且非 --full/非 --force：0 次上游调用，仍重写 CSV 保 mtime
+        # 同时核对最后截面的代码覆盖，不靠 mtime 伪造更新。
         if not do_full and not force and not repair and local_max and latest_closed and local_max >= latest_closed:
-            meta = write_table_atomic(out_dir, stem, existing)
+            from fmdata.vendor_usage import record
+            if (local_max != latest_closed or existing.duplicated(["trade_date","code"]).any()
+                    or not set(spec["expected_codes"]) <= set(existing.loc[existing.trade_date==local_max,"code"])):
+                record(stem, "rejected")
+                failed += 1
+                continue
+            meta = current_metadata(out_dir, stem, existing)
+            record(stem, "current")
             meta["source_table"] = spec["source_table"]
             meta["category_cn"] = spec["category_cn"]
             meta["universe"] = spec["universe"]
             tables_meta[k] = meta
-            log(f"SKIP_UP_TO_DATE {stem}: local_max={local_max} >= expected={latest_closed} (0 calls, mtime refreshed)")
+            log(f"SKIP_UP_TO_DATE {stem}: local_max={local_max} >= expected={latest_closed} (0 calls, verified)")
             continue
 
         if cli is None:
@@ -348,7 +370,7 @@ def run(
                 # 防伪造 mtime:上游停更时不得刷新文件 mtime 骗过治理 Phase 4b 审计
                 log(f"WAIT_STALE {stem}: 上游无新行，本地停在 {local_max} < 应到 {latest_closed}（不刷新 mtime）")
                 continue
-            meta = write_table_atomic(out_dir, stem, existing)
+            meta = current_metadata(out_dir, stem, existing)
             meta["source_table"] = spec["source_table"]
             meta["category_cn"] = spec["category_cn"]
             meta["universe"] = spec["universe"]
@@ -406,6 +428,8 @@ def run(
                 a,b=old.loc[same],new.loc[same]
                 diff=revised_rows(a,b)
                 if diff.any():
+                    from fmdata.vendor_usage import record
+                    record(stem, "revision_review", revised=int(diff.sum()))
                     log(f"REVISIONS {stem} {int(diff.sum())} historical keys differ, retained original")
             if len(new.index.difference(old.index))==0:
                 log(f"UNCHANGED {stem}: no new keys")
@@ -415,6 +439,8 @@ def run(
         meta["category_cn"] = spec["category_cn"]
         meta["universe"] = spec["universe"]
         tables_meta[k] = meta
+        from fmdata.vendor_usage import record
+        record(stem, "published", added=max(meta["rows"] - len(existing), 0))
         changed_any = True
         log(f"OK {stem} ({mode}): rows={meta['rows']} span={meta['start_date']}..{meta['end_date']} codes={meta['codes']}")
 

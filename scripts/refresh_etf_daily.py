@@ -6,12 +6,15 @@ Outputs:
   - market/etf_daily.csv (long format: code, trade_date, OHLCV, pct_chg, etc.)
   - market/etf_data/{code}.csv (individual ETF files for strategy reuse)
 """
-import tushare as ts
-import pandas as pd
+import sys
 from pathlib import Path
-import time
+import pandas as pd
 
-STORE = Path("/home/ubuntu/fmdata/store/market")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from fmdata.config import STORE_DIR
+from fmdata.market_increment import run
+
+STORE = STORE_DIR / "market"
 OUTPUT = STORE / "etf_daily.csv"
 INDIVIDUAL_DIR = STORE / "etf_data"
 
@@ -67,76 +70,13 @@ def code_to_ts(code: str) -> str:
     return f"{code}.SZ"
 
 
+def derive_individual(data):
+    return {INDIVIDUAL_DIR / (code + ".csv"): (rows, ["trade_date", "code"])
+            for code, rows in data.groupby("code") if code in ETF_CODES}
+
+
 def main():
-    pro = ts.pro_api()
-
-    # Determine incremental start date
-    start_date = "20200101"
-    if OUTPUT.exists():
-        existing = pd.read_csv(OUTPUT)
-        if not existing.empty and "trade_date" in existing.columns:
-            last = existing["trade_date"].max()
-            # Incremental: fetch from last date
-            start_date = last.replace("-", "")
-            print(f"incremental from {last}")
-
-    all_data = []
-    for code in ETF_CODES:
-        ts_code = code_to_ts(code)
-        try:
-            df = pro.fund_daily(ts_code=ts_code, start_date=start_date)
-            if df is not None and not df.empty:
-                df["code"] = code
-                all_data.append(df)
-                print(f"  {ts_code}: {len(df)} rows")
-            else:
-                print(f"  {ts_code}: no data")
-        except Exception as e:
-            print(f"  {ts_code}: error - {e}")
-        time.sleep(0.3)  # tushare rate limit
-
-    if not all_data:
-        print("no data fetched")
-        return
-
-    new_df = pd.concat(all_data, ignore_index=True)
-    # Standardize columns to match existing format
-    new_df = new_df.rename(columns={"vol": "vol", "amount": "amount"})
-    new_df["trade_date"] = pd.to_datetime(new_df["trade_date"]).dt.strftime("%Y-%m-%d")
-
-    # Select/rename columns to match existing schema
-    cols = ["code", "trade_date", "open", "close", "high", "low", "vol", "amount", "pct_chg", "change"]
-    new_df = new_df[[c for c in cols if c in new_df.columns]]
-
-    # Merge with existing if incremental
-    if OUTPUT.exists() and start_date > "20200101":
-        existing = pd.read_csv(OUTPUT)
-        # Remove overlapping dates
-        if "trade_date" in existing.columns:
-            cutoff = new_df["trade_date"].min()
-            existing = existing[existing["trade_date"] < cutoff]
-        new_df = pd.concat([existing, new_df], ignore_index=True)
-
-    # Normalize code to str: existing CSV reads code as int64 while the tushare
-    # fetch sets str, so concat yields a mixed int/str object column. Without
-    # this, .unique() returns each code twice (int + str) and the per-code write
-    # loop lets the 1-row str slice overwrite the full-history int slice.
-    new_df["code"] = new_df["code"].astype(str)
-
-    # Add amplitude and turnover if missing
-    if "amplitude" not in new_df.columns and "high" in new_df.columns and "low" in new_df.columns:
-        new_df["amplitude"] = ((new_df["high"].astype(float) - new_df["low"].astype(float)) / new_df["close"].astype(float) * 100).round(2)
-
-    OUTPUT.parent.mkdir(parents=True, exist_ok=True)
-    new_df.to_csv(OUTPUT, index=False)
-    print(f"saved {len(new_df)} rows ({new_df['code'].nunique()} ETFs) to {OUTPUT}")
-
-    # Also save individual ETF CSVs for strategy reuse
-    INDIVIDUAL_DIR.mkdir(parents=True, exist_ok=True)
-    for code in new_df["code"].unique():
-        etf_df = new_df[new_df["code"] == code].copy()
-        etf_df.to_csv(INDIVIDUAL_DIR / f"{code}.csv", index=False)
-    print(f"saved {new_df['code'].nunique()} individual ETF files to {INDIVIDUAL_DIR}/")
+    run(OUTPUT, {c: code_to_ts(c) for c in ETF_CODES}, derive_individual, fund=True)
 
 
 if __name__ == "__main__":
