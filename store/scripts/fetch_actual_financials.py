@@ -291,6 +291,8 @@ def record_review(path, data):
     os.replace(stream.name, path)
 
 
+from store.scripts import withdrawal_review as withdrawal  # noqa: E402
+
 RETAINED = "retained_history"
 
 
@@ -397,7 +399,8 @@ def refresh(out, now, force_full):
     ):
         raise FetchFailed("invalid local financial keys, refusing to overwrite")
     flagged = previous and any("UPSTREAM_STATUS" in part for part in previous.values())
-    problems, retained = [], {}
+    problems, retained, repeated = [], {}, {}
+    decision = None
     existing = None if (force_full or sunday or local_time.hour == 3) else previous
     fetcher = Fetcher()
     # 老式假取页器（只有 whole_period，比如测试里的 FakeFetcher）零影响：没有 fetch_or_reuse 就一律整期翻
@@ -432,11 +435,20 @@ def refresh(out, now, force_full):
                 approved = set()
                 if lost and not invalid and not duplicates and rows:
                     approved = reviewed_history(out, period, previous[period], lost, baseline)
+                    auto = withdrawal.prior_auto(review_root(out), period, previous[period], lost - approved)
+                    if auto:
+                        listed = withdrawal.active(out)
+                        if listed and not auto.intersection(listed):
+                            approved.update(auto)
+                if not attempt and lost and not invalid and not duplicates and rows:
+                    repeated[period] = lost - approved
                 if not (lost - approved or duplicates or invalid):
                     if approved:
                         retained[period] = sorted(approved)
                     break
                 if attempt:
+                    if approved:
+                        retained[period] = sorted(approved)
                     problems.append(dict(period=period, removed=sorted(lost - approved),
                                          duplicates=duplicates, invalid=bool(invalid)))
                     break
@@ -448,6 +460,16 @@ def refresh(out, now, force_full):
             if rows:
                 frames[period] = rows
             print(f"  Fetched {period}: {len(rows)} rows")
+    # Test/alternate exports never auto-contact the exchange.
+    if problems and Path(out).resolve() == Path(OUT).resolve():
+        try:
+            decision = withdrawal.evaluate(out, problems, repeated, previous, local_time, baseline)
+        except (OSError, ValueError, KeyError, TypeError, csv.Error, requests.RequestException):
+            decision = None
+        if decision:
+            for period, entries in decision["periods"].items():
+                retained[period] = sorted(set(retained.get(period, [])) | set(entries))
+            problems = []
     if problems:
         record_review(pending, dict(**problems[0], problems=problems, pending=True,
                                     snapshot_sha256=baseline))
@@ -485,6 +507,8 @@ def refresh(out, now, force_full):
         preserve_snapshot(out, baseline)
     if identity() != original:
         raise FetchFailed("concurrent update, retry with fresh baseline")
+    if decision:
+        withdrawal.archive(review_root(out), decision, record_review)
     write_atomic(final, out)             # 全部复用也重写一遍：治理 Phase 4b 按修改时间审计
     if pending.exists() or retained or flagged:
         record_review(pending, dict(pending=False, retained=retained, previous_sha256=baseline))

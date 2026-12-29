@@ -130,8 +130,13 @@ def turnover_matrix() -> pd.DataFrame:
 # ---- North Money (stored in macro/) ----
 
 def north_money() -> pd.DataFrame:
-    """North-bound capital flow daily data."""
-    return _load_csv("north_money", "trade_date")
+    """Daily northbound turnover (CNY million), not net purchases."""
+    from fmdata.connect_history import META
+    df = _load_csv("north_money")
+    if "trade_date" in df:
+        df["trade_date"] = pd.to_datetime(df.trade_date.astype(str), format="%Y%m%d")
+    df.attrs.update(META)
+    return df
 
 
 # ---- Fundamentals ----

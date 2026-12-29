@@ -629,6 +629,12 @@ class RecipeFetcher:
         from fmdata.fetcher import TushareFetcher
         from fmdata.refresh_gate import BASIC, contract, refresh_snapshot
         params_override = getattr(self, "params_override", None) or {}
+        if name == "north_money":
+            from fmdata.connect_history import refresh
+            if set(params_override) - {"force"}:
+                raise ValueError("north_money maintains the full shared history")
+            return refresh(STORE_DIR / recipe["file"], TushareFetcher(), func_name,
+                           str(fetch_cfg["params"]["start_date"]), params_override.get("force") is True)
         if contract(name, recipe) and set(params_override) <= {"force"}:
             if name in BASIC:
                 from fmdata.registry import load_recipe

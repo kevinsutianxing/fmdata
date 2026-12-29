@@ -1247,6 +1247,60 @@ def _htsc_log_verdict(name, path, now):
     return "ok", note
 
 
+def session_audit(name, path, epoch):
+    """Compare observations with sessions deliverable by the last scheduled producer."""
+    if not trade_calendar or not trade_calendar.available():
+        return None
+    cn = datetime.fromtimestamp(epoch, ZoneInfo("Asia/Shanghai"))
+    if name == "north_money":
+        ceiling = (cn - timedelta(hours=18)).date().isoformat()
+        start = (cn - timedelta(days=32)).date().isoformat()
+        days = []
+        for market in ("HK", "A_SHARE"):
+            span = trade_calendar.coverage(market)
+            if not span or not span[0] <= ceiling <= span[1]:
+                return None
+            days.append(set(trade_calendar.trading_days(market, start, ceiling)))
+        expected = max(days[0] & days[1], default=None)
+    else:
+        span = trade_calendar.coverage("US")
+        ny = cn.astimezone(ZoneInfo("America/New_York"))
+        if not span or not span[0] <= ny.date().isoformat() <= span[1]:
+            return None
+        if name == "cboe_historical":
+            # Index bars are published by 20:00 ET. Wait for the following cron.
+            slot = cn.replace(hour=22, minute=33, second=0, microsecond=0)
+            if cn < slot + timedelta(minutes=40):
+                slot -= timedelta(days=1)
+            local = slot.astimezone(ZoneInfo("America/New_York"))
+            date = local.date() - timedelta(days=int(local.hour < 20))
+            expected = trade_calendar.last_trading_day("US", date)
+        else:
+            # During the morning collection window keep the last delivered session due.
+            grace = {"cboe_iv_surface": (7, 0), "moomoo_iv_history": (7, 30),
+                     "us_equity_kline_em": (8, 0)}[name]
+            asof = cn if (cn.hour, cn.minute) >= grace else cn.replace(hour=0, minute=0)
+            expected = trade_calendar.last_closed_session("US", asof)
+    if not expected:
+        return None
+    column = {"cboe_iv_surface": "snapshot_date", "moomoo_iv_history": "time",
+              "cboe_historical": "date"}.get(name, "trade_date")
+    try:
+        with open(path, encoding="utf-8-sig", newline="") as f:
+            reader = csv.reader(f, strict=True)
+            index = next(reader).index(column)
+            observed = max(row[index][:10].replace("-", "") for row in reader if row)
+        latest = datetime.strptime(observed, "%Y%m%d").date().isoformat()
+        markets = ("HK", "A_SHARE") if name == "north_money" else ("US",)
+        if any(trade_calendar.is_trading_day(m, latest) is not True or
+               latest > trade_calendar.last_closed_session(m, cn) for m in markets):
+            return False, "invalid session " + latest
+    except (OSError, IndexError, TypeError, StopIteration, ValueError, csv.Error):
+        return False, "missing/invalid observation"
+    return latest >= expected, f"最新 {latest}，应到 {expected}"
+
+
+
 def audit_daily_freshness(send_alert=True):
     """审计所有日更数据源的新鲜度，返回 stale 列表 [(name, age_hours_or_None)]。"""
     log("--- Phase 4b: 日更数据新鲜度审计 ---")
@@ -1331,8 +1385,16 @@ def audit_daily_freshness(send_alert=True):
             stale.append((name, None))  # 声称有产出但文件都不存在
             continue
         _floor = floor if freq == "daily" else now - FREQ_FLOOR_H[freq] * 3600
-        if name in US_CLOSE_BAND_SOURCES:
-            _floor -= 36 * 3600
+        if name in US_CLOSE_BAND_SOURCES or name == "north_money":
+            verdict = session_audit(name, path, now)
+            if verdict is not None:
+                ok, detail = verdict
+                if not ok:
+                    stale.append((f"{name}({detail})", (now - os.path.getmtime(path)) / 3600))
+                continue
+            log(f"  {name}: 日历不可用，回退文件时间检查", "WARN")
+            if name in US_CLOSE_BAND_SOURCES:
+                _floor -= 36 * 3600
         if freq == "weekly" and name in WEEKLY_RELAXED_SOURCES:
             _floor = now - 16 * 24 * 3600
         if freq == "weekly" and name in WEEKLY_RELAXED_SOURCES - {"hk_short_selling"}:

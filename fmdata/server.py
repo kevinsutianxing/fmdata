@@ -956,9 +956,14 @@ def get_dataset_data(
             history_status = coverage(file_path, recipe_obj)
             if history_status["incomplete_history"]:
                 lc_headers["X-History-Coverage"] = "partial"
+        if name == "north_money":
+            lc_headers["X-North-Money-Basis"] = "total-turnover-CNY-million"
         if format == "csv":
             return Response(df.to_csv(index=False), media_type="text/csv", headers=lc_headers)
         extra_meta: dict = {}
+        if name == "north_money":
+            from fmdata.connect_history import META
+            extra_meta.update(META)
         if history_status:
             extra_meta["history_coverage"] = history_status
             extra_meta["source"]="sw"
@@ -1260,7 +1265,8 @@ def get_hs300(freq: str = Query("daily")):
 @app.get("/market/north-money")
 def get_north_money():
     from fmdata.market import north_money
-    return _df_to_json(north_money())
+    from fmdata.connect_history import META
+    return _df_to_json(north_money(), extra_meta=META)
 
 
 @app.get("/market/tech-indicators")
